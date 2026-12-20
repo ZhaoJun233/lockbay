@@ -1,3 +1,4 @@
+use crate::file_lock::FileLock;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,23 +30,24 @@ pub struct SavedRoots {
 
 pub struct RegistryDisk {
     connection: Connection,
-    _lock: File,
+    _lock: FileLock,
 }
 
 impl RegistryDisk {
     pub fn open(data: &Path) -> Result<Self, StoreError> {
         fs::create_dir_all(data)?;
-        let mut lock = File::options()
+        let file = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(data.join("daemon.lock"))?;
-        lock.try_lock()?;
+        let lock = FileLock::acquire(file)?;
+        let mut file = lock.file();
         // 写入当前进程 PID 便于定位占用单实例锁的常驻守护进程。
-        let _ = lock.set_len(0);
-        let _ = writeln!(lock, "{}", std::process::id());
-        let _ = lock.flush();
+        let _ = file.set_len(0);
+        let _ = writeln!(file, "{}", std::process::id());
+        let _ = file.flush();
         let connection = Connection::open(data.join("registry.db"))?;
         connection.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS registry (id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL);")?;
         Ok(Self {
@@ -180,6 +182,23 @@ fn load_legacy_recent(path: &Path, warnings: &mut Vec<String>) -> Result<Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn registry_reopens_while_a_forked_descriptor_survives() -> Result<(), StoreError> {
+        let data = tempfile::tempdir()?;
+        let disk = RegistryDisk::open(data.path())?;
+        // dup shares the open file description just like fork before exec.
+        let inherited = disk._lock.file().try_clone()?;
+        assert!(matches!(
+            RegistryDisk::open(data.path()),
+            Err(StoreError::Lock(fs::TryLockError::WouldBlock))
+        ));
+        drop(disk);
+        let _reopened = RegistryDisk::open(data.path())?;
+        drop(inherited);
+        Ok(())
+    }
 
     #[test]
     fn salvages_valid_entries_from_corrupt_records() {

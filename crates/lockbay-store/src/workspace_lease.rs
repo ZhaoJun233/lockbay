@@ -1,13 +1,14 @@
+use crate::file_lock::FileLock;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
-use std::{fs::File, io, path::Path};
+use std::{io, path::Path};
 
 /// Shares the Python sidecar's OS lock; an isolated daemon data-dir is not a workspace lock.
 pub struct WorkspaceLease {
-    _file: File,
+    _file: FileLock,
     root: same_file::Handle,
 }
 impl WorkspaceLease {
@@ -24,7 +25,7 @@ impl WorkspaceLease {
             .create(true)
             .follow(FollowSymlinks::No);
         let file = state.open_with("workspace.lock", &opts)?.into_std();
-        file.try_lock().map_err(|e| match e {
+        let file = FileLock::acquire(file).map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
             std::fs::TryLockError::Error(e) => e,
         })?;

@@ -6,6 +6,7 @@ pub mod audit;
 pub mod audit_reader;
 mod blackboard;
 mod execution;
+mod file_lock;
 pub mod goals;
 pub mod processes;
 mod recovery;
