@@ -41,6 +41,9 @@ fn config() -> ScheduleConfig {
 fn fixture(root: &Path) -> Fixture {
     let (sender, events) = mpsc::channel();
     Fixture {
+        #[cfg(unix)]
+        hub: Terminals::with_pty_owner(env!("CARGO_BIN_EXE_lockbayd").into()),
+        #[cfg(not(unix))]
         hub: Terminals::default(),
         ctx: StartContext {
             root: root.into(),
@@ -93,7 +96,9 @@ impl Fixture {
                     return Ok(req);
                 }
                 Notice::Task(row) if row.status == Status::Failed => {
-                    return Err("task failed".into());
+                    return Err(
+                        format!("task failed before approval: {:?}", row.summary_result).into(),
+                    );
                 }
                 _ => (),
             }
@@ -124,7 +129,9 @@ impl Fixture {
                         assert!(verifying);
                         return row.snapshot_commit.ok_or_else(|| "missing snapshot".into());
                     }
-                    Status::Failed => return Err("task failed".into()),
+                    Status::Failed => {
+                        return Err(format!("task failed: {:?}", row.summary_result).into());
+                    }
                     _ => (),
                 },
                 _ => (),

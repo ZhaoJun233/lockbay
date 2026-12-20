@@ -51,6 +51,8 @@ type Completion = Arc<(Mutex<bool>, Condvar)>;
 #[derive(Clone)]
 pub struct Terminals(Arc<Shared>);
 struct Shared {
+    #[cfg(unix)]
+    pty_owner: Option<PathBuf>,
     state: Mutex<State>,
     worktrees: Arc<tokio::sync::Mutex<()>>,
     board: Mutex<()>,
@@ -117,8 +119,18 @@ impl Default for Terminals {
     }
 }
 impl Terminals {
+    /// For hosts whose own executable does not implement `--internal-pty-owner`.
+    #[cfg(unix)]
+    pub fn with_pty_owner(owner: PathBuf) -> Self {
+        Self::new(Default::default(), Some(owner))
+    }
     pub(crate) fn with_audit(audit: crate::audit::Audit) -> Self {
+        Self::new(audit, None)
+    }
+    fn new(audit: crate::audit::Audit, _pty_owner: Option<PathBuf>) -> Self {
         Self(Arc::new(Shared {
+            #[cfg(unix)]
+            pty_owner: _pty_owner,
             state: Mutex::new(State {
                 audit,
                 slots: Agents::default(),
@@ -135,6 +147,17 @@ impl Terminals {
     }
 }
 impl Terminals {
+    fn spawn_pty(
+        &self,
+        launch: &crate::pty::Launch,
+        size: Size,
+    ) -> std::io::Result<crate::pty::Spawned> {
+        #[cfg(unix)]
+        if let Some(owner) = &self.0.pty_owner {
+            return crate::pty::Process::start_with_owner(launch, size, owner);
+        }
+        crate::pty::Process::start(launch, size)
+    }
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }

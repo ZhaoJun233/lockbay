@@ -56,10 +56,17 @@ pub(crate) struct Process {
 }
 impl Process {
     pub(crate) fn start(launch: &Launch, size: Size) -> io::Result<Spawned> {
+        Self::start_with_owner(launch, size, &env::current_exe()?)
+    }
+    pub(crate) fn start_with_owner(
+        launch: &Launch,
+        size: Size,
+        owner: &std::path::Path,
+    ) -> io::Result<Spawned> {
         let (master, slave) = allocate(size)?;
         let output = master.try_clone()?;
         let input = master.try_clone()?;
-        let mut child = Command::new(env::current_exe()?)
+        let mut child = Command::new(owner)
             .arg("--internal-pty-owner")
             .arg(slave)
             .arg(&launch.exe)

@@ -89,7 +89,7 @@ impl Pump<'_> {
             process,
             input,
             output,
-        } = Process::start(launch, size)?;
+        } = self.hub.spawn_pty(launch, size)?;
         *spawned = true;
         let h = self.hub.clone();
         let id = self.id.to_owned();
@@ -168,20 +168,15 @@ impl Pump<'_> {
     fn monitor(&mut self, process: &mut Option<Process>, mut current: Size) -> io::Result<i32> {
         let start = Instant::now();
         let mut deadline = PtyTimeout::new(self.timeout);
+        let stopped_error = || io::Error::other("Process stopped");
         loop {
-            let code = process
-                .as_mut()
-                .ok_or_else(|| io::Error::other("Process stopped"))?
-                .exited()?;
+            let code = process.as_mut().ok_or_else(stopped_error)?.exited()?;
             let mut s = self.hub.state();
             let observed = Instant::now();
             let stopped = !s.live(self.id, self.token);
             if stopped || s.poll_budget(self.id, observed) {
                 drop(s);
-                process
-                    .take()
-                    .ok_or_else(|| io::Error::other("Process stopped"))?
-                    .finish()?;
+                process.take().ok_or_else(stopped_error)?.finish()?;
                 return Ok(if stopped { 1 } else { 124 });
             }
             if let Some(code) = code {
@@ -206,9 +201,7 @@ impl Pump<'_> {
                     "\r\n[Lockbay] Process timeout, terminating.\r\n".into(),
                 );
                 drop(s);
-                expired
-                    .ok_or_else(|| io::Error::other("Process stopped"))?
-                    .finish()?;
+                expired.ok_or_else(stopped_error)?.finish()?;
                 return Ok(124);
             }
             if s.pending.iter().any(|p| {
@@ -232,7 +225,7 @@ impl Pump<'_> {
                 current = next;
                 process
                     .as_mut()
-                    .ok_or_else(|| io::Error::other("Process stopped"))?
+                    .ok_or_else(stopped_error)?
                     .resize(current)?;
             }
             thread::sleep(Duration::from_millis(15));

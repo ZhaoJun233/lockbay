@@ -24,6 +24,17 @@ use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+fn remove_dir_link(link: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::remove_dir(link)
+    }
+    #[cfg(unix)]
+    {
+        fs::remove_file(link)
+    }
+}
+
 fn create_dir_link(target: &Path, link: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -141,7 +152,7 @@ fn skills_reject_symlinks_oversized_files_and_tier_limit() -> TestResult {
         SkillRegistry::load(&data, None),
         Err(SkillError::Invalid(_))
     ));
-    fs::remove_dir(data.join("skills.d/linked"))?;
+    remove_dir_link(&data.join("skills.d/linked"))?;
 
     let repo = dir.path().join("repo");
     fs::create_dir_all(repo.join(".lockbay/skills"))?;
@@ -150,7 +161,7 @@ fn skills_reject_symlinks_oversized_files_and_tier_limit() -> TestResult {
         SkillRegistry::load(&data, Some(&repo)),
         Err(SkillError::Invalid(_))
     ));
-    fs::remove_dir(repo.join(".lockbay/skills/proj-linked"))?;
+    remove_dir_link(&repo.join(".lockbay/skills/proj-linked"))?;
 
     // Single file > 32 KiB is rejected.
     let big_body = "x".repeat(MAX_SKILL_BYTES + 128);
