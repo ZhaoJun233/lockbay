@@ -17,7 +17,7 @@ fn migrated_budget_survives_reopen_and_rejects_stale_owners() -> Result<(), Box<
     board.create(&task)?;
     drop(board);
     rusqlite::Connection::open(&path)?.execute_batch(
-        "ALTER TABLE tasks DROP COLUMN execution_ns;
+        "PRAGMA user_version=0; ALTER TABLE tasks DROP COLUMN execution_ns;
          ALTER TABLE tasks DROP COLUMN verification_ns;",
     )?;
     let mut board = Blackboard::new(&path)?;

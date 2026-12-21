@@ -21,6 +21,10 @@ pub mod worktrees;
 
 pub use artifacts::ArtifactError;
 
+/// Tests that install or rely on the process-global panic hook must stay serialized.
+#[cfg(test)]
+pub(crate) static PANIC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use registry::{Change, Mutation, Registry, RegistryError};
 pub struct Directory<'a> {
     pub data: &'a std::path::Path,

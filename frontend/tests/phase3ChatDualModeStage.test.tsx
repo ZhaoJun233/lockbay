@@ -43,6 +43,7 @@ const PRESETS: readonly AgentOsPreset[] = [
     resolved_path: "/bin/claude",
     model_name: "Claude Opus 4.6",
     reasoning_effort: "high",
+    default_cli_model: null,
     supported_reasoning_efforts: ["low", "medium", "high", "xhigh"],
   },
 ];
@@ -60,6 +61,9 @@ const ACTIVE_GOAL: AgentOsGoal = {
   reasoning_effort: "high",
   reference_dirs: [],
   usage_limits: { tokens: null, cost: null },
+  source_goal_id: null,
+  can_resume: false,
+  resume_reason: null,
   root_process_id: "proc-root",
   created_at: "2026-12-15T00:00:00Z",
   updated_at: "2026-12-15T00:01:00Z",

@@ -2,6 +2,7 @@ mod ipc;
 mod record;
 mod schema;
 mod verdict;
+mod worktree_refs;
 
 use crate::{
     Blackboard, BoardError, StoreError,
@@ -26,6 +27,9 @@ fn fetch_process(
     conn: &Connection,
     process_id: &ProcessId,
 ) -> Result<Option<ProcessRecord>, BoardError> {
+    if !crate::migration::table_exists(conn, "processes")? {
+        return Ok(None);
+    }
     let sql = format!("SELECT {PROC_COLS} FROM processes WHERE process_id = ?1;");
     match conn
         .query_row(&sql, [process_id.as_str()], record::map_process_row)
@@ -95,6 +99,25 @@ fn validate_new_process(conn: &Connection, proc: &NewProcess) -> Result<(), Boar
         (_, None) => Err(BoardError::Validation(
             "Non-root process requires a parent_id".into(),
         )),
+    }
+}
+
+impl Blackboard {
+    /// 全表枚举进程（包含 goal_id 指向缺失 Goal 的历史悬空行），供清理前引用保护使用。
+    pub fn list_all_processes(&self) -> Result<Vec<ProcessRecord>, BoardError> {
+        if !crate::migration::table_exists(&self.conn, "processes")? {
+            return Ok(Vec::new());
+        }
+        let sql = format!("SELECT {PROC_COLS} FROM processes ORDER BY rowid ASC;");
+        let mut stmt = self.conn.prepare(&sql).map_err(StoreError::from)?;
+        let rows = stmt
+            .query_map([], record::map_process_row)
+            .map_err(StoreError::from)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)?;
+        rows.into_iter()
+            .map(|r| r.map_err(BoardError::from))
+            .collect()
     }
 }
 
@@ -194,21 +217,32 @@ impl Blackboard {
             ));
         }
         let now = now_utc(&tx)?;
-        tx.execute(
-            "UPDATE processes SET state = ?1, worktree_path = COALESCE(?2, worktree_path), \
-             snapshot_commit = COALESCE(?3, snapshot_commit), \
-             exit_summary = COALESCE(?4, exit_summary), updated_at = ?5 WHERE process_id = ?6;",
-            params![
-                patch.next_state.as_str(),
-                patch.worktree_path,
-                patch.snapshot_commit,
-                patch.exit_summary,
-                now,
-                process_id.as_str(),
-            ],
-        )
-        .map_err(StoreError::from)?;
+        let changed = tx
+            .execute(
+                "UPDATE processes SET state = ?1, worktree_path = COALESCE(?2, worktree_path), \
+                 snapshot_commit = COALESCE(?3, snapshot_commit), \
+                 exit_summary = COALESCE(?4, exit_summary), updated_at = ?5 WHERE process_id = ?6;",
+                params![
+                    patch.next_state.as_str(),
+                    patch.worktree_path,
+                    patch.snapshot_commit,
+                    patch.exit_summary,
+                    now,
+                    process_id.as_str(),
+                ],
+            )
+            .map_err(StoreError::from)?;
+        if changed != 1 {
+            return Err(BoardError::Conflict(format!(
+                "process state update skipped: {process_id}"
+            )));
+        }
         let updated = require_process(&tx, process_id)?;
+        if updated.state != patch.next_state {
+            return Err(BoardError::Conflict(format!(
+                "process state update not applied: {process_id}"
+            )));
+        }
         tx.commit().map_err(StoreError::from)?;
         Ok(updated)
     }

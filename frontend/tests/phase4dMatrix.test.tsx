@@ -52,6 +52,9 @@ const goal = {
   reasoning_effort: "high",
   reference_dirs: [],
   usage_limits: { tokens: null, cost: null },
+  source_goal_id: null,
+  can_resume: false,
+  resume_reason: null,
   root_process_id: null,
   created_at: "now",
   updated_at: "now",
@@ -92,6 +95,7 @@ function routes(pending: boolean, active: boolean) {
       resolved_path: null,
       model_name: `${preset_id}-model`,
       reasoning_effort: "high",
+      default_cli_model: null,
       supported_reasoning_efforts: ["low", "high"],
     })),
     "/api/settings/defaults": {

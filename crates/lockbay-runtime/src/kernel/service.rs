@@ -1,6 +1,6 @@
 use super::{
     budget_tracker::BudgetTracker,
-    child_prep::validate_goal_policy,
+    child_prep::{rollback_error, validate_goal_policy},
     child_proc::ChildPool,
     model::{resolve_model_name, resolve_reasoning_effort},
     root_guard::{LiveRoot, RootConfig, spawn_root},
@@ -35,7 +35,7 @@ pub(super) struct KernelInner {
     pub roots: Mutex<HashMap<GoalId, Arc<Mutex<LiveRoot>>>>, pub children: ChildPool, pub spawning: SpawningSet,
     pub budgets: BudgetTracker, pub merge_lock: Mutex<()>,
     pub transcripts: Mutex<HashMap<GoalId, broadcast::Sender<TranscriptEventView>>>, pub transcript_io: Mutex<()>,
-    pub boards: Mutex<HashMap<PathBuf, Blackboard>>,
+    pub boards: super::board_pool::Registry,
     pub notify: Mutex<Option<KernelNotify>>, pub coord: super::coordination::GoalCoordinator,
 }
 
@@ -52,9 +52,12 @@ pub(super) struct CreateGoalCall<'a> {
 
 impl KernelInner {
     pub(super) fn emit(&self, notice: KernelNotice) {
-        if let Ok(guard) = self.notify.lock()
-            && let Some(cb) = guard.as_ref()
-        {
+        let callback = self
+            .notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = callback {
             cb(notice);
         }
     }
@@ -73,15 +76,8 @@ impl KernelInner {
         db_path: &Path,
         f: impl FnOnce(&mut Blackboard) -> Result<T>,
     ) -> Result<T> {
-        let mut boards = self.boards.lock().unwrap_or_else(|e| e.into_inner());
-        if !boards.contains_key(db_path) {
-            let board = Blackboard::new(db_path).map_err(map_board_err)?;
-            boards.insert(db_path.to_path_buf(), board);
-        }
-        let Some(board) = boards.get_mut(db_path) else {
-            return Err(E::Io(std::io::Error::other("board cache missing")));
-        };
-        f(board)
+        let mut board = self.boards.checkout(db_path).map_err(map_board_err)?;
+        f(&mut board)
     }
 
     /// 串行化 SQLite 落盘与广播发布，杜绝多线程并发写库时 `seq` 乱序广播。
@@ -137,7 +133,7 @@ impl AgentOsKernel {
                 merge_lock: Mutex::new(()),
                 transcripts: Mutex::new(HashMap::new()),
                 transcript_io: Mutex::new(()),
-                boards: Mutex::new(HashMap::new()),
+                boards: Default::default(),
                 notify: Mutex::new(notify),
                 coord: Default::default(),
             }),
@@ -193,8 +189,11 @@ impl AgentOsKernel {
         })?;
         if let Some(err) = pre_err {
             let _ = std::fs::remove_dir_all(&runtime_dir);
-            super::session_meta::fail_goal_rollback(&db, &goal_id);
-            return Err(map_board_err(err));
+            let original = map_board_err(err);
+            return Err(rollback_error(
+                original,
+                super::session_meta::fail_goal_rollback(&db, &goal_id),
+            ));
         }
         let cfg = RootConfig {
             workspace_id: workspace_id.to_owned(), repo_root: repo_root.to_path_buf(), db_path: db.clone(),
@@ -208,14 +207,16 @@ impl AgentOsKernel {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&runtime_dir);
-                super::session_meta::fail_goal_rollback(&db, &goal_id);
-                return Err(err);
+                return Err(rollback_error(
+                    err,
+                    super::session_meta::fail_goal_rollback(&db, &goal_id),
+                ));
             }
         };
         self.inner.budgets.set_goal_exec_limit(goal_id.clone(), max_exec_ms);
         let view = self.inner.with_board(&db, |board| {
             let rec = board.get_goal(&goal_id).map_err(map_board_err)?.unwrap_or(goal);
-            Ok(super::session_meta::goal_view_with_meta(board, rec, Some(root_proc.process_id)))
+            super::session_meta::goal_view_with_meta(board, rec, Some(root_proc.process_id))
         })?;
         self.inner.emit(KernelNotice::GoalUpdated {
             workspace_id: workspace_id.to_owned(),
@@ -228,20 +229,21 @@ impl AgentOsKernel {
     pub fn list_goals(&self, workspace_id: &str, repo_root: &Path) -> Result<Vec<GoalView>> {
         let db = db_path(repo_root)?;
         if !db.exists() { return Ok(Vec::new()); }
-        self.inner.with_board(&db, |_| Ok(()))?;
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = lockbay_store::Blackboard::read_snapshot(&db).map_err(|e| crate::artifacts::ArtifactError::Io(std::io::Error::other(e)))?;
         // 锁外只枚举 Goal ID；锁内重读完整记录与 live_pid，避免跨代混合视图。
         let listed = board.list_goals(Some(workspace_id)).map_err(map_board_err)?;
         let goal_ids: Vec<GoalId> = listed.into_iter().map(|rec| rec.goal_id).collect();
+        drop(board);
         let mut out = Vec::with_capacity(goal_ids.len());
         for goal_id in goal_ids {
             let lock = self.inner.coord.goal_lock(&goal_id);
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = lock.lock().map_err(|_| E::Conflict("goal lock poisoned".into()))?;
+            let board = lockbay_store::Blackboard::read_snapshot(&db).map_err(|e| map_board_err(lockbay_store::BoardError::Store(e)))?;
             let Some(rec) = board.get_goal(&goal_id).map_err(map_board_err)? else { continue; };
             if rec.workspace_id != workspace_id { continue; }
-            let root_arc = self.inner.roots.lock().unwrap_or_else(|e| e.into_inner()).get(&goal_id).cloned();
-            let live_pid = root_arc.and_then(|r| r.lock().ok().map(|l| l.process_id.to_string()));
-            out.push(super::session_meta::goal_view_with_meta(&board, rec, live_pid));
+            let root_arc = self.inner.roots.lock().map_err(|_| E::Conflict("root registry poisoned".into()))?.get(&goal_id).cloned();
+            let live_pid = match root_arc { Some(r) => Some(r.lock().map_err(|_| E::Conflict("root lock poisoned".into()))?.process_id.to_string()), None => None };
+            out.push(super::session_meta::goal_view_with_meta(&board, rec, live_pid)?);
         }
         Ok(out)
     }

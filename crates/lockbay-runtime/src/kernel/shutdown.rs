@@ -52,10 +52,10 @@ impl KernelInner {
 }
 
 #[rustfmt::skip]
-fn open_board(root: &Path) -> Result<Option<Blackboard>, String> {
+fn open_board(root: &Path) -> Result<Option<super::board_pool::Lease>, String> {
     let db = db_path(root).map_err(|e| format!("ledger path error: {e}"))?;
     match db.try_exists() { Ok(false) => return Ok(None), Ok(true) => {}, Err(e) => return Err(format!("ledger access error: {e}")) }
-    Blackboard::new(&db).map(Some).map_err(|e| format!("ledger open error: {e}"))
+    crate::kernel::board_pool::checkout(&db).map(Some).map_err(|e| format!("ledger open error: {e}"))
 }
 #[rustfmt::skip]
 fn add_failure(report: &mut WorkspaceShutdownReport, target_id: &str, reason: impl Into<String>) {
@@ -124,7 +124,7 @@ fn shutdown_workspace(kernel: &AgentOsKernel, target: &ShutdownTarget, notify: &
     let inner = &kernel.inner;
     let mut report = WorkspaceShutdownReport { workspace_id: target.workspace_id.clone(), stopped_goals: 0, stopped_slots: 0, failed: Vec::new(), remaining: 0 };
     let mut board = match open_board(&target.repo_root) { Ok(board) => board, Err(err) => { add_failure(&mut report, "ledger", err); None } };
-    for gid in collect_goal_ids(inner, target, board.as_ref(), &mut report) {
+    for gid in collect_goal_ids(inner, target, board.as_deref(), &mut report) {
         if let Some(board) = board.as_mut() && let Err(err) = cancel_goal_asks(board, &gid) {
             add_failure(&mut report, gid.as_str(), format!("cancel asks failed: {err}"));
         }

@@ -4,14 +4,14 @@ use super::{
     handoff::perform_handoff_locked,
     rpc_wire::KernelNotice,
     service::AgentOsKernel,
-    wire::{GoalMessageRequest, GoalView, ProcessView},
+    wire::{GoalMessageRequest, GoalView},
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{GoalId, GoalState, ProcessState};
-use lockbay_store::{Blackboard, ProcessStatePatch};
+
 use serde_json::json;
 use std::{
     path::Path,
@@ -38,7 +38,7 @@ impl AgentOsKernel {
         let lock = self.inner.coord.goal_lock(goal_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let db = db_path(repo_root)?;
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
         let goal = board
             .get_goal(goal_id)
             .map_err(map_board_err)?
@@ -95,24 +95,28 @@ impl AgentOsKernel {
         if let Ok(mut live) = live_arc.lock() {
             live.turns = live.turns.saturating_add(1);
         }
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
         let updated = board
             .get_goal(goal_id)
             .map_err(map_board_err)?
             .ok_or_else(|| E::Missing(format!("Goal not found: {goal_id}")))?;
-        Ok(super::session_meta::goal_view_with_meta(
+        super::session_meta::goal_view_with_meta(
             &board,
             updated,
             Some(proc_id.to_string()),
-        ))
+        )
     }
 
     pub fn cancel_goal(&self, repo_root: &Path, goal_id: &GoalId) -> Result<GoalView> {
         let lock = self.inner.coord.goal_lock(goal_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cleanup = self.inner.coord.cleanup_lock(goal_id);
+        let _cleanup_guard = cleanup
+            .lock()
+            .map_err(|_| E::Conflict("cleanup lock poisoned".into()))?;
         self.inner
             .children
-            .cancel_goal_children(&self.inner, goal_id);
+            .cancel_goal_children(&self.inner, goal_id)?;
         let live_opt = self
             .inner
             .roots
@@ -132,60 +136,29 @@ impl AgentOsKernel {
         self.inner.tokens.revoke_goal(goal_id);
 
         let db = db_path(repo_root)?;
-        let mut board = Blackboard::new(&db).map_err(map_board_err)?;
-        if let Some(proc_id) = killed_pid.clone()
-            && let Some(rec) = board.get_process(&proc_id).map_err(map_board_err)?
-            && rec.state.is_live()
-        {
-            let _ = board.update_process_state(
-                &proc_id,
-                &ProcessStatePatch {
-                    next_state: ProcessState::Cancelled,
-                    worktree_path: None,
-                    snapshot_commit: None,
-                    exit_summary: Some("Cancelled by user".into()),
-                },
-            );
-            if let Ok(reaped) = board.update_process_state(
-                &proc_id,
-                &ProcessStatePatch {
-                    next_state: ProcessState::Reaped,
-                    worktree_path: None,
-                    snapshot_commit: None,
-                    exit_summary: None,
-                },
-            ) {
-                let ws = board
-                    .get_goal(goal_id)
-                    .ok()
-                    .flatten()
-                    .map(|g| g.workspace_id)
-                    .unwrap_or_default();
-                self.inner.emit(KernelNotice::ProcessReaped {
-                    workspace_id: ws,
-                    payload: ProcessView::from(reaped),
-                });
-            }
+        let mut board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
+        if let Some(proc_id)=&killed_pid {
+        let goal=board.get_goal(goal_id).map_err(map_board_err)?.ok_or_else(||E::Missing(goal_id.to_string()))?;
+        super::handoff::reap_in_db(&self.inner,&mut board,&goal.workspace_id,proc_id,(ProcessState::Cancelled,"Cancelled by user".into()))?;
         }
         let updated = board
             .update_goal_state(goal_id, GoalState::Cancelled)
             .map_err(map_board_err)?;
         let ws = updated.workspace_id.clone();
-        let _ = cleanup_goal_worktrees(repo_root, goal_id);
+        drop(board);
+        if let Err(error)=cleanup_goal_worktrees(repo_root, goal_id) { tracing::error!(%error,"worktree retained"); }
         self.inner.budgets.clear_goal(goal_id);
         self.inner.prune_transcript_if_idle(goal_id);
-        drop(board);
-        super::session_meta::mark_failure(&db, goal_id, "cancelled", false);
+        super::session_meta::mark_failure(&db, goal_id, "cancelled", false)?;
         if let Some(pid) = killed_pid {
-            let _ = super::budget_tracker::flush_pending_usage(&db, goal_id, &pid);
-            super::budget_tracker::clear_process_usage_state(&db, &pid);
+            super::budget_tracker::flush_usage_state(&db, goal_id, &pid)?;
         }
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
         let rec = board
             .get_goal(goal_id)
             .map_err(map_board_err)?
             .unwrap_or(updated);
-        let view = super::session_meta::goal_view_with_meta(&board, rec, None);
+        let view = super::session_meta::goal_view_with_meta(&board, rec, None)?;
         self.inner.emit(KernelNotice::GoalUpdated {
             workspace_id: ws,
             payload: view.clone(),
@@ -225,6 +198,7 @@ impl AgentOsKernel {
                 victims.push((gid, removed_arc));
             }
         }
+        self.inner.boards.evict(workspace_id);
         let mut tx_guard = self
             .inner
             .transcripts
@@ -249,6 +223,7 @@ mod tests {
     use lockbay_core::{
         CapMask, ContextMode, IsolationMode, PermissionMode, ProcessId, ProcessKind, TranscriptKind,
     };
+    use lockbay_store::Blackboard;
     use lockbay_store::{NewGoal, NewProcess, usage::Limits};
     use std::path::PathBuf;
     use tempfile::tempdir;

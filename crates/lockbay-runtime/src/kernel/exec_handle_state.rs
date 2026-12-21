@@ -9,7 +9,6 @@ use super::super::{
 use super::RootState;
 use crate::artifacts::Result;
 use lockbay_core::{GoalId, ProcessId, ProcessState};
-use lockbay_store::Blackboard;
 use serde_json::json;
 use std::sync::{Arc, atomic::Ordering};
 
@@ -19,7 +18,7 @@ fn update_root_state(
     proc_id: &ProcessId,
     state: ProcessState,
 ) {
-    if let Ok(mut board) = Blackboard::new(&cfg.db_path)
+    if let Ok(mut board) = crate::kernel::board_pool::checkout(&cfg.db_path)
         && let Ok(record) = board.update_process_state(proc_id, &state_only(state))
     {
         inner.emit(KernelNotice::ProcessUpdated {

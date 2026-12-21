@@ -37,8 +37,9 @@ fn legacy_migration_and_unreported_are_distinct_from_zero() -> Result {
     let home = tempfile::tempdir()?;
     let path = home.path().join("board.db");
     Blackboard::new(&path)?.create(&task("task"))?;
-    rusqlite::Connection::open(&path)?
-        .execute_batch("DROP TABLE meter_requests; DROP TABLE meter_limits;")?;
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "PRAGMA user_version=0; DROP TABLE meter_requests; DROP TABLE meter_limits;",
+    )?;
     let mut board = Blackboard::new(&path)?;
     let first = owner();
     let base = board.usage("task")?;
@@ -211,6 +212,123 @@ fn late_actuals_exceed_i64_without_wrapping_or_moving_tasks() -> Result {
             .as_deref(),
         Some("Task budget exhausted")
     );
+    Ok(())
+}
+
+#[test]
+fn skipped_settlement_update_rolls_back_and_retries_after_trigger_removed() -> Result {
+    use lockbay_core::{
+        CapMask, ContextMode, GoalId, IsolationMode, PermissionMode, ProcessId, ProcessKind,
+    };
+    use lockbay_store::{
+        BoardError, NewGoal, NewProcess,
+        usage::{Charge, Limits, UsageApply, UsageRequest},
+    };
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("board.db");
+    let mut board = Blackboard::new(&path)?;
+    let goal_id: GoalId = "goal-usage0001".parse()?;
+    let proc_id: ProcessId = "proc-usage0001".parse()?;
+    board.create_goal(&NewGoal {
+        goal_id: goal_id.clone(),
+        workspace_id: "ws-1".into(),
+        title: "Usage".into(),
+        prompt: "p".into(),
+        permission_mode: PermissionMode::Auto,
+        isolation_mode: IsolationMode::Worktree,
+        model_name: None,
+        reasoning_effort: None,
+        reference_dirs: vec![],
+        usage_limits: Limits {
+            tokens: Some(100),
+            cost: None,
+        },
+    })?;
+    board.create_process(&NewProcess {
+        process_id: proc_id.clone(),
+        goal_id: goal_id.clone(),
+        parent_id: None,
+        kind: ProcessKind::Root,
+        isolation_mode: IsolationMode::Worktree,
+        context_mode: ContextMode::Persistent,
+        cap_mask: CapMask::for_kind(ProcessKind::Root),
+        depth: 0,
+        generation: 1,
+        preset_id: "claude".into(),
+        model_name: None,
+        reasoning_effort: None,
+        worktree_path: None,
+    })?;
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.execute_batch(
+        "CREATE TRIGGER skip_settlement BEFORE UPDATE ON process_meter_requests \
+         BEGIN SELECT RAISE(IGNORE); END;",
+    )?;
+    let charge = Charge {
+        currency: "USD".into(),
+        minor: 13,
+    };
+    let fresh = UsageRequest {
+        goal_id: &goal_id,
+        process_id: &proc_id,
+        request_id: "r3-fresh",
+        tokens: Some(50),
+        cost: Some(charge.clone()),
+    };
+    assert!(matches!(
+        board.apply_process_usage(&fresh),
+        Err(BoardError::Conflict(_))
+    ));
+    let rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM process_meter_requests WHERE request_id='r3-fresh';",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(rows, 0, "failed settlement must roll back its INSERT");
+    assert_eq!(board.goal_usage(&goal_id)?.requests, 0);
+    conn.execute(
+        "INSERT INTO process_meter_requests(request_id,goal_id,process_id) \
+         VALUES('r3-admit',?1,?2);",
+        [goal_id.as_str(), proc_id.as_str()],
+    )?;
+    let admitted = UsageRequest {
+        goal_id: &goal_id,
+        process_id: &proc_id,
+        request_id: "r3-admit",
+        tokens: Some(10),
+        cost: Some(charge),
+    };
+    assert!(matches!(
+        board.apply_process_usage(&admitted),
+        Err(BoardError::Conflict(_))
+    ));
+    let still_null: Option<i64> = conn.query_row(
+        "SELECT tokens FROM process_meter_requests WHERE request_id='r3-admit';",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(still_null, None, "failed update must not alter the row");
+    conn.execute_batch("DROP TRIGGER skip_settlement;")?;
+    match board.apply_process_usage(&admitted)? {
+        UsageApply::Applied(usage) => {
+            assert_eq!(usage.requests, 1);
+            assert_eq!(usage.tokens, Some(10));
+            assert_eq!(usage.costs.get("USD"), Some(&13));
+        }
+        UsageApply::Duplicate(_) => return Err("supplementary settlement must apply".into()),
+    }
+    match board.apply_process_usage(&fresh)? {
+        UsageApply::Applied(usage) => {
+            assert_eq!(usage.requests, 2);
+            assert_eq!(usage.tokens, Some(60));
+            assert_eq!(usage.costs.get("USD"), Some(&26));
+        }
+        UsageApply::Duplicate(_) => return Err("fresh settlement must apply".into()),
+    }
+    assert!(matches!(
+        board.apply_process_usage(&fresh)?,
+        UsageApply::Duplicate(_)
+    ));
     Ok(())
 }
 

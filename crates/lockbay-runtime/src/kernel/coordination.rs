@@ -8,6 +8,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct GoalCoordinator {
     locks: Mutex<HashMap<GoalId, Arc<Mutex<()>>>>,
+    cleanup_locks: Mutex<HashMap<GoalId, Arc<Mutex<()>>>>,
     epochs: Mutex<HashMap<GoalId, u64>>,
     process_epochs: Mutex<HashMap<ProcessId, (GoalId, u64)>>,
 }
@@ -15,6 +16,15 @@ pub(super) struct GoalCoordinator {
 impl GoalCoordinator {
     pub(super) fn goal_lock(&self, goal_id: &GoalId) -> Arc<Mutex<()>> {
         self.locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(goal_id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub(super) fn cleanup_lock(&self, goal_id: &GoalId) -> Arc<Mutex<()>> {
+        self.cleanup_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(goal_id.clone())

@@ -12,7 +12,7 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{CapMask, GoalId, ProcessState};
-use lockbay_store::{Blackboard, NewProcessAsk, ProcessAskRecord};
+use lockbay_store::{NewProcessAsk, ProcessAskRecord};
 use serde_json::json;
 use std::{path::Path, sync::Arc};
 
@@ -38,7 +38,7 @@ fn deliver_answer(
         ));
     }
     let safe_answer = redact_text(trimmed);
-    let mut board = Blackboard::new(db).map_err(map_board_err)?;
+    let mut board = crate::kernel::board_pool::checkout(db).map_err(map_board_err)?;
     let answered = board
         .reply_ask(&ask.ask_id, &safe_answer)
         .map_err(map_board_err)?;
@@ -87,7 +87,7 @@ impl AgentOsKernel {
             return Err(E::Invalid("question must be non-empty".into()));
         }
         let db = db_path(repo_root)?;
-        let mut board = Blackboard::new(&db).map_err(map_board_err)?;
+        let mut board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let proc_rec = board
             .get_process(&claims.process_id)
             .map_err(map_board_err)?
@@ -170,7 +170,7 @@ impl AgentOsKernel {
             return Err(E::Forbidden("process lacks REPLY capability".into()));
         }
         let db = db_path(repo_root)?;
-        let mut board = Blackboard::new(&db).map_err(map_board_err)?;
+        let mut board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let ask = board
             .get_ask(&req.ask_id)
             .map_err(map_board_err)?
@@ -215,7 +215,7 @@ impl AgentOsKernel {
         answer: &str,
     ) -> Result<ProcessAskView> {
         let db = db_path(repo_root)?;
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let ask = board
             .get_ask(ask_id)
             .map_err(map_board_err)?
@@ -238,7 +238,7 @@ impl AgentOsKernel {
         open_only: bool,
     ) -> Result<Vec<ProcessAskView>> {
         let db = db_path(repo_root)?;
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let rows = board.list_asks(goal_id, open_only).map_err(map_board_err)?;
         Ok(rows.into_iter().map(ProcessAskView::from).collect())
     }

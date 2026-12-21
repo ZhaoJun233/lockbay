@@ -2,34 +2,14 @@ use crate::{
     StoreError,
     task_record::{BoardError, NewTask, RetryPatch, TaskRecord, TaskStatus, map_row},
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use std::{collections::HashSet, fs, io, path::Path};
-
-const SCHEMA_SQL: &str = "
-CREATE TABLE IF NOT EXISTS tasks (
-    task_id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    prompt TEXT NOT NULL,
-    design_assets TEXT,
-    verify_cmd TEXT,
-    depends_on TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'PENDING',
-    assigned_agent_id TEXT,
-    worktree_id TEXT,
-    worktree_path TEXT,
-    base_commit TEXT,
-    snapshot_commit TEXT,
-    attempt_count INTEGER NOT NULL DEFAULT 0,
-    execution_ns INTEGER NOT NULL DEFAULT 0,
-    verification_ns INTEGER NOT NULL DEFAULT 0,
-    summary_result TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);";
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::{collections::HashSet, path::Path};
 
 const SELECT_COLS: &str = "task_id,title,prompt,design_assets,verify_cmd,depends_on,status,\
 assigned_agent_id,worktree_id,worktree_path,base_commit,snapshot_commit,attempt_count,\
 summary_result,created_at,updated_at";
+
+const LEGACY_NULL_COLUMNS: &[&str] = &["design_assets", "snapshot_commit"];
 
 const DEPENDENT_CHECK_SQL: &str = "SELECT c.task_id FROM tasks AS c WHERE c.status != 'COMPLETED' \
 AND EXISTS (SELECT 1 FROM json_each(c.depends_on) AS dep WHERE dep.value = ?1) LIMIT 1;";
@@ -38,34 +18,39 @@ pub struct Blackboard {
     pub(crate) conn: Connection,
 }
 
+/// 生成只读兼容投影：旧 v0 tasks 缺历史升级列时以 NULL 补位，不迁移数据库。
+fn task_select(conn: &Connection) -> Result<Option<String>, BoardError> {
+    let Some(cols) = crate::migration::table_columns(conn, "tasks")? else {
+        return Ok(None);
+    };
+    let mut select = Vec::with_capacity(16);
+    for name in SELECT_COLS.split(',') {
+        if cols.iter().any(|col| col == name) {
+            select.push(name.to_owned());
+        } else if LEGACY_NULL_COLUMNS.contains(&name) {
+            select.push(format!("NULL AS {name}"));
+        } else {
+            return Err(StoreError::Io(std::io::Error::other(format!(
+                "unsupported legacy tasks schema: missing {name}"
+            )))
+            .into());
+        }
+    }
+    Ok(Some(select.join(",")))
+}
+
 impl Blackboard {
     pub fn new(path: &Path) -> Result<Self, BoardError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(StoreError::from)?;
-        }
-        if let Ok(meta) = path.symlink_metadata()
-            && (!meta.is_file() || meta.is_symlink())
-        {
-            return Err(StoreError::Io(io::Error::other("unexpected blackboard file type")).into());
-        }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let conn = Connection::open_with_flags(path, flags).map_err(StoreError::from)?;
-        conn.execute_batch(
-            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;",
-        )
-        .map_err(StoreError::from)?;
-        conn.execute_batch(SCHEMA_SQL).map_err(StoreError::from)?;
-        ensure_columns(&conn)?;
-        conn.execute_batch(crate::usage::SCHEMA)
-            .map_err(StoreError::from)?;
-        crate::goals::init_all(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn: crate::migration::open(path, true)?,
+        })
     }
 
     pub fn list(&self) -> Result<Vec<TaskRecord>, BoardError> {
-        let sql = format!("SELECT {SELECT_COLS} FROM tasks ORDER BY created_at ASC, rowid ASC;");
+        let Some(select) = task_select(&self.conn)? else {
+            return Ok(Vec::new());
+        };
+        let sql = format!("SELECT {select} FROM tasks ORDER BY created_at ASC, rowid ASC;");
         let mut stmt = self.conn.prepare(&sql).map_err(StoreError::from)?;
         let rows = stmt
             .query_map([], map_row)
@@ -197,37 +182,11 @@ impl Blackboard {
     }
 }
 
-fn ensure_columns(conn: &Connection) -> Result<(), BoardError> {
-    let mut stmt = conn
-        .prepare("PRAGMA table_info(tasks);")
-        .map_err(StoreError::from)?;
-    let cols: HashSet<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))
-        .map_err(StoreError::from)?
-        .collect::<Result<_, _>>()
-        .map_err(StoreError::from)?;
-    if !cols.contains("snapshot_commit") {
-        conn.execute("ALTER TABLE tasks ADD COLUMN snapshot_commit TEXT;", [])
-            .map_err(StoreError::from)?;
-    }
-    if !cols.contains("design_assets") {
-        conn.execute("ALTER TABLE tasks ADD COLUMN design_assets TEXT;", [])
-            .map_err(StoreError::from)?;
-    }
-    for column in ["execution_ns", "verification_ns"] {
-        if !cols.contains(column) {
-            conn.execute(
-                &format!("ALTER TABLE tasks ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
-                [],
-            )
-            .map_err(StoreError::from)?;
-        }
-    }
-    Ok(())
-}
-
 fn fetch_task(conn: &Connection, task_id: &str) -> Result<Option<TaskRecord>, BoardError> {
-    let sql = format!("SELECT {SELECT_COLS} FROM tasks WHERE task_id = ?1;");
+    let Some(select) = task_select(conn)? else {
+        return Ok(None);
+    };
+    let sql = format!("SELECT {select} FROM tasks WHERE task_id = ?1;");
     match conn
         .query_row(&sql, [task_id], map_row)
         .optional()

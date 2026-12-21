@@ -8,6 +8,9 @@ mod blackboard;
 mod execution;
 mod file_lock;
 pub mod goals;
+mod migration;
+mod migration_validate;
+mod pool_health;
 pub mod processes;
 mod recovery;
 mod registry;
@@ -22,6 +25,7 @@ pub use blackboard::Blackboard;
 pub mod memory;
 pub use execution::{Attempt, ExecutionTime, Step};
 pub use goals::{GoalHandoffRecord, GoalRecord, NewGoal, NewGoalHandoff};
+pub use pool_health::ConnectionHealth;
 pub use processes::{
     AskStatus, NewProcess, NewProcessAsk, NewProcessVerdict, ProcessAskRecord, ProcessRecord,
     ProcessStatePatch, ProcessVerdictRecord,

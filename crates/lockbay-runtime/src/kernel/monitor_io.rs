@@ -2,7 +2,9 @@ pub(super) use super::transcript::monitor_emit::{
     emit_items, finish_delta, flush_delta, tick_delta,
 };
 use super::{
-    budget_tracker::{flush_pending_usage, goal_exhausted_with_pending, ingest_stdout_usage},
+    budget_tracker::{
+        UsageStatus, flush_pending_usage, goal_exhausted_with_pending, ingest_stdout_usage,
+    },
     budget_tree::cascade_kill_goal,
     input_queue::StartupGate,
     process_log::{ProcessLogBinding, ProcessLogStore},
@@ -76,9 +78,14 @@ impl OutputContext {
 }
 
 pub(super) fn flush_process_usage(inner: &Arc<KernelInner>, ctx: &OutputContext) {
-    let _ = flush_pending_usage(&ctx.db_path, &ctx.goal_id, &ctx.proc_id);
-    if ctx.is_current_root(inner) {
-        super::session_meta::refresh_confirmed_seq(&ctx.db_path, &ctx.goal_id);
+    if let Err(error) = flush_pending_usage(&ctx.db_path, &ctx.goal_id, &ctx.proc_id) {
+        tracing::error!(%error, "usage flush failed");
+        return;
+    }
+    if ctx.is_current_root(inner)
+        && let Err(error) = super::session_meta::refresh_confirmed_seq(&ctx.db_path, &ctx.goal_id)
+    {
+        tracing::error!(%error, "confirmed_seq refresh failed");
     }
 }
 
@@ -169,17 +176,34 @@ pub(super) fn consume_safe_line(
     if ctx.is_current_root(inner) {
         super::session_meta::capture_provider_session(&ctx.db_path, &ctx.goal_id, raw_line);
     }
-    if ingest_usage_lines(ctx, pipeline.exec_id(), raw_line)
-        && goal_exhausted_with_pending(&ctx.db_path, &ctx.goal_id, &ctx.proc_id)
-    {
-        let _ = flush_delta(inner, ctx, pipeline, FlushReason::AbnormalExit);
-        cascade_kill_goal(
-            inner,
-            &ctx.repo_root,
-            &ctx.goal_id,
-            "Goal usage budget exhausted",
-        );
-        return LineControl::Stop;
+    let ingested = match ingest_usage_lines(ctx, pipeline.exec_id(), raw_line) {
+        Ok(status) => status,
+        Err(error) => {
+            tracing::error!(%error, "usage ingest failed; stopping process");
+            return LineControl::Stop;
+        }
+    };
+    if ingested == UsageStatus::Applied {
+        let exhausted = match goal_exhausted_with_pending(&ctx.db_path, &ctx.goal_id, &ctx.proc_id)
+        {
+            Ok(exhausted) => exhausted,
+            Err(error) => {
+                tracing::error!(%error,"usage read failed; stopping process");
+                return LineControl::Stop;
+            }
+        };
+        if exhausted {
+            let _ = flush_delta(inner, ctx, pipeline, FlushReason::AbnormalExit);
+            if let Err(error) = cascade_kill_goal(
+                inner,
+                &ctx.repo_root,
+                &ctx.goal_id,
+                "Goal usage budget exhausted",
+            ) {
+                tracing::error!(%error, "budget cascade failed");
+            }
+            return LineControl::Stop;
+        }
     }
     if safe_line.is_empty() {
         return LineControl::Continue;
@@ -196,12 +220,20 @@ pub(super) fn consume_safe_line(
     }
 }
 
-fn ingest_usage_lines(ctx: &OutputContext, exec_id: &str, raw_line: &str) -> bool {
-    let mut ingested = false;
+fn ingest_usage_lines(
+    ctx: &OutputContext,
+    exec_id: &str,
+    raw_line: &str,
+) -> Result<UsageStatus, lockbay_store::BoardError> {
+    let mut status = UsageStatus::NoUsage;
     for line in raw_line.lines() {
-        if ingest_stdout_usage(&ctx.db_path, &ctx.goal_id, &ctx.proc_id, exec_id, line) {
-            ingested = true;
+        match ingest_stdout_usage(&ctx.db_path, &ctx.goal_id, &ctx.proc_id, exec_id, line)? {
+            UsageStatus::Applied => status = UsageStatus::Applied,
+            UsageStatus::Duplicate if status == UsageStatus::NoUsage => {
+                status = UsageStatus::Duplicate;
+            }
+            _ => {}
         }
     }
-    ingested
+    Ok(status)
 }

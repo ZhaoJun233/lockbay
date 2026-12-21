@@ -1,7 +1,7 @@
 use super::{AgentOsKernel, DEFAULT_WORKTREE_TTL_SECS};
 use crate::{
     artifacts::{ArtifactError, Result},
-    tasks::logs::db_path,
+    tasks::{logs::db_path, map_board_err},
     worktrees::inventory,
 };
 use chrono::{DateTime, Utc};
@@ -48,36 +48,49 @@ impl Item {
             disabled_reason: "首版仅开放只读台账与可用的 Diff，合并与拆解由内核仲裁负责。",
         }
     }
-    fn classify(&mut self, board: &Blackboard, proc: ProcessRecord, live: bool, ttl: Duration) {
+    fn classify(
+        &mut self,
+        board: &Blackboard,
+        proc: ProcessRecord,
+        live: bool,
+        ttl: Duration,
+    ) -> Result<()> {
         self.ownership = "process";
         self.goal_id = Some(proc.goal_id.to_string());
         self.process_id = Some(proc.process_id.to_string());
         if live || proc.state.is_live() {
             self.status = "live";
             self.retention_reason = "live";
-            return;
+            return Ok(());
         }
-        let Ok(Some(goal)) = board.get_goal(&proc.goal_id) else {
-            return;
-        };
+        let goal = board
+            .get_goal(&proc.goal_id)
+            .map_err(map_board_err)?
+            .ok_or_else(|| ArtifactError::Missing(proc.goal_id.to_string()))?;
         self.status = proc.state.as_str();
         if goal.state.is_terminal() {
             self.retention_reason = "terminal_goal";
         } else if proc.kind != ProcessKind::Worker {
             self.retention_reason = "non_worker";
-        } else if let Ok(updated) = DateTime::parse_from_rfc3339(&proc.updated_at)
-            && let Ok(delta) = chrono::Duration::from_std(ttl)
-            && let Some(expiry) = updated.with_timezone(&Utc).checked_add_signed(delta)
-        {
+        } else {
+            let updated = DateTime::parse_from_rfc3339(&proc.updated_at)
+                .map_err(|e| ArtifactError::Conflict(e.to_string()))?;
+            let delta = chrono::Duration::from_std(ttl)
+                .map_err(|e| ArtifactError::Invalid(e.to_string()))?;
+            let expiry = updated
+                .with_timezone(&Utc)
+                .checked_add_signed(delta)
+                .ok_or_else(|| ArtifactError::Conflict("expiry overflow".into()))?;
             self.expires_at = Some(expiry.to_rfc3339());
             self.retention_reason = "worker_ttl";
         }
+        Ok(())
     }
 }
 impl AgentOsKernel {
     pub fn worktree_ledger(&self, root: &Path, ttl: Duration) -> Result<WorktreeLedger> {
         let ids = inventory(root)?;
-        let live = self.live_process_ids();
+        let live = self.live_process_ids()?;
         let path = db_path(root)?;
         let board = if path.try_exists()? {
             Some(
@@ -89,12 +102,14 @@ impl AgentOsKernel {
         };
         let tasks = board
             .as_ref()
-            .and_then(|b| b.task_worktree_ids().ok())
+            .map(Blackboard::task_worktree_ids)
+            .transpose()
+            .map_err(|e| ArtifactError::Conflict(e.to_string()))?
             .unwrap_or_default();
         let mut items = Vec::with_capacity(ids.len());
         for (id, branch) in ids {
             let mut item = Item::new(id, branch);
-            identify(&mut item, board.as_ref(), &tasks, &live, ttl);
+            identify(&mut item, board.as_ref(), &tasks, &live, ttl)?;
             items.push(item);
         }
         Ok(WorktreeLedger {
@@ -111,7 +126,7 @@ fn identify(
     tasks: &HashSet<String>,
     live: &HashSet<ProcessId>,
     ttl: Duration,
-) {
+) -> Result<()> {
     let id = &item.worktree_id;
     if !id.starts_with("proc-") {
         if tasks.contains(id) {
@@ -119,20 +134,21 @@ fn identify(
             item.retention_reason = "task";
             item.disabled_reason = "只读台账，请在任务工作区管理任务工作树。";
         }
-        return;
+        return Ok(());
     }
     let Ok(pid) = id.parse::<ProcessId>() else {
-        return;
+        return Ok(());
     };
     let active = live.contains(&pid);
     if let Some(b) = board
-        && let Ok(Some(proc)) = b.get_process(&pid)
+        && let Some(proc) = b.get_process(&pid).map_err(map_board_err)?
     {
-        item.classify(b, proc, active, ttl);
+        item.classify(b, proc, active, ttl)?;
     } else if active {
         item.ownership = "process";
         item.process_id = Some(pid.to_string());
         item.status = "live";
         item.retention_reason = "live";
     }
+    Ok(())
 }

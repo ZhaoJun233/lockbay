@@ -4,7 +4,7 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{ContextMode, ProcessKind};
-use lockbay_store::{Blackboard, GoalRecord, ProcessRecord};
+use lockbay_store::{GoalRecord, ProcessRecord};
 use std::path::Path;
 
 pub(super) struct ChildSpawnInput {
@@ -32,7 +32,7 @@ pub(super) fn load_goal_parent(
     repo_root: &Path,
 ) -> Result<(GoalRecord, ProcessRecord)> {
     let db = db_path(repo_root)?;
-    let board = Blackboard::new(&db).map_err(map_board_err)?;
+    let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
     let goal = board
         .get_goal(&claims.goal_id)
         .map_err(map_board_err)?

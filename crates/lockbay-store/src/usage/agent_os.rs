@@ -68,8 +68,8 @@ fn accumulate(usage: &mut Usage, row: &rusqlite::Row<'_>) -> Result<(), BoardErr
 
 pub(super) fn read_goal_usage(db: &Connection, goal_id: &GoalId) -> Result<Usage, BoardError> {
     require_goal(db, goal_id)?;
-    let limits = db
-        .query_row(
+    let limits = if crate::migration::table_exists(db, "goal_meter_limits")? {
+        db.query_row(
             "SELECT tokens,currency,minor FROM goal_meter_limits WHERE goal_id = ?1;",
             [goal_id.as_str()],
             |row| {
@@ -81,7 +81,10 @@ pub(super) fn read_goal_usage(db: &Connection, goal_id: &GoalId) -> Result<Usage
         )
         .optional()
         .map_err(StoreError::from)?
-        .unwrap_or_default();
+        .unwrap_or_default()
+    } else {
+        Limits::default()
+    };
     let mut usage = Usage {
         limits,
         tokens: None,
@@ -90,6 +93,9 @@ pub(super) fn read_goal_usage(db: &Connection, goal_id: &GoalId) -> Result<Usage
         missing_tokens: 0,
         missing_cost: 0,
     };
+    if !crate::migration::table_exists(db, "process_meter_requests")? {
+        return Ok(usage);
+    }
     let mut stmt = db
         .prepare("SELECT tokens,currency,minor FROM process_meter_requests WHERE goal_id = ?1;")
         .map_err(StoreError::from)?;
@@ -102,6 +108,9 @@ pub(super) fn read_goal_usage(db: &Connection, goal_id: &GoalId) -> Result<Usage
 
 impl Blackboard {
     pub fn goal_usage(&self, goal_id: &GoalId) -> Result<Usage, BoardError> {
+        if !self.conn.is_autocommit() {
+            return read_goal_usage(&self.conn, goal_id);
+        }
         let tx = self
             .conn
             .unchecked_transaction()
@@ -119,6 +128,9 @@ impl Blackboard {
             missing_tokens: 0,
             missing_cost: 0,
         };
+        if !crate::migration::table_exists(&self.conn, "process_meter_requests")? {
+            return Ok(usage);
+        }
         let mut stmt = self
             .conn
             .prepare(
@@ -140,6 +152,9 @@ impl Blackboard {
     ) -> Result<BTreeMap<String, Usage>, BoardError> {
         require_goal(&self.conn, goal_id)?;
         let mut by_proc: BTreeMap<String, Usage> = BTreeMap::new();
+        if !crate::migration::table_exists(&self.conn, "process_meter_requests")? {
+            return Ok(by_proc);
+        }
         let mut stmt = self
             .conn
             .prepare(

@@ -84,6 +84,9 @@ const SAMPLE_GOAL = {
   reasoning_effort: "high",
   reference_dirs: [],
   usage_limits: { tokens: 200000, cost: { currency: "USD", minor: 500 } },
+  source_goal_id: null,
+  can_resume: false,
+  resume_reason: null,
   root_process_id: "proc-root-1",
   created_at: "2026-12-15T00:00:00Z",
   updated_at: "2026-12-15T00:01:00Z",
@@ -151,6 +154,7 @@ describe("Phase 3A Agent OS contracts, transcriptWs, and global shortcuts", () =
       resolved_path: "/usr/bin/codex",
       model_name: "GPT-5.3-Codex",
       reasoning_effort: "xhigh",
+      default_cli_model: null,
       supported_reasoning_efforts: ["low", "medium", "high", "xhigh"],
     });
     expect(preset.model_name).toBe("GPT-5.3-Codex");
@@ -201,6 +205,10 @@ describe("Phase 3A Agent OS contracts, transcriptWs, and global shortcuts", () =
       payload: SAMPLE_GOAL,
     });
     expect(isAgentOsWsEvent(wsEvent)).toBe(true);
+    expect(AgentOsGoalSchema.safeParse({ ...SAMPLE_GOAL, can_resume: null }).success).toBe(false);
+    expect(AgentOsGoalSchema.safeParse({ ...SAMPLE_GOAL, resume_reason: undefined }).success).toBe(
+      false,
+    );
     expect(WsEventSchema.safeParse(wsEvent).success).toBe(true);
 
     expect(PermissionModeSchema.safeParse("yolo").success).toBe(false);

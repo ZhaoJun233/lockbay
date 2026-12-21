@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use rusqlite::{Connection, types::ValueRef};
 use serde_json::{Map, Value};
 use std::{io, path::Path};
 
@@ -21,11 +21,40 @@ impl WorktreeTasks {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self { connection: None }),
             Err(e) => return Err(e.into()),
         }
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        conn.execute_batch("PRAGMA trusted_schema=OFF;")?;
+        let canonical = dunce::canonicalize(path)?;
+        let zone = canonical
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str());
+        let file = canonical.file_name().and_then(|name| name.to_str());
+        let eq = |left: &str, right: &str| {
+            if cfg!(windows) {
+                left.eq_ignore_ascii_case(right)
+            } else {
+                left == right
+            }
+        };
+        let zone_match = zone.filter(|name| eq(name, ".harness") || eq(name, ".lockbay"));
+        if let Some(zone) = zone_match
+            && file.is_some_and(|name| eq(name, "blackboard.db"))
+            && let Some(root) = canonical.parent().and_then(Path::parent)
+        {
+            let peer_zone = if eq(zone, ".harness") {
+                ".lockbay"
+            } else {
+                ".harness"
+            };
+            let peer = root.join(peer_zone).join("blackboard.db");
+            match peer.symlink_metadata() {
+                Ok(_) => {
+                    return Err(io::Error::other("ambiguous blackboard database layout").into());
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let conn =
+            crate::migration::open(path, false).map_err(|e| io::Error::other(e.to_string()))?;
         Ok(Self {
             connection: Some(conn),
         })

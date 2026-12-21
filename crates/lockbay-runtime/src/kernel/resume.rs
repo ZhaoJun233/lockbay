@@ -9,7 +9,7 @@ use crate::{
 };
 use lockbay_core::{GoalId, GoalState, IsolationMode, PermissionMode, ProcessKind};
 use lockbay_store::{
-    Blackboard, GoalRecord,
+    GoalRecord,
     agent_sessions::{AgentSessionMeta, NewAgentSessionMeta},
     usage::{Charge, Limits, Usage},
 };
@@ -169,10 +169,9 @@ impl AgentOsKernel {
         let key = validate_key(req.idempotency_key.as_deref())?;
         let db = db_path(repo_root)?;
         if !db.exists() { return Err(E::Missing(format!("Goal not found: {source_goal_id}"))); }
-        self.inner.with_board(&db, |_| Ok(()))?;
         let lock = self.inner.coord.goal_lock(source_goal_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
         let goal = board.get_goal(source_goal_id).map_err(map_board_err)?.ok_or_else(|| E::Missing(format!("Goal not found: {source_goal_id}")))?;
         if let Some(key) = key.as_deref()
             && let Some(existing) = board.find_agent_session_by_idempotency_key(key).map_err(map_board_err)?
@@ -182,7 +181,7 @@ impl AgentOsKernel {
             {
                 let root_pid = board.list_processes(&existing.goal_id).map_err(map_board_err)?.into_iter()
                     .filter(|p| p.kind == ProcessKind::Root).max_by_key(|p| p.generation).map(|p| p.process_id.to_string());
-                return Ok(super::session_meta::goal_view_with_meta(&board, rec, root_pid));
+                return super::session_meta::goal_view_with_meta(&board, rec, root_pid);
             }
             return Err(E::Conflict("idempotency_key already used for another resume".into()));
         }
@@ -225,7 +224,7 @@ impl AgentOsKernel {
         let seed = ResumeSeed { source_goal_id: source_goal_id.clone(), provider_session_id: provider_session_id.clone(), confirmed_seq: plan.confirmed_seq };
         let created = self.create_goal_seeded(CreateGoalCall { workspace_id: &workspace_id, repo_root, terminals, req: create_req, seed: Some(seed) })?;
         let new_goal_id: GoalId = created.goal_id.parse().map_err(|_| E::Invalid("new goal_id is invalid".into()))?;
-        let mut board = Blackboard::new(&db).map_err(map_board_err)?;
+        let mut board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
         let result = board.upsert_agent_session_meta(&NewAgentSessionMeta {
             goal_id: new_goal_id.clone(), process_id: created.root_process_id.clone(),
             source_goal_id: Some(source_goal_id.clone()), provider_session_id,
@@ -238,7 +237,7 @@ impl AgentOsKernel {
             return Err(map_board_err(err));
         }
         let rec = board.get_goal(&new_goal_id).map_err(map_board_err)?.ok_or_else(|| E::Missing("resumed goal disappeared".into()))?;
-        Ok(super::session_meta::goal_view_with_meta(&board, rec, created.root_process_id.clone()))
+        super::session_meta::goal_view_with_meta(&board, rec, created.root_process_id.clone())
     }
 }
 

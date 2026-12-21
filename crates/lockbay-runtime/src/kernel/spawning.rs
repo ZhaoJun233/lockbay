@@ -108,13 +108,16 @@ impl SpawningSet {
             .map(|(pid, (gid, _))| (pid.clone(), gid.clone()))
             .collect()
     }
-    pub(super) fn snapshot(&self) -> Vec<ProcessId> {
-        self.map
+    pub(super) fn snapshot(&self) -> crate::artifacts::Result<Vec<ProcessId>> {
+        Ok(self
+            .map
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| {
+                crate::artifacts::ArtifactError::Conflict("spawning registry poisoned".into())
+            })?
             .keys()
             .cloned()
-            .collect()
+            .collect())
     }
 }
 

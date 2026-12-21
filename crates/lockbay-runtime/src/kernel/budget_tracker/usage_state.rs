@@ -15,6 +15,9 @@ pub(super) struct SeenKeys {
 }
 
 impl SeenKeys {
+    pub(super) fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
     pub(super) fn insert(&mut self, key: String) -> bool {
         if self.set.contains(&key) {
             return false;

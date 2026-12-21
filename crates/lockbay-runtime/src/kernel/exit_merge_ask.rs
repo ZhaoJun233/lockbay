@@ -1,5 +1,4 @@
 use super::super::child_monitor::ChildMeta;
-use lockbay_store::Blackboard;
 use std::{
     sync::atomic::Ordering,
     thread,
@@ -8,14 +7,13 @@ use std::{
 
 const MAX_ASK_DEFER: Duration = Duration::from_secs(600);
 
-fn has_open_ask_pending(meta: &ChildMeta) -> bool {
-    Blackboard::new(&meta.db_path).ok().is_some_and(|board| {
-        board
-            .list_asks(&meta.goal_id, true)
-            .is_ok_and(|asks| asks.iter().any(|ask| ask.from_process_id == meta.proc_id))
-    })
+fn has_open_ask_pending(meta: &ChildMeta) -> Result<bool, lockbay_store::BoardError> {
+    let board = lockbay_store::Blackboard::read_snapshot(&meta.db_path)?;
+    Ok(board
+        .list_asks(&meta.goal_id, true)?
+        .iter()
+        .any(|ask| ask.from_process_id == meta.proc_id))
 }
-
 fn allow_reap(pending: bool, cancelled: bool, timed_out: bool) -> bool {
     !cancelled && (!pending || timed_out)
 }
@@ -25,7 +23,13 @@ pub(crate) fn defer_for_open_ask(meta: &ChildMeta) -> bool {
     let deadline = Instant::now() + MAX_ASK_DEFER;
     loop {
         let cancelled = meta.cancel.load(Ordering::Acquire);
-        let pending = has_open_ask_pending(meta);
+        let pending = match has_open_ask_pending(meta) {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::error!(%error,"ask read failed");
+                return false;
+            }
+        };
         let timed_out = Instant::now() >= deadline;
         if !(pending && !cancelled) || timed_out {
             return allow_reap(pending, cancelled, timed_out);

@@ -1235,8 +1235,16 @@ for _ in sys.stdin:
     )
     .await?;
     assert_eq!(revoked.status, 401);
-    assert!(proc_worktree_dirs(&repo).is_empty());
-    assert!(proc_git_branches(&repo).is_empty());
+    assert!(
+        proc_worktree_dirs(&repo).is_empty(),
+        "remaining worktrees: {:?}",
+        proc_worktree_dirs(&repo)
+    );
+    assert!(
+        proc_git_branches(&repo).is_empty(),
+        "remaining branches: {:?}",
+        proc_git_branches(&repo)
+    );
 
     // Part 5D：模拟 daemon 崩溃强杀与重启启动期孤儿扫盘（sweep_orphans_on_startup）。
     let g3 = daemon
@@ -1283,7 +1291,7 @@ for _ in sys.stdin:
     let wd_pid = wd["process_id"].as_str().ok_or("missing wd")?.to_owned();
     let _ = read_env_file(&dump_dir.join(format!("{wd_pid}.json"))).await?;
 
-    // 额外植入无主孤儿目录与孤儿分支，验证启动期扫盘一并清除。
+    // 额外植入无主孤儿目录与孤儿分支，验证启动期扫盘保守保留归属不明目录和分支。
     let orphan_dir = repo.join(".lockbay/worktrees/proc-orphan99");
     fs::create_dir_all(&orphan_dir)?;
     fs::write(orphan_dir.join("stale.txt"), "orphan\n")?;
@@ -1305,7 +1313,7 @@ for _ in sys.stdin:
     assert_eq!(g3_after["state"], "FAILED");
     assert!(g3_after["root_process_id"].is_null());
 
-    // 断言所有历史 Goal 下 0 活跃/孤儿进程，仓库内 0 残留 proc-* Worktree、0 残留 lockbay/proc-* 分支！
+    // 断言所有历史 Goal 下 0 活跃/孤儿进程，仅保留归属不明的目录和分支。
     let all_goals = restarted
         .req(
             "GET",
@@ -1333,16 +1341,13 @@ for _ in sys.stdin:
             );
         }
     }
-    assert!(
-        proc_worktree_dirs(&repo).is_empty(),
-        "leftover proc worktrees: {:?}",
-        proc_worktree_dirs(&repo)
-    );
-    assert!(
-        proc_git_branches(&repo).is_empty(),
-        "leftover proc branches: {:?}",
-        proc_git_branches(&repo)
-    );
+    assert_eq!(proc_worktree_dirs(&repo).len(), 1);
+    assert!(orphan_dir.join("stale.txt").is_file());
+    assert_eq!(proc_git_branches(&repo).len(), 1);
+    git(
+        &repo,
+        &["show-ref", "--verify", "refs/heads/lockbay/proc-orphan99"],
+    )?;
     restarted.stop().await?;
     Ok(())
 }

@@ -69,7 +69,7 @@ pub(super) struct StartedExec {
 pub(super) fn spawn_exec_child(bp: &ExecBlueprint<'_>) -> Result<StartedExec> {
     let inner = bp.inner;
     let cfg = bp.cfg;
-    let resume_session = super::session_meta::provider_session_for(&cfg.db_path, &cfg.goal_id);
+    let resume_session = super::session_meta::provider_session_for(&cfg.db_path, &cfg.goal_id).map_err(crate::tasks::map_board_err)?;
     let spec = provider::LaunchRequest {
         repo_root: &cfg.repo_root,
         preset_id: &cfg.preset_id,
@@ -206,7 +206,7 @@ fn run_child_monitor(
     if meta.cancel.load(Ordering::Acquire) {
         return true;
     }
-    reap_exited_child(inner, &meta, outcome, stderr_present);
+    if let Err(error) = reap_exited_child(inner, &meta, outcome, stderr_present) { tracing::error!(%error, "child reap failed"); }
     true
 }
 
@@ -243,7 +243,7 @@ pub(super) fn spawn_child_monitors(inner: &Arc<KernelInner>, spec: ChildMonitorS
         }));
         let ended = match result {
             Ok(ended) => ended,
-            Err(_) => { settle_child_panic(&panic_inner, &panic_meta); true }
+            Err(_) => { if let Err(error) = settle_child_panic(&panic_inner, &panic_meta) { tracing::error!(%error, "child panic settlement failed"); } true }
         };
         if ended { ended_hub.mark_process_channel_ended(ended_proc.as_safe_id()); }
     });

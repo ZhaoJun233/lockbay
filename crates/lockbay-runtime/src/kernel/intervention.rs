@@ -10,7 +10,6 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{GoalId, ProcessId, ProcessState};
-use lockbay_store::Blackboard;
 use serde_json::json;
 use std::path::Path;
 
@@ -52,7 +51,7 @@ impl AgentOsKernel {
     ) -> Result<ProcessView> {
         let db = db_path(repo_root)?;
         let goal_id = {
-            let board = Blackboard::new(&db).map_err(map_board_err)?;
+            let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
             board
                 .get_process(proc_id)
                 .map_err(map_board_err)?
@@ -61,7 +60,7 @@ impl AgentOsKernel {
         };
         let lock = self.inner.coord.goal_lock(&goal_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut board = Blackboard::new(&db).map_err(map_board_err)?;
+        let mut board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let existing = board
             .get_process(proc_id)
             .map_err(map_board_err)?
@@ -144,7 +143,7 @@ impl AgentOsKernel {
         }
         let db = db_path(repo_root)?;
         let goal_id = {
-            let board = Blackboard::new(&db).map_err(map_board_err)?;
+            let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
             board
                 .get_process(proc_id)
                 .map_err(map_board_err)?
@@ -153,7 +152,7 @@ impl AgentOsKernel {
         };
         let lock = self.inner.coord.goal_lock(&goal_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let existing = board
             .get_process(proc_id)
             .map_err(map_board_err)?
@@ -233,6 +232,7 @@ impl AgentOsKernel {
 mod tests {
     use super::*;
     use lockbay_core::{CapMask, ContextMode, IsolationMode, PermissionMode, ProcessKind};
+    use lockbay_store::Blackboard;
     use lockbay_store::{NewGoal, NewProcess, NewProcessAsk, usage::Limits};
     use tempfile::tempdir;
 

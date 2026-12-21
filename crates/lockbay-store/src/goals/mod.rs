@@ -1,3 +1,4 @@
+mod failure_meta;
 mod handoffs;
 mod permission;
 mod record;
@@ -43,6 +44,9 @@ pub(crate) fn now_utc(conn: &Connection) -> Result<String, BoardError> {
 }
 
 fn fetch_goal(conn: &Connection, goal_id: &GoalId) -> Result<Option<GoalRecord>, BoardError> {
+    if !crate::migration::table_exists(conn, "goals")? {
+        return Ok(None);
+    }
     let sql = format!("SELECT {GOAL_COLS} FROM goals WHERE goal_id = ?1;");
     match conn
         .query_row(&sql, [goal_id.as_str()], record::map_goal_row)
@@ -135,6 +139,9 @@ impl Blackboard {
     }
 
     pub fn list_goals(&self, workspace_id: Option<&str>) -> Result<Vec<GoalRecord>, BoardError> {
+        if !crate::migration::table_exists(&self.conn, "goals")? {
+            return Ok(Vec::new());
+        }
         let rows = match workspace_id {
             Some(ws) => {
                 let sql = format!(

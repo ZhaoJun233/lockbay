@@ -105,8 +105,10 @@ fn finish_exit(
         | ExitDisposition::Completed
         | ExitDisposition::Failed { .. } => {}
     }
-    if is_current_exec(inner, &cfg.goal_id, target.proc_id, target.exec_seq) {
-        super::session_meta::refresh_confirmed_seq(&cfg.db_path, &cfg.goal_id);
+    if is_current_exec(inner, &cfg.goal_id, target.proc_id, target.exec_seq)
+        && let Err(error) = super::session_meta::refresh_confirmed_seq(&cfg.db_path, &cfg.goal_id)
+    {
+        tracing::error!(%error, "confirmed_seq refresh failed");
     }
 }
 
@@ -223,6 +225,10 @@ pub(super) fn spawn_io_monitors(
         let result = std::panic::catch_unwind(AssertUnwindSafe(move || {
             run_root_monitor(inner_ref, cfg_clone, target, capture);
         }));
-        if result.is_err() { settle_root_panic(&panic_inner, &panic_cfg, &panic_proc); }
+        if result.is_err()
+            && let Err(error) = settle_root_panic(&panic_inner, &panic_cfg, &panic_proc)
+        {
+            tracing::error!(%error, "root panic settlement failed");
+        }
     });
 }

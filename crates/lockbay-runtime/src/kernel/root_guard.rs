@@ -1,11 +1,12 @@
 pub(super) use super::exec_handle::LiveRoot;
 use super::{
     child_monitor::{ExecBlueprint, spawn_exec_child},
+    child_prep::{cleanup_worktree, rollback_error, rollback_failed_spawn},
     child_proc::ExecClock,
     exec_handle::{
         RootState, RunningHook, TurnLauncher, TurnRequest, TurnStart, update_running_state,
     },
-    handoff::{reap_in_db, state_only},
+    handoff::state_only,
     model::prepare_cwd,
     policy_gate::PolicyGate,
     provider::{self, RootPolicy},
@@ -17,13 +18,12 @@ use crate::{
     artifacts::{ArtifactError as E, Result},
     manual::Terminals,
     tasks::map_board_err,
-    worktrees::Worktree,
 };
 use lockbay_core::{
     CapMask, ContextMode, GoalId, IsolationMode, PermissionMode, ProcessId, ProcessKind,
     ProcessState,
 };
-use lockbay_store::{Blackboard, NewProcess};
+use lockbay_store::NewProcess;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -63,32 +63,6 @@ fn authorize_cfg(cfg: &RootConfig) -> Result<()> {
         trusted_custom_script: true,
         has_reference_dirs: !cfg.policy_gate.context().scope.reference_dirs().is_empty(),
     })
-}
-
-#[rustfmt::skip]
-fn cleanup_worktree(wt: Option<&Worktree>) { if let Some(wt) = wt { let _ = wt.remove_for_retry(); } }
-
-fn rollback_failed_spawn(
-    inner: &Arc<KernelInner>,
-    cfg: &RootConfig,
-    proc_id: &ProcessId,
-    wt: Option<&Worktree>,
-    reason: &str,
-) {
-    inner.tokens.revoke_process(proc_id);
-    inner.coord.forget_process(proc_id);
-    cfg.terminals
-        .mark_process_channel_ended(proc_id.as_safe_id());
-    if let Ok(mut board) = Blackboard::new(&cfg.db_path) {
-        let _ = reap_in_db(
-            inner,
-            &mut board,
-            &cfg.workspace_id,
-            proc_id,
-            (ProcessState::Failed, reason.to_owned()),
-        );
-    }
-    cleanup_worktree(wt);
 }
 
 fn running_hook(inner: &Arc<KernelInner>) -> Arc<RunningHook> {
@@ -160,11 +134,13 @@ pub(super) fn spawn_root(
         } else {
             prepare_cwd(&cfg, &proc_id)?
         };
-    let mut board = match Blackboard::new(&cfg.db_path) {
+    let mut board = match crate::kernel::board_pool::checkout(&cfg.db_path) {
         Ok(board) => board,
         Err(err) => {
-            cleanup_worktree(created_wt.as_ref());
-            return Err(map_board_err(err));
+            return Err(rollback_error(
+                map_board_err(err),
+                cleanup_worktree(created_wt.as_ref()),
+            ));
         }
     };
     if let Err(err) = board.create_process(&NewProcess {
@@ -183,23 +159,38 @@ pub(super) fn spawn_root(
         worktree_path,
     }) {
         drop(board);
-        cleanup_worktree(created_wt.as_ref());
-        return Err(map_board_err(err));
+        return Err(rollback_error(
+            map_board_err(err),
+            cleanup_worktree(created_wt.as_ref()),
+        ));
     }
     let running = match board.update_process_state(&proc_id, &state_only(ProcessState::Running)) {
         Ok(record) => record,
         Err(err) => {
             drop(board);
-            rollback_failed_spawn(inner, &cfg, &proc_id, created_wt.as_ref(), "spawn failed");
-            return Err(map_board_err(err));
+            let rollback =
+                rollback_failed_spawn(inner, &cfg, &proc_id, created_wt.as_ref(), "spawn failed");
+            return Err(rollback_error(map_board_err(err), rollback));
         }
     };
     drop(board);
     inner.coord.register_process(&proc_id, &cfg.goal_id);
-    super::session_meta::ensure_creation_meta(&cfg.db_path, &cfg.goal_id, &proc_id, &cfg);
+    if let Err(err) =
+        super::session_meta::ensure_creation_meta(&cfg.db_path, &cfg.goal_id, &proc_id, &cfg)
+    {
+        let rollback =
+            rollback_failed_spawn(inner, &cfg, &proc_id, created_wt.as_ref(), "session meta");
+        return Err(rollback_error(err, rollback));
+    }
     if let Err(err) = cfg.terminals.open_process_channel(proc_id.as_safe_id()) {
-        rollback_failed_spawn(inner, &cfg, &proc_id, created_wt.as_ref(), &err.to_string());
-        return Err(err);
+        let rollback = rollback_failed_spawn(
+            inner,
+            &cfg,
+            &proc_id,
+            created_wt.as_ref(),
+            &err.to_string(),
+        );
+        return Err(rollback_error(err, rollback));
     }
     let exec_seq = 1u64;
     let started = match spawn_exec_child(&ExecBlueprint {
@@ -212,8 +203,14 @@ pub(super) fn spawn_root(
     }) {
         Ok(started) => started,
         Err(err) => {
-            rollback_failed_spawn(inner, &cfg, &proc_id, created_wt.as_ref(), &err.to_string());
-            return Err(err);
+            let rollback = rollback_failed_spawn(
+                inner,
+                &cfg,
+                &proc_id,
+                created_wt.as_ref(),
+                &err.to_string(),
+            );
+            return Err(rollback_error(err, rollback));
         }
     };
     let live = LiveRoot {

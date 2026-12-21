@@ -51,6 +51,9 @@ const goal = {
   reasoning_effort: "high",
   reference_dirs: [],
   usage_limits: { tokens: null, cost: null },
+  source_goal_id: null,
+  can_resume: false,
+  resume_reason: null,
   root_process_id: null,
   created_at: "now",
   updated_at: "now",
@@ -75,6 +78,7 @@ const preset = {
   resolved_path: null,
   model_name: "GPT-5.3-Codex",
   reasoning_effort: "xhigh",
+  default_cli_model: null,
   supported_reasoning_efforts: ["low", "medium", "high", "xhigh"],
 };
 const defaults = {

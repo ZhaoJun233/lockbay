@@ -1,5 +1,5 @@
 use super::{
-    budget_tracker::{clear_process_usage_state, flush_pending_usage},
+    budget_tracker::flush_usage_state,
     rpc_wire::{
         KernelNotice, ProcessLogView, ProcessReviewView, ProcessUsageView, ReapRequest,
         TranscriptEventView,
@@ -16,7 +16,7 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{GoalId, ProcessId, ProcessState};
-use lockbay_store::{Blackboard, ProcessStatePatch};
+use lockbay_store::ProcessStatePatch;
 use std::{path::Path, sync::Arc};
 use tokio::sync::broadcast;
 
@@ -31,7 +31,11 @@ impl AgentOsKernel {
 
     pub fn list_processes(&self, repo_root: &Path, goal_id: &GoalId) -> Result<Vec<ProcessView>> {
         let db = db_path(repo_root)?;
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        if !db.try_exists()? {
+            return Err(E::Missing(format!("Goal not found: {goal_id}")));
+        }
+        let board = lockbay_store::Blackboard::read_snapshot(&db)
+            .map_err(|e| E::Io(std::io::Error::other(e)))?;
         let rows = board.list_processes(goal_id).map_err(map_board_err)?;
         Ok(rows.into_iter().map(ProcessView::from).collect())
     }
@@ -44,7 +48,11 @@ impl AgentOsKernel {
         limit: u32,
     ) -> Result<Vec<TranscriptEventView>> {
         let db = db_path(repo_root)?;
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        if !db.try_exists()? {
+            return Err(E::Missing(format!("Goal not found: {goal_id}")));
+        }
+        let board = lockbay_store::Blackboard::read_snapshot(&db)
+            .map_err(|e| E::Io(std::io::Error::other(e)))?;
         let rows = board
             .list_transcript_after(goal_id, after_seq, limit)
             .map_err(map_board_err)?;
@@ -58,7 +66,6 @@ impl AgentOsKernel {
         self.inner.transcript_tx(goal_id).subscribe()
     }
 }
-
 impl AgentOsKernel {
     pub fn process_log(
         &self,
@@ -84,7 +91,11 @@ impl AgentOsKernel {
         process_id: &ProcessId,
     ) -> Result<ProcessUsageView> {
         let db = db_path(repo_root)?;
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        if !db.try_exists()? {
+            return Err(E::Missing(format!("Process not found: {process_id}")));
+        }
+        let board = lockbay_store::Blackboard::read_snapshot(&db)
+            .map_err(|e| E::Io(std::io::Error::other(e)))?;
         let proc = board
             .get_process(process_id)
             .map_err(map_board_err)?
@@ -104,7 +115,7 @@ impl AgentOsKernel {
         req: ReapRequest,
     ) -> Result<ProcessView> {
         let db = db_path(repo_root)?;
-        let mut board = Blackboard::new(&db).map_err(map_board_err)?;
+        let mut board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
         let existing = board
             .get_process(process_id)
             .map_err(map_board_err)?
@@ -147,9 +158,8 @@ impl AgentOsKernel {
         }
         self.inner.tokens.revoke_process(process_id);
         self.inner.coord.forget_process(process_id);
-        let _ = flush_pending_usage(&db, &existing.goal_id, process_id);
-        clear_process_usage_state(&db, process_id);
-        let _ = board.cancel_open_asks(process_id);
+        flush_usage_state(&db, &existing.goal_id, process_id)?;
+        board.cancel_open_asks(process_id).map_err(map_board_err)?;
         self.inner.children.notify_changed();
 
         if existing.state == ProcessState::Reaped {
@@ -235,5 +245,37 @@ impl AgentOsKernel {
             crate::skills::SkillError::NotFound(m) => E::Missing(m),
             other => E::Invalid(other.to_string()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lockbay_store::Blackboard;
+
+    #[test]
+    fn read_queries_do_not_create_or_upgrade_workspace_database()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let kernel = AgentOsKernel::new(dir.path().join("data"), 0, None);
+        let id: GoalId = "goal-1".parse()?;
+        let ws =
+            lockbay_core::WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?).to_string();
+        let result = kernel.list_processes(&root, &id);
+        assert!(result.is_err());
+        assert!(
+            !crate::tasks::logs::db_path(&root)?.exists(),
+            "missing db must not be created by reads"
+        );
+        let db = crate::tasks::logs::db_path(&root)?;
+        drop(Blackboard::new(&db)?);
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.execute_batch("PRAGMA user_version=0;")?;
+        let goals = kernel.list_goals(&ws, &root)?;
+        assert!(goals.is_empty());
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, 0, "read query must not upgrade old database");
+        Ok(())
     }
 }

@@ -235,6 +235,9 @@ mod tests {
     #[test]
     fn caught_unwind_writes_report_without_stderr_and_uncaught_writes_redacted_summary()
     -> io::Result<()> {
+        let _panic_test_guard = crate::PANIC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("lockbay-hook-test-{}", uuid::Uuid::new_v4()));
         let logs = root.join("logs");
         let file = Arc::new(Mutex::new(open_private_crash_log(&logs)?));
@@ -244,7 +247,9 @@ mod tests {
         struct RestoreHook(Option<PanicHook>);
         impl Drop for RestoreHook {
             fn drop(&mut self) {
-                if let Some(prev) = self.0.take() {
+                if let Some(prev) = self.0.take()
+                    && !std::thread::panicking()
+                {
                     std::panic::set_hook(prev);
                 }
             }

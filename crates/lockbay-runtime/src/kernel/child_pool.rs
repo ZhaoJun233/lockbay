@@ -1,12 +1,9 @@
 use super::{
-    budget_tracker::{clear_process_usage_state, flush_pending_usage},
-    child_proc::LiveChild,
-    handoff::reap_in_db,
-    service::KernelInner,
-    token::ProcessTokenRegistry,
+    budget_tracker::flush_usage_state, child_proc::LiveChild, handoff::reap_in_db,
+    service::KernelInner, token::ProcessTokenRegistry,
 };
+use crate::artifacts::{ArtifactError as E, Result};
 use lockbay_core::{GoalId, ProcessId, ProcessState};
-use lockbay_store::Blackboard;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Condvar, Mutex},
@@ -22,6 +19,18 @@ pub(super) struct ChildPool {
 }
 
 impl ChildPool {
+    pub(super) fn checked_ids(&self) -> crate::artifacts::Result<Vec<ProcessId>> {
+        Ok(self
+            .live
+            .lock()
+            .map_err(|_| {
+                crate::artifacts::ArtifactError::Conflict("child registry poisoned".into())
+            })?
+            .keys()
+            .cloned()
+            .collect())
+    }
+
     pub(super) fn insert(&self, proc_id: ProcessId, child: Arc<Mutex<LiveChild>>) {
         let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(proc_id, child);
@@ -77,13 +86,17 @@ impl ChildPool {
         }
     }
 
-    pub(super) fn cancel_goal_children(&self, inner: &Arc<KernelInner>, goal_id: &GoalId) {
+    pub(super) fn cancel_goal_children(
+        &self,
+        inner: &Arc<KernelInner>,
+        goal_id: &GoalId,
+    ) -> Result<()> {
         self.cancel_goal_children_reason(
             inner,
             goal_id,
             ProcessState::Cancelled,
             "Cancelled with parent goal",
-        );
+        )
     }
 
     pub(super) fn cancel_goal_children_reason(
@@ -92,19 +105,28 @@ impl ChildPool {
         goal_id: &GoalId,
         terminal: ProcessState,
         reason: &str,
-    ) {
+    ) -> Result<()> {
         let victims: Vec<Arc<Mutex<LiveChild>>> = {
-            let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<_> = guard
-                .iter()
-                .filter(|(_, arc)| arc.lock().is_ok_and(|c| c.goal_id == *goal_id))
-                .map(|(id, _)| id.clone())
-                .collect();
+            let mut guard = self
+                .live
+                .lock()
+                .map_err(|_| E::Conflict("child pool poisoned".into()))?;
+            let mut ids = Vec::new();
+            for (id, arc) in guard.iter() {
+                let child = arc
+                    .lock()
+                    .map_err(|_| E::Conflict("child lock poisoned".into()))?;
+                if child.goal_id == *goal_id {
+                    ids.push(id.clone());
+                }
+            }
             ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
         };
         for arc in victims {
             let (pid, ws_id, db_path, elapsed_ms) = {
-                let mut child = arc.lock().unwrap_or_else(|e| e.into_inner());
+                let mut child = arc
+                    .lock()
+                    .map_err(|_| E::Conflict("child lock poisoned".into()))?;
                 let ms = child.clock.elapsed_ms();
                 child.kill_tree();
                 (
@@ -117,20 +139,22 @@ impl ChildPool {
             inner.budgets.add_retired_ms(goal_id, elapsed_ms);
             inner.tokens.revoke_process(&pid);
             inner.coord.forget_process(&pid);
-            let _ = flush_pending_usage(&db_path, goal_id, &pid);
-            clear_process_usage_state(&db_path, &pid);
-            if let Ok(mut board) = Blackboard::new(&db_path) {
-                let _ = board.cancel_open_asks(&pid);
-                let _ = reap_in_db(
-                    inner,
-                    &mut board,
-                    &ws_id,
-                    &pid,
-                    (terminal, reason.to_owned()),
-                );
-            }
+            flush_usage_state(&db_path, goal_id, &pid)?;
+            let mut board = crate::kernel::board_pool::checkout(&db_path)
+                .map_err(crate::tasks::map_board_err)?;
+            board
+                .cancel_open_asks(&pid)
+                .map_err(crate::tasks::map_board_err)?;
+            reap_in_db(
+                inner,
+                &mut board,
+                &ws_id,
+                &pid,
+                (terminal, reason.to_owned()),
+            )?;
         }
         self.notify_changed();
+        Ok(())
     }
 
     pub(super) fn kill_workspace_children(

@@ -13,7 +13,6 @@ use crate::{
     worktrees::Worktree,
 };
 use lockbay_core::{CapMask, ProcessId, ProcessKind};
-use lockbay_store::Blackboard;
 use serde_json::json;
 use std::path::Path;
 
@@ -36,7 +35,7 @@ impl AgentOsKernel {
             .parse()
             .map_err(|err| E::Invalid(format!("invalid worker_process_id: {err}")))?;
         let db = db_path(repo_root)?;
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
         let worker = board
             .get_process(&worker_id)
             .map_err(map_board_err)?
@@ -87,7 +86,7 @@ impl AgentOsKernel {
             let clean = report.conflicts.is_empty()
                 && (report.merged.merged || report.merged.detail == "No new commits to merge");
             let removed = if clean {
-                wt.remove_for_retry().is_ok() || cleanup_process_worktree(repo_root, &worker_id)
+                cleanup_process_worktree(repo_root, &worker_id)?
             } else {
                 false
             };

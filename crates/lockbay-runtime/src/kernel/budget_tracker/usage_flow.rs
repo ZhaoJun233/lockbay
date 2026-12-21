@@ -1,10 +1,14 @@
 use super::{
+    UsageStatus,
     usage_decimal::{accumulate_minor, parse_usd_nano},
     usage_parse::{CostInput, EventCost},
     usage_state::ProcessUsageState,
 };
 use lockbay_core::{GoalId, ProcessId};
-use lockbay_store::{Blackboard, usage::Charge};
+use lockbay_store::{
+    Blackboard, BoardError,
+    usage::{Charge, UsageApply, UsageRequest},
+};
 
 pub(super) struct ClaudeMessageInput {
     pub(super) key: String,
@@ -30,31 +34,36 @@ pub(super) fn handle_claude_message(
     goal_id: &GoalId,
     proc_id: &ProcessId,
     input: ClaudeMessageInput,
-) -> bool {
-    if !state.seen.insert(input.key.clone()) {
-        return false;
+) -> Result<UsageStatus, BoardError> {
+    if state.seen.contains(&input.key) {
+        return Ok(UsageStatus::Duplicate);
     }
     if let Some(cost) = input.cost {
-        let settled = settle_event(
+        let key = input.key;
+        let status = settle_event(
             board,
             state,
             goal_id,
             proc_id,
             Settlement {
-                key: input.key,
+                key: key.clone(),
                 tokens: Some(input.tokens),
                 cost: Some(cost),
             },
-        );
-        if settled {
-            state.claude_tokens_settled = true;
+        )?;
+        if matches!(status, UsageStatus::Applied | UsageStatus::Duplicate) {
+            state.seen.insert(key);
+            if status == UsageStatus::Applied {
+                state.claude_tokens_settled = true;
+            }
         }
-        return settled;
+        return Ok(status);
     }
     // Always defer Claude message tokens until the terminal result so token usage and
     // total_cost_usd settle as a single request, regardless of whether a cost limit is set.
+    state.seen.insert(input.key);
     state.pending_tokens = state.pending_tokens.saturating_add(input.tokens);
-    true
+    Ok(UsageStatus::Applied)
 }
 
 pub(super) fn handle_claude_result(
@@ -63,11 +72,11 @@ pub(super) fn handle_claude_result(
     goal_id: &GoalId,
     proc_id: &ProcessId,
     input: ClaudeResultInput,
-) -> bool {
-    if !state.seen.insert(input.key.clone()) {
-        return false;
+) -> Result<UsageStatus, BoardError> {
+    if state.seen.contains(&input.key) {
+        return Ok(UsageStatus::Duplicate);
     }
-    let pending = std::mem::take(&mut state.pending_tokens);
+    let pending = state.pending_tokens;
     let tokens = if pending > 0 {
         Some(pending)
     } else if state.claude_tokens_settled {
@@ -75,24 +84,30 @@ pub(super) fn handle_claude_result(
     } else {
         input.tokens
     };
-    state.claude_tokens_settled = false;
-    if tokens == Some(0) && input.cost.is_none() {
-        return false;
+    if (tokens == Some(0) || tokens.is_none()) && input.cost.is_none() {
+        state.claude_tokens_settled = false;
+        return Ok(UsageStatus::NoUsage);
     }
-    if tokens.is_none() && input.cost.is_none() {
-        return false;
-    }
-    settle_event(
+    let key = input.key;
+    let status = settle_event(
         board,
         state,
         goal_id,
         proc_id,
         Settlement {
-            key: input.key,
+            key: key.clone(),
             tokens,
             cost: input.cost,
         },
-    )
+    )?;
+    if status != UsageStatus::NoUsage {
+        state.seen.insert(key);
+        if pending > 0 {
+            state.pending_tokens = 0;
+        }
+        state.claude_tokens_settled = false;
+    }
+    Ok(status)
 }
 
 pub(super) fn settle_event(
@@ -101,16 +116,20 @@ pub(super) fn settle_event(
     goal_id: &GoalId,
     proc_id: &ProcessId,
     request: Settlement,
-) -> bool {
+) -> Result<UsageStatus, BoardError> {
     let Settlement { key, tokens, cost } = request;
     let mut residual_update: Option<(String, i128)> = None;
-    let charge = match cost {
-        None => None,
-        Some(cost) => {
-            let usage = board.goal_usage(goal_id).ok();
+    // 重放已结算请求时沿用已落库费用，避免重复推进舍入残差导致与旧值冲突。
+    let stored_cost = board.process_usage_request_charge(proc_id, &key)?;
+    let charge = match (cost, stored_cost) {
+        (Some(_), Some(stored)) => Some(stored),
+        (None, stored) => stored,
+        (Some(cost), None) => {
+            let usage = board.goal_usage(goal_id)?;
             let mismatch = usage
+                .limits
+                .cost
                 .as_ref()
-                .and_then(|usage| usage.limits.cost.as_ref())
                 .is_some_and(|limit| limit.currency != cost.currency);
             if mismatch {
                 // Keep mismatched currency as a visible missing settlement gap.
@@ -126,19 +145,22 @@ pub(super) fn settle_event(
             }
         }
     };
-    if board.admit_process_usage(goal_id, proc_id, &key).is_err() {
-        return false;
+    let request = UsageRequest {
+        goal_id,
+        process_id: proc_id,
+        request_id: &key,
+        tokens,
+        cost: charge,
+    };
+    match board.apply_process_usage(&request)? {
+        UsageApply::Applied(_) => {
+            if let Some((currency, residual)) = residual_update {
+                state.residual.insert(currency, residual);
+            }
+            Ok(UsageStatus::Applied)
+        }
+        UsageApply::Duplicate(_) => Ok(UsageStatus::Duplicate),
     }
-    if board
-        .settle_process_usage(proc_id, &key, tokens, charge)
-        .is_err()
-    {
-        return false;
-    }
-    if let Some((currency, residual)) = residual_update {
-        state.residual.insert(currency, residual);
-    }
-    true
 }
 
 fn resolve_charge(state: &ProcessUsageState, cost: &EventCost) -> Option<(Charge, (String, i128))> {

@@ -78,6 +78,9 @@ const makeGoal = (wsId: string, goalId: string, rootProcId: string): AgentOsGoal
   reasoning_effort: "high",
   reference_dirs: ["docs/a", "docs/b"],
   usage_limits: { tokens: 100000, cost: null },
+  source_goal_id: null,
+  can_resume: false,
+  resume_reason: null,
   root_process_id: rootProcId,
   created_at: "2026-12-15T00:00:00Z",
   updated_at: "2026-12-15T00:01:00Z",
@@ -131,6 +134,7 @@ const PRESETS: readonly AgentOsPreset[] = [
     resolved_path: "/bin/claude",
     model_name: "Claude Sonnet 4.6",
     reasoning_effort: "high",
+    default_cli_model: null,
     supported_reasoning_efforts: ["low", "medium", "high"],
   },
 ];

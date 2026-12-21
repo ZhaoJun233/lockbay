@@ -9,7 +9,7 @@ fn migrates_legacy_schema_dedupes_deps_and_enforces_lifecycle_rules() -> Result<
     let temp = tempdir()?;
     let db = temp.path().join(".harness/blackboard.db");
     std::fs::create_dir_all(temp.path().join(".harness"))?;
-    // Seed a legacy table missing snapshot_commit and design_assets to verify migration.
+    // Seed a legacy table missing snapshot_commit, design_assets and both timing columns to verify migration.
     {
         let conn = Connection::open(&db)?;
         conn.execute_batch(

@@ -9,7 +9,7 @@ use crate::{
     tasks::map_board_err,
 };
 use lockbay_core::{GoalId, ProcessId, TranscriptKind};
-use lockbay_store::{Blackboard, NewTranscriptEvent};
+use lockbay_store::NewTranscriptEvent;
 use serde_json::Value;
 use std::{
     path::PathBuf,
@@ -175,7 +175,7 @@ pub(crate) fn deliver_then_status(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     send()?;
-    let mut board = Blackboard::new(note.db).map_err(map_board_err)?;
+    let mut board = crate::kernel::board_pool::checkout(note.db).map_err(map_board_err)?;
     let kind = TranscriptKind::Status;
     let safe = NewTranscriptEvent {
         goal_id: note.goal_id.clone(),

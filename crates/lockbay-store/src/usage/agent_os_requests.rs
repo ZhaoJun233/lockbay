@@ -15,6 +15,25 @@ fn merge_opt<T: Eq>(old: Option<T>, new: Option<T>) -> Result<Option<T>, BoardEr
 }
 
 impl Blackboard {
+    /// 已落库的结算费用（若该请求已准入且已写入费用）；用于重放时沿用原始舍入结果。
+    pub fn process_usage_request_charge(
+        &self,
+        process_id: &ProcessId,
+        request_id: &str,
+    ) -> Result<Option<Charge>, BoardError> {
+        let row: Option<Option<Charge>> = self
+            .conn
+            .query_row(
+                "SELECT tokens,currency,minor FROM process_meter_requests \
+                 WHERE process_id = ?1 AND request_id = ?2;",
+                [process_id.as_str(), request_id],
+                charge,
+            )
+            .optional()
+            .map_err(StoreError::from)?;
+        Ok(row.flatten())
+    }
+
     pub fn admit_process_usage(
         &mut self,
         goal_id: &GoalId,
@@ -102,18 +121,22 @@ impl Blackboard {
             return Err(conflict());
         }
         let cost = cost.as_ref();
-        tx.execute(
-            "UPDATE process_meter_requests SET tokens=?3,currency=?4,minor=?5 \
-             WHERE process_id=?1 AND request_id=?2;",
-            params![
-                process_id.as_str(),
-                request_id,
-                tokens,
-                cost.map(|value| &value.currency),
-                cost.map(|value| value.minor),
-            ],
-        )
-        .map_err(StoreError::from)?;
+        let changed = tx
+            .execute(
+                "UPDATE process_meter_requests SET tokens=?3,currency=?4,minor=?5 \
+                 WHERE process_id=?1 AND request_id=?2;",
+                params![
+                    process_id.as_str(),
+                    request_id,
+                    tokens,
+                    cost.map(|value| &value.currency),
+                    cost.map(|value| value.minor),
+                ],
+            )
+            .map_err(StoreError::from)?;
+        if changed != 1 {
+            return Err(conflict());
+        }
         let updated = read_goal_usage(&tx, &goal_id)?;
         tx.commit().map_err(StoreError::from)?;
         Ok(updated)

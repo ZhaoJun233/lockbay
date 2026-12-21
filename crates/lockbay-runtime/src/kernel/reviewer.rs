@@ -2,7 +2,6 @@ use super::{
     child_spawn::{
         ChildSpawnInput, PreauthRequest, precheck_child_spawn_locked, spawn_child_locked,
     },
-    gc_worktree::cleanup_process_worktree,
     handoff::reap_in_db,
     phase2b_wire::{SpawnReviewRequest, SubmitVerdictRequest, VerdictView},
     redaction::redact_text,
@@ -23,7 +22,7 @@ use lockbay_core::{
     CapMask, ContextMode, GoalId, ProcessId, ProcessKind, ProcessState, ReviewVerdict,
     ReviewVerdictStatus, TranscriptKind,
 };
-use lockbay_store::{Blackboard, NewProcessVerdict, NewTranscriptEvent};
+use lockbay_store::{NewProcessVerdict, NewTranscriptEvent};
 use serde_json::json;
 use std::path::Path;
 
@@ -71,7 +70,7 @@ impl AgentOsKernel {
             },
         )?;
         let db = db_path(repo_root)?;
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let goal = board
             .get_goal(&claims.goal_id)
             .map_err(map_board_err)?
@@ -171,7 +170,7 @@ impl AgentOsKernel {
             .or_else(|| bundle.as_ref().and_then(|b| b.snapshot_commit.clone()));
         let verdict_id = format!("vrd-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let db = db_path(repo_root)?;
-        let mut board = Blackboard::new(&db).map_err(map_board_err)?;
+        let mut board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let stored = board
             .record_verdict(&NewProcessVerdict {
                 verdict_id,
@@ -204,7 +203,6 @@ impl AgentOsKernel {
         drop(board);
 
         remove_review_bundle(repo_root, &claims.goal_id, &claims.process_id);
-        let _ = cleanup_process_worktree(repo_root, &claims.process_id);
         let _ = self.inner.append_and_publish_transcript(
             &db,
             &NewTranscriptEvent {
@@ -243,7 +241,7 @@ impl AgentOsKernel {
 
     pub fn list_verdicts(&self, repo_root: &Path, goal_id: &GoalId) -> Result<Vec<VerdictView>> {
         let db = db_path(repo_root)?;
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let rows = board.list_verdicts(goal_id).map_err(map_board_err)?;
         Ok(rows.into_iter().map(VerdictView::from).collect())
     }

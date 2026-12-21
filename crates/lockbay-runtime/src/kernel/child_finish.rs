@@ -1,21 +1,20 @@
 use super::{
-    budget_tracker::{clear_process_usage_state, flush_pending_usage},
+    budget_tracker::flush_usage_state,
     child_monitor::ChildMeta,
+    child_settlement::finish_child,
     exit_merge::{
         ExitDisposition, ExitRole, ExitSignals, TerminalFrameOutcome, merge_exit_outcome,
         verdict_satisfied,
     },
-    gc_worktree::cleanup_process_worktree,
     handoff::reap_in_db,
-    review_bundle::remove_review_bundle,
     root_guard::RootConfig,
-    rpc_wire::KernelNotice,
     service::KernelInner,
-    wire::ProcessView,
 };
-use crate::worktrees::Worktree;
+use crate::{
+    artifacts::{ArtifactError as E, Result},
+    worktrees::Worktree,
+};
 use lockbay_core::{GoalId, ProcessId, ProcessKind, ProcessState};
-use lockbay_store::{Blackboard, ProcessStatePatch};
 use std::{
     path::Path,
     sync::{Arc, atomic::Ordering},
@@ -24,17 +23,19 @@ use std::{
 };
 
 /// 复用 `worktrees::Worktree::complete_snapshot` 安全冻结 Worker 提交（禁 hooks/fsmonitor、剥离受保护 env-link、带超时与 `CREATE_NO_WINDOW`）。
-pub(super) fn freeze_worker_snapshot(repo_root: &Path, proc_id: &ProcessId) -> Option<String> {
-    let wt = Worktree::locate(repo_root, proc_id.as_safe_id()).ok()?;
-    wt.complete_snapshot().ok()
+pub(super) fn freeze_worker_snapshot(
+    repo_root: &Path,
+    proc_id: &ProcessId,
+) -> crate::artifacts::Result<String> {
+    Worktree::locate(repo_root, proc_id.as_safe_id())?.complete_snapshot()
 }
 
-pub(super) fn settle_child_panic(inner: &Arc<KernelInner>, meta: &ChildMeta) {
-    let _ = flush_pending_usage(&meta.db_path, &meta.goal_id, &meta.proc_id);
-    clear_process_usage_state(&meta.db_path, &meta.proc_id);
-    if let Some(arc) = inner.children.remove(&meta.proc_id)
-        && let Ok(mut child) = arc.lock()
-    {
+pub(super) fn settle_child_panic(inner: &Arc<KernelInner>, meta: &ChildMeta) -> Result<()> {
+    flush_usage_state(&meta.db_path, &meta.goal_id, &meta.proc_id)?;
+    if let Some(arc) = inner.children.remove(&meta.proc_id) {
+        let mut child = arc
+            .lock()
+            .map_err(|_| E::Conflict("child lock poisoned".into()))?;
         inner
             .budgets
             .add_retired_ms(&meta.goal_id, child.clock.elapsed_ms());
@@ -42,65 +43,72 @@ pub(super) fn settle_child_panic(inner: &Arc<KernelInner>, meta: &ChildMeta) {
     }
     inner.tokens.revoke_process(&meta.proc_id);
     inner.coord.forget_process(&meta.proc_id);
-    if let Ok(mut board) = Blackboard::new(&meta.db_path) {
-        let _ = board.cancel_open_asks(&meta.proc_id);
-        let _ = board.update_process_state(
-            &meta.proc_id,
-            &ProcessStatePatch {
-                next_state: ProcessState::Failed,
-                worktree_path: None,
-                snapshot_commit: None,
-                exit_summary: Some("Child monitor panicked".into()),
-            },
-        );
-        if let Ok(reaped) = board.update_process_state(
-            &meta.proc_id,
-            &ProcessStatePatch {
-                next_state: ProcessState::Reaped,
-                worktree_path: None,
-                snapshot_commit: None,
-                exit_summary: None,
-            },
-        ) {
-            inner.emit(KernelNotice::ProcessReaped {
-                workspace_id: meta.workspace_id.clone(),
-                payload: ProcessView::from(reaped),
-            });
-        }
-    }
-    if meta.kind == ProcessKind::Reviewer {
-        remove_review_bundle(&meta.repo_root, &meta.goal_id, &meta.proc_id);
-        let _ = cleanup_process_worktree(&meta.repo_root, &meta.proc_id);
-    }
-    inner.children.notify_changed();
+    finish_child(
+        inner,
+        meta,
+        ProcessState::Failed,
+        "Child monitor panicked".into(),
+        None,
+    );
+    Ok(())
 }
 
-pub(super) fn settle_root_panic(inner: &Arc<KernelInner>, cfg: &RootConfig, proc_id: &ProcessId) {
-    let _ = flush_pending_usage(&cfg.db_path, &cfg.goal_id, proc_id);
-    clear_process_usage_state(&cfg.db_path, proc_id);
+pub(super) fn settle_root_panic(
+    inner: &Arc<KernelInner>,
+    cfg: &RootConfig,
+    proc_id: &ProcessId,
+) -> Result<()> {
+    flush_usage_state(&cfg.db_path, &cfg.goal_id, proc_id)?;
     inner.tokens.revoke_process(proc_id);
     inner.coord.forget_process(proc_id);
-    let removed = {
-        let candidate = inner
+    let candidate = inner
+        .roots
+        .lock()
+        .map_err(|_| E::Conflict("root registry poisoned".into()))?
+        .get(&cfg.goal_id)
+        .cloned();
+    let matches = match candidate {
+        Some(arc) => {
+            arc.lock()
+                .map_err(|_| E::Conflict("root lock poisoned".into()))?
+                .process_id
+                == *proc_id
+        }
+        None => false,
+    };
+    let removed = if matches {
+        let arc = inner
             .roots
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| E::Conflict("root registry poisoned".into()))?
             .get(&cfg.goal_id)
             .cloned();
-        match candidate {
-            Some(arc) if arc.lock().ok().is_some_and(|r| r.process_id == *proc_id) => {
-                let mut roots = inner.roots.lock().unwrap_or_else(|e| e.into_inner());
+        match arc {
+            Some(cur)
+                if cur
+                    .lock()
+                    .map_err(|_| E::Conflict("root lock poisoned".into()))?
+                    .process_id
+                    == *proc_id =>
+            {
+                let mut roots = inner
+                    .roots
+                    .lock()
+                    .map_err(|_| E::Conflict("root registry poisoned".into()))?;
                 match roots.get(&cfg.goal_id) {
-                    Some(cur) if Arc::ptr_eq(cur, &arc) => roots.remove(&cfg.goal_id),
+                    Some(current) if Arc::ptr_eq(current, &cur) => roots.remove(&cfg.goal_id),
                     _ => None,
                 }
             }
             _ => None,
         }
+    } else {
+        None
     };
-    if let Some(arc) = removed
-        && let Ok(mut live) = arc.lock()
-    {
+    if let Some(arc) = removed {
+        let mut live = arc
+            .lock()
+            .map_err(|_| E::Conflict("root lock poisoned".into()))?;
         inner
             .budgets
             .add_retired_ms(&cfg.goal_id, live.clock.elapsed_ms());
@@ -108,26 +116,31 @@ pub(super) fn settle_root_panic(inner: &Arc<KernelInner>, cfg: &RootConfig, proc
     }
     cfg.terminals
         .mark_process_channel_ended(proc_id.as_safe_id());
-    if let Ok(mut board) = Blackboard::new(&cfg.db_path) {
-        let _ = board.cancel_open_asks(proc_id);
-        let _ = reap_in_db(
+    inner.with_board(&cfg.db_path, |board| {
+        board
+            .cancel_open_asks(proc_id)
+            .map_err(crate::tasks::map_board_err)?;
+        reap_in_db(
             inner,
-            &mut board,
+            board,
             &cfg.workspace_id,
             proc_id,
             (ProcessState::Failed, "Root monitor panicked".into()),
-        );
-    }
+        )
+    })?;
     inner.children.notify_changed();
+    Ok(())
 }
-/// Reviewer 未提交结构化 `verdict` 时绝不视为通过。
-fn reviewer_has_verdict(db_path: &Path, goal_id: &GoalId, proc_id: &ProcessId) -> bool {
-    let Ok(board) = Blackboard::new(db_path) else {
-        return false;
-    };
-    board
-        .list_verdicts(goal_id)
-        .is_ok_and(|rows| rows.iter().any(|row| row.reviewer_process_id == *proc_id))
+fn reviewer_has_verdict(
+    db_path: &Path,
+    goal_id: &GoalId,
+    proc_id: &ProcessId,
+) -> std::result::Result<bool, lockbay_store::BoardError> {
+    let board = lockbay_store::Blackboard::read_snapshot(db_path)?;
+    Ok(board
+        .list_verdicts(goal_id)?
+        .iter()
+        .any(|row| row.reviewer_process_id == *proc_id))
 }
 
 fn resolve_child_outcome(meta: &ChildMeta, disposition: ExitDisposition) -> (ProcessState, String) {
@@ -135,8 +148,14 @@ fn resolve_child_outcome(meta: &ChildMeta, disposition: ExitDisposition) -> (Pro
         ExitDisposition::Cancelled => (ProcessState::Cancelled, format!("{} cancelled", meta.kind)),
         ExitDisposition::Completed => {
             let reviewer = meta.kind == ProcessKind::Reviewer;
-            let verdict_present =
-                !reviewer || reviewer_has_verdict(&meta.db_path, &meta.goal_id, &meta.proc_id);
+            let verdict_present = !reviewer
+                || match reviewer_has_verdict(&meta.db_path, &meta.goal_id, &meta.proc_id) {
+                    Ok(found) => found,
+                    Err(error) => {
+                        tracing::error!(%error,"verdict unavailable");
+                        return (ProcessState::Failed, "Reviewer verdict read failed".into());
+                    }
+                };
             if verdict_satisfied(reviewer, verdict_present) {
                 (
                     ProcessState::Completed,
@@ -162,14 +181,16 @@ pub(super) fn reap_exited_child(
     meta: &ChildMeta,
     outcome: TerminalFrameOutcome,
     stderr_present: bool,
-) {
+) -> Result<()> {
     let cancelled = meta.cancel.load(Ordering::Acquire);
     let removed = inner.children.remove(&meta.proc_id);
     let mut exited = false;
     let mut exit_ok = false;
     let mut exit_code: Option<i32> = None;
     if let Some(arc) = removed {
-        let mut child = arc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut child = arc
+            .lock()
+            .map_err(|_| E::Conflict("child lock poisoned".into()))?;
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             match child.child.try_wait() {
@@ -190,8 +211,7 @@ pub(super) fn reap_exited_child(
     }
     inner.tokens.revoke_process(&meta.proc_id);
     inner.coord.forget_process(&meta.proc_id);
-    let _ = flush_pending_usage(&meta.db_path, &meta.goal_id, &meta.proc_id);
-    clear_process_usage_state(&meta.db_path, &meta.proc_id);
+    flush_usage_state(&meta.db_path, &meta.goal_id, &meta.proc_id)?;
     let signals = ExitSignals {
         exited,
         exit_success: exit_ok,
@@ -207,45 +227,25 @@ pub(super) fn reap_exited_child(
     let summary = super::redaction::redact_text(&summary);
     let snapshot_commit =
         if next_state == ProcessState::Completed && meta.kind == ProcessKind::Worker {
-            freeze_worker_snapshot(&meta.repo_root, &meta.proc_id)
+            match freeze_worker_snapshot(&meta.repo_root, &meta.proc_id) {
+                Ok(sha) => Some(sha),
+                Err(error) => {
+                    tracing::error!(%error,"worker snapshot failed");
+                    finish_child(
+                        inner,
+                        meta,
+                        ProcessState::Failed,
+                        "Worker snapshot failed".into(),
+                        None,
+                    );
+                    return Ok(());
+                }
+            }
         } else {
             None
         };
-    if let Ok(mut board) = Blackboard::new(&meta.db_path) {
-        let _ = board.cancel_open_asks(&meta.proc_id);
-        if let Ok(Some(rec)) = board.get_process(&meta.proc_id)
-            && rec.state.is_live()
-        {
-            let _ = board.update_process_state(
-                &meta.proc_id,
-                &ProcessStatePatch {
-                    next_state,
-                    worktree_path: None,
-                    snapshot_commit,
-                    exit_summary: Some(summary),
-                },
-            );
-            if let Ok(reaped) = board.update_process_state(
-                &meta.proc_id,
-                &ProcessStatePatch {
-                    next_state: ProcessState::Reaped,
-                    worktree_path: None,
-                    snapshot_commit: None,
-                    exit_summary: None,
-                },
-            ) {
-                inner.emit(KernelNotice::ProcessReaped {
-                    workspace_id: meta.workspace_id.clone(),
-                    payload: ProcessView::from(reaped),
-                });
-            }
-        }
-    }
-    if meta.kind == ProcessKind::Reviewer {
-        remove_review_bundle(&meta.repo_root, &meta.goal_id, &meta.proc_id);
-        let _ = cleanup_process_worktree(&meta.repo_root, &meta.proc_id);
-    }
-    inner.children.notify_changed();
+    finish_child(inner, meta, next_state, summary, snapshot_commit);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -313,7 +313,7 @@ mod tests {
         let _ = fs::write(wt_dir.join(".env"), "LEAK=should-not-commit\n");
 
         let sha = freeze_worker_snapshot(&repo, &proc_id);
-        let Some(sha) = sha else {
+        let Ok(sha) = sha else {
             panic!("freeze_worker_snapshot returned None");
         };
         assert_eq!(sha.len(), 40);
@@ -335,7 +335,8 @@ mod tests {
         let gid: GoalId = "goal-rv1".parse().unwrap_or_else(|_| unreachable!());
         let pid: ProcessId = "proc-rv1".parse().unwrap_or_else(|_| unreachable!());
         let missing = temp.path().join("missing-review-db");
-        assert!(!reviewer_has_verdict(&missing, &gid, &pid));
+        assert!(reviewer_has_verdict(&missing, &gid, &pid).is_err());
+        assert!(!missing.exists());
         assert!(!verdict_satisfied(true, false));
     }
 }

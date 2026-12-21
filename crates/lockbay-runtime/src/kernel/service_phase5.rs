@@ -10,7 +10,7 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::ProcessId;
-use lockbay_store::{Blackboard, ProcessRecord};
+use lockbay_store::ProcessRecord;
 use std::{path::Path, sync::Arc};
 
 fn read_artifact(
@@ -21,26 +21,32 @@ fn read_artifact(
     review: bool,
 ) -> Result<(ProcessRecord, String, bool)> {
     let db = db_path(repo_root)?;
-    let board = Blackboard::new(&db).map_err(map_board_err)?;
+    if !db.try_exists()? {
+        return Err(E::Missing(format!("Process not found: {process_id}")));
+    }
+    let board = lockbay_store::Blackboard::read_snapshot(&db)
+        .map_err(|e| E::Io(std::io::Error::other(e)))?;
     let proc_rec = board
         .get_process(process_id)
         .map_err(map_board_err)?
         .ok_or_else(|| E::Missing(format!("Process not found: {process_id}")))?;
     let goal = board.get_goal(&proc_rec.goal_id).map_err(map_board_err)?;
-    let stored = goal.and_then(|goal| {
-        let store = ProcessLogStore::new(&inner.data_dir).ok()?;
-        let binding = ProcessLogBinding::parse(
-            &goal.workspace_id,
-            proc_rec.goal_id.as_str(),
-            process_id.as_str(),
-        )
-        .ok()?;
-        if review {
-            store.read_review(&binding, &db).ok().flatten()
-        } else {
-            store.read_log(&binding, &db).ok().flatten()
+    let stored = match goal {
+        Some(goal) => {
+            let store = ProcessLogStore::new(&inner.data_dir)?;
+            let binding = ProcessLogBinding::parse(
+                &goal.workspace_id,
+                proc_rec.goal_id.as_str(),
+                process_id.as_str(),
+            )?;
+            if review {
+                store.read_review(&binding, &db)?
+            } else {
+                store.read_log(&binding, &db)?
+            }
         }
-    });
+        None => None,
+    };
     let (content, truncated) = stored.unwrap_or_else(|| {
         if review {
             terminals

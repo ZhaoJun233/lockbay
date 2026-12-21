@@ -11,7 +11,7 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{GoalId, GoalState, IsolationMode, PermissionMode, ProcessKind};
-use lockbay_store::{Blackboard, GoalRecord};
+use lockbay_store::GoalRecord;
 
 impl AgentOsKernel {
     pub fn update_goal_permission(
@@ -31,7 +31,7 @@ impl AgentOsKernel {
         let lock = self.inner.coord.goal_lock(goal_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let db = db_path(repo_root)?;
-        let mut board = Blackboard::new(&db).map_err(map_board_err)?;
+        let mut board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let existing = board
             .get_goal(goal_id)
             .map_err(map_board_err)?
@@ -106,7 +106,7 @@ impl AgentOsKernel {
         } else {
             None
         };
-        let board = Blackboard::new(&db).map_err(map_board_err)?;
+        let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let final_rec = board
             .get_goal(goal_id)
             .map_err(map_board_err)?
@@ -115,7 +115,7 @@ impl AgentOsKernel {
             Some(view) => Some(view.process_id),
             None => live_pid.map(|pid| pid.to_string()),
         };
-        let view = super::session_meta::goal_view_with_meta(&board, final_rec, root_pid);
+        let view = super::session_meta::goal_view_with_meta(&board, final_rec, root_pid)?;
         self.inner.emit(KernelNotice::GoalUpdated {
             workspace_id: existing.workspace_id,
             payload: view.clone(),
@@ -151,7 +151,7 @@ impl AgentOsKernel {
             goal_id,
             lockbay_core::ProcessState::Cancelled,
             "Permission changed; old descendants stopped",
-        );
+        )?;
         match perform_handoff_locked(&self.inner, goal_id, &old_pid, PERMISSION_HANDOFF_REASON) {
             Ok(Some(view)) => Ok(view),
             Ok(None) => Err(E::Conflict("Root changed during permission rebuild".into())),
@@ -167,14 +167,14 @@ impl AgentOsKernel {
         goal_id: &GoalId,
         cfg: &super::root_guard::RootConfig,
     ) -> Result<()> {
-        let mut board = Blackboard::new(&cfg.db_path).map_err(map_board_err)?;
+        let mut board = crate::kernel::board_pool::checkout(&cfg.db_path).map_err(map_board_err)?;
         let failed: GoalRecord = board
             .update_goal_state(goal_id, GoalState::Failed)
             .map_err(map_board_err)?;
         drop(board);
-        super::session_meta::mark_failure(&cfg.db_path, goal_id, "permission_failed", false);
-        let view = match Blackboard::new(&cfg.db_path) {
-            Ok(board) => super::session_meta::goal_view_with_meta(&board, failed, None),
+        super::session_meta::mark_failure(&cfg.db_path, goal_id, "permission_failed", false)?;
+        let view = match crate::kernel::board_pool::checkout(&cfg.db_path) {
+            Ok(board) => super::session_meta::goal_view_with_meta(&board, failed, None)?,
             Err(_) => GoalView::from_record(failed, None),
         };
         self.inner.emit(KernelNotice::GoalUpdated {

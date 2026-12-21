@@ -50,6 +50,9 @@ export interface CreateGoalPayload {
   readonly custom_cmd?: string | null;
   readonly permission_mode?: PermissionMode;
   readonly isolation_mode?: IsolationMode;
+  readonly max_turns?: number | null;
+  readonly context_threshold_pct?: number | null;
+  readonly max_exec_ms?: number | null;
   readonly reference_dirs?: readonly string[];
   readonly usage_limits?: LimitsDto | null;
 }
@@ -60,15 +63,15 @@ export interface UpdatePermissionPayload {
 }
 
 export interface ResumeGoalPayload {
-  readonly idempotency_key?: string;
-  readonly title?: string;
-  readonly prompt?: string;
-  readonly preset_id?: string;
+  readonly idempotency_key?: string | null;
+  readonly title?: string | null;
+  readonly prompt?: string | null;
+  readonly preset_id?: string | null;
   readonly model_name?: string | null;
   readonly reasoning_effort?: string | null;
   readonly custom_cmd?: string | null;
-  readonly permission_mode?: PermissionMode;
-  readonly isolation_mode?: IsolationMode;
+  readonly permission_mode?: PermissionMode | null;
+  readonly isolation_mode?: IsolationMode | null;
   readonly usage_limits?: LimitsDto | null;
   readonly max_turns?: number | null;
   readonly context_threshold_pct?: number | null;

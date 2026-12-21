@@ -1,4 +1,5 @@
 use super::{
+    UsageStatus,
     usage_flow::{
         ClaudeMessageInput, ClaudeResultInput, Settlement, handle_claude_message,
         handle_claude_result, settle_event,
@@ -7,7 +8,7 @@ use super::{
     usage_state::{clear_state, peek_state, with_state},
 };
 use lockbay_core::{GoalId, ProcessId};
-use lockbay_store::Blackboard;
+use lockbay_store::BoardError;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -19,13 +20,13 @@ pub(crate) fn ingest_stdout_usage(
     proc_id: &ProcessId,
     exec_id: &str,
     line: &str,
-) -> bool {
+) -> Result<UsageStatus, BoardError> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
-        return false;
+        return Ok(UsageStatus::NoUsage);
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return false;
+        return Ok(UsageStatus::NoUsage);
     };
     let scope = format!(
         "goal={};proc={};exec={exec_id}",
@@ -33,11 +34,9 @@ pub(crate) fn ingest_stdout_usage(
         proc_id.as_str()
     );
     let Some(event) = parse_event_scoped(&val, Some(&scope)) else {
-        return false;
+        return Ok(UsageStatus::NoUsage);
     };
-    let Ok(mut board) = Blackboard::new(db) else {
-        return false;
-    };
+    let mut board = crate::kernel::board_pool::checkout(db)?;
     with_state(db, proc_id, |state| match event {
         ParsedEvent::Immediate { key, tokens, cost } => settle_event(
             &mut board,
@@ -65,25 +64,26 @@ pub(crate) fn ingest_stdout_usage(
 
 /// Flush deferred Claude token totals on abnormal exit/turn close as a visible missing-cost gap.
 #[allow(dead_code)]
-pub(crate) fn flush_pending_usage(db: &Path, goal_id: &GoalId, proc_id: &ProcessId) -> bool {
-    let Ok(mut board) = Blackboard::new(db) else {
-        return false;
-    };
+pub(crate) fn flush_pending_usage(
+    db: &Path,
+    goal_id: &GoalId,
+    proc_id: &ProcessId,
+) -> Result<bool, BoardError> {
+    let mut board = crate::kernel::board_pool::checkout(db)?;
     with_state(db, proc_id, |state| {
-        let pending = std::mem::take(&mut state.pending_tokens);
-        state.claude_tokens_settled = false;
+        let pending = state.pending_tokens;
         if pending <= 0 {
-            return false;
+            return Ok(false);
         }
-        state.flush_seq = state.flush_seq.wrapping_add(1);
+        let seq = state.flush_seq.wrapping_add(1);
         let mut hasher = Sha256::new();
         hasher.update(proc_id.as_str().as_bytes());
         hasher.update([0]);
-        hasher.update(state.flush_seq.to_string().as_bytes());
+        hasher.update(seq.to_string().as_bytes());
         let digest = format!("{:x}", hasher.finalize());
         let short = digest.get(..32).unwrap_or(digest.as_str());
         let key = format!("lb1:claude-flush:{short}");
-        settle_event(
+        let status = settle_event(
             &mut board,
             state,
             goal_id,
@@ -93,7 +93,14 @@ pub(crate) fn flush_pending_usage(db: &Path, goal_id: &GoalId, proc_id: &Process
                 tokens: Some(pending),
                 cost: None,
             },
-        )
+        )?;
+        if matches!(status, UsageStatus::NoUsage) {
+            return Ok(false);
+        }
+        state.pending_tokens = 0;
+        state.flush_seq = seq;
+        state.claude_tokens_settled = false;
+        Ok(true)
     })
 }
 
@@ -178,11 +185,15 @@ mod tests {
         Ok(Blackboard::new(db)?.goal_usage(goal_id)?)
     }
 
-    fn ingest(h: &Harness, line: &str) -> bool {
+    fn ingest(h: &Harness, line: &str) -> std::result::Result<UsageStatus, BoardError> {
         ingest_exec(h, "exec-a", line)
     }
 
-    fn ingest_exec(h: &Harness, exec_id: &str, line: &str) -> bool {
+    fn ingest_exec(
+        h: &Harness,
+        exec_id: &str,
+        line: &str,
+    ) -> std::result::Result<UsageStatus, BoardError> {
         ingest_stdout_usage(&h.db, &h.goal_id, &h.proc_id, exec_id, line)
     }
 
@@ -200,16 +211,17 @@ mod tests {
 
         // With a cost limit configured, Claude message tokens defer until the terminal
         // result so tokens and total_cost_usd merge into one admit/settle request.
-        assert!(ingest(&h, assistant));
+        assert_eq!(ingest(&h, assistant)?, UsageStatus::Applied);
         let deferred = usage(&h.db, &h.goal_id)?;
         assert_eq!(deferred.requests, 0);
         assert_eq!(deferred.tokens, None);
-        assert!(
-            !ingest(&h, assistant),
+        assert_eq!(
+            ingest(&h, assistant)?,
+            UsageStatus::Duplicate,
             "replayed message must not accumulate twice"
         );
 
-        assert!(ingest(&h, result));
+        assert_eq!(ingest(&h, result)?, UsageStatus::Applied);
         let settled = usage(&h.db, &h.goal_id)?;
         assert_eq!(settled.requests, 1);
         assert_eq!(
@@ -223,9 +235,9 @@ mod tests {
         assert!(!settled.pending() && !settled.exhausted());
 
         // Replay is rejected both from memory and after state loss via the store key.
-        assert!(!ingest(&h, result));
+        assert_eq!(ingest(&h, result)?, UsageStatus::Duplicate);
         clear_process_usage_state(&h.db, &h.proc_id);
-        assert!(!ingest(&h, result));
+        assert_eq!(ingest(&h, result)?, UsageStatus::Duplicate);
         let after = usage(&h.db, &h.goal_id)?;
         assert_eq!(after.requests, 1);
         assert_eq!(after.tokens, Some(16));
@@ -240,7 +252,7 @@ mod tests {
             cost: None,
         })?;
         let codex = r#"{"type":"turn.completed","turn_id":"t-1","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":20}}"#;
-        assert!(ingest(&h, codex));
+        assert_eq!(ingest(&h, codex)?, UsageStatus::Applied);
         let after_codex = usage(&h.db, &h.goal_id)?;
         assert_eq!(
             after_codex.tokens,
@@ -251,9 +263,13 @@ mod tests {
         assert_eq!(after_codex.missing_cost, 1);
         assert!(!after_codex.pending(), "no cost limit configured");
 
-        assert!(!ingest(&h, codex), "replay must not double charge");
+        assert_eq!(
+            ingest(&h, codex)?,
+            UsageStatus::Duplicate,
+            "replay must not double charge"
+        );
         let gemini = r#"{"type":"result","session_id":"g-1","stats":{"input_tokens":10,"output_tokens":5,"cached_tokens":4,"thoughts_tokens":5}}"#;
-        assert!(ingest(&h, gemini));
+        assert_eq!(ingest(&h, gemini)?, UsageStatus::Applied);
         let after_gemini = usage(&h.db, &h.goal_id)?;
         assert_eq!(after_gemini.requests, 2);
         assert_eq!(after_gemini.tokens, Some(140));
@@ -273,7 +289,7 @@ mod tests {
         })?;
         for (idx, cents) in ["0.004", "0.004", "0.004"].iter().enumerate() {
             let line = format!(r#"{{"type":"result","uuid":"u{idx}","total_cost_usd":{cents}}}"#);
-            assert!(ingest(&h, &line));
+            assert_eq!(ingest(&h, &line)?, UsageStatus::Applied);
         }
         let tiny = usage(&h.db, &h.goal_id)?;
         assert_eq!(
@@ -283,10 +299,30 @@ mod tests {
         );
         assert_eq!(tiny.requests, 3);
         // Replay of a tiny-cost event must not advance the residual/ledger twice.
-        assert!(!ingest(
-            &h,
-            r#"{"type":"result","uuid":"u1","total_cost_usd":0.004}"#
-        ));
+        assert_eq!(
+            ingest(
+                &h,
+                r#"{"type":"result","uuid":"u1","total_cost_usd":0.004}"#
+            )?,
+            UsageStatus::Duplicate
+        );
+        // Replaying any earlier tiny-cost event must reuse its stored charge without
+        // advancing residual rounding, even after in-memory state is dropped.
+        assert_eq!(
+            ingest(
+                &h,
+                r#"{"type":"result","uuid":"u0","total_cost_usd":0.004}"#
+            )?,
+            UsageStatus::Duplicate
+        );
+        clear_process_usage_state(&h.db, &h.proc_id);
+        assert_eq!(
+            ingest(
+                &h,
+                r#"{"type":"result","uuid":"u1","total_cost_usd":0.004}"#
+            )?,
+            UsageStatus::Duplicate
+        );
         assert_eq!(usage(&h.db, &h.goal_id)?.costs.get("USD"), Some(&1));
 
         let h2 = setup(Limits {
@@ -296,10 +332,13 @@ mod tests {
                 minor: 10_000,
             }),
         })?;
-        assert!(ingest(
-            &h2,
-            r#"{"type":"result","uuid":"big","total_cost_usd":1.235}"#
-        ));
+        assert_eq!(
+            ingest(
+                &h2,
+                r#"{"type":"result","uuid":"big","total_cost_usd":1.235}"#
+            )?,
+            UsageStatus::Applied
+        );
         assert_eq!(usage(&h2.db, &h2.goal_id)?.costs.get("USD"), Some(&124));
         Ok(())
     }
@@ -315,7 +354,7 @@ mod tests {
         })?;
         let mismatched =
             r#"{"type":"usage","request_id":"r1","tokens":10,"cost_minor":5,"currency":"EUR"}"#;
-        assert!(ingest(&h, mismatched));
+        assert_eq!(ingest(&h, mismatched)?, UsageStatus::Applied);
         let gap = usage(&h.db, &h.goal_id)?;
         assert_eq!(gap.tokens, Some(10));
         assert_eq!(gap.missing_cost, 1);
@@ -326,7 +365,7 @@ mod tests {
         assert!(gap.pending(), "settlement gap must be explicit");
 
         let followup = r#"{"type":"usage","request_id":"r2","tokens":5}"#;
-        assert!(!ingest(&h, followup));
+        assert!(ingest(&h, followup).is_err());
         let blocked = usage(&h.db, &h.goal_id)?;
         assert_eq!(blocked.requests, 1);
         assert_eq!(blocked.tokens, Some(10));
@@ -339,17 +378,14 @@ mod tests {
             tokens: Some(100),
             cost: None,
         })?;
-        assert!(ingest(
-            &h,
-            r#"{"type":"usage","request_id":"big","tokens":150}"#
-        ));
+        assert_eq!(
+            ingest(&h, r#"{"type":"usage","request_id":"big","tokens":150}"#)?,
+            UsageStatus::Applied
+        );
         let exhausted = usage(&h.db, &h.goal_id)?;
         assert_eq!(exhausted.tokens, Some(150));
         assert!(exhausted.exhausted());
-        assert!(!ingest(
-            &h,
-            r#"{"type":"usage","request_id":"next","tokens":5}"#
-        ));
+        assert!(ingest(&h, r#"{"type":"usage","request_id":"next","tokens":5}"#).is_err());
         let after = usage(&h.db, &h.goal_id)?;
         assert_eq!(after.requests, 1);
         assert_eq!(after.tokens, Some(150));
@@ -363,18 +399,15 @@ mod tests {
             }),
         })?;
         let assistant = r#"{"type":"assistant","message":{"id":"msg_x","content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":30,"output_tokens":20}}}"#;
-        assert!(ingest(&h2, assistant));
+        assert_eq!(ingest(&h2, assistant)?, UsageStatus::Applied);
         assert_eq!(usage(&h2.db, &h2.goal_id)?.requests, 0);
-        assert!(flush_pending_usage(&h2.db, &h2.goal_id, &h2.proc_id));
+        assert!(flush_pending_usage(&h2.db, &h2.goal_id, &h2.proc_id)?);
         let flushed = usage(&h2.db, &h2.goal_id)?;
         assert_eq!(flushed.tokens, Some(50));
         assert_eq!(flushed.missing_cost, 1);
         assert!(flushed.pending());
-        assert!(!flush_pending_usage(&h2.db, &h2.goal_id, &h2.proc_id));
-        assert!(!ingest(
-            &h2,
-            r#"{"type":"usage","request_id":"after","tokens":1}"#
-        ));
+        assert!(!flush_pending_usage(&h2.db, &h2.goal_id, &h2.proc_id)?);
+        assert!(ingest(&h2, r#"{"type":"usage","request_id":"after","tokens":1}"#).is_err());
         Ok(())
     }
 
@@ -388,9 +421,10 @@ mod tests {
             }),
         })?;
         let result = r#"{"type":"result","subtype":"success","total_cost_usd":0.015,"usage":{"input_tokens":8,"output_tokens":2}}"#;
-        assert!(ingest_exec(&h, "exec-1", result));
-        assert!(
-            !ingest_exec(&h, "exec-1", result),
+        assert_eq!(ingest_exec(&h, "exec-1", result)?, UsageStatus::Applied);
+        assert_eq!(
+            ingest_exec(&h, "exec-1", result)?,
+            UsageStatus::Duplicate,
             "replay inside one execution must not double count"
         );
         let first = usage(&h.db, &h.goal_id)?;
@@ -400,7 +434,7 @@ mod tests {
         assert_eq!(first.missing_cost, 0);
 
         // A new execution with identical content settles separately.
-        assert!(ingest_exec(&h, "exec-2", result));
+        assert_eq!(ingest_exec(&h, "exec-2", result)?, UsageStatus::Applied);
         let second = usage(&h.db, &h.goal_id)?;
         assert_eq!(second.requests, 2);
         assert_eq!(second.tokens, Some(20));
@@ -437,9 +471,10 @@ mod tests {
             reasoning_effort: None,
             worktree_path: None,
         })?;
-        assert!(ingest_stdout_usage(
-            &h.db, &goal_b, &proc_b, "exec-1", result
-        ));
+        assert_eq!(
+            ingest_stdout_usage(&h.db, &goal_b, &proc_b, "exec-1", result)?,
+            UsageStatus::Applied
+        );
         let other = usage(&h.db, &goal_b)?;
         assert_eq!(other.requests, 1);
         assert_eq!(other.tokens, Some(10));
@@ -454,13 +489,16 @@ mod tests {
         })?;
         let assistant = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":8,"output_tokens":2}}}"#;
         let result = r#"{"type":"result","subtype":"success","total_cost_usd":0.015,"usage":{"input_tokens":8,"output_tokens":2}}"#;
-        assert!(ingest_exec(&h, "exec-1", assistant));
-        assert!(!ingest_exec(&h, "exec-1", assistant));
+        assert_eq!(ingest_exec(&h, "exec-1", assistant)?, UsageStatus::Applied);
+        assert_eq!(
+            ingest_exec(&h, "exec-1", assistant)?,
+            UsageStatus::Duplicate
+        );
         let deferred = usage(&h.db, &h.goal_id)?;
         assert_eq!(deferred.requests, 0);
         assert_eq!(deferred.tokens, None);
-        assert!(ingest_exec(&h, "exec-1", result));
-        assert!(!ingest_exec(&h, "exec-1", result));
+        assert_eq!(ingest_exec(&h, "exec-1", result)?, UsageStatus::Applied);
+        assert_eq!(ingest_exec(&h, "exec-1", result)?, UsageStatus::Duplicate);
         let merged = usage(&h.db, &h.goal_id)?;
         assert_eq!(merged.requests, 1, "{merged:?}");
         assert_eq!(merged.tokens, Some(10));
@@ -477,7 +515,7 @@ mod tests {
             cost: None,
         })?;
         let assistant = r#"{"type":"assistant","message":{"id":"first","content":[{"type":"text","text":"over"}],"usage":{"input_tokens":8,"output_tokens":2}}}"#;
-        assert!(ingest(&h, assistant));
+        assert_eq!(ingest(&h, assistant)?, UsageStatus::Applied);
         let deferred = usage(&h.db, &h.goal_id)?;
         assert_eq!(deferred.requests, 0);
         assert_eq!(deferred.tokens, None);
@@ -488,13 +526,13 @@ mod tests {
         ));
         assert!(super::super::goal_exhausted_with_pending(
             &h.db, &h.goal_id, &h.proc_id
-        ));
+        )?);
 
         let under = setup(Limits {
             tokens: Some(100),
             cost: None,
         })?;
-        assert!(ingest(&under, assistant));
+        assert_eq!(ingest(&under, assistant)?, UsageStatus::Applied);
         let deferred = usage(&under.db, &under.goal_id)?;
         assert_eq!(deferred.requests, 0);
         assert_eq!(super::pending_tokens(&under.db, &under.proc_id), 10);
@@ -502,9 +540,9 @@ mod tests {
             &under.db,
             &under.goal_id,
             &under.proc_id
-        ));
+        )?);
         let result = r#"{"type":"result","subtype":"success","total_cost_usd":0.015}"#;
-        assert!(ingest(&under, result));
+        assert_eq!(ingest(&under, result)?, UsageStatus::Applied);
         let merged = usage(&under.db, &under.goal_id)?;
         assert_eq!(merged.requests, 1);
         assert_eq!(merged.tokens, Some(10));
@@ -525,6 +563,179 @@ mod tests {
         tracker.clear_goal(&gid);
         assert_eq!(tracker.goal_exec_limit(&gid), None);
         assert_eq!(tracker.retired_ms(&gid), 0);
+        Ok(())
+    }
+    #[test]
+    fn usage_read_failures_propagate_without_committing_seen_or_pending() -> TestResult {
+        use crate::kernel::{
+            monitor_io::{LineControl, OutputContext, OutputPipeline, consume_safe_line},
+            service::AgentOsKernel,
+        };
+        use lockbay_core::WorkspaceId;
+        use lockbay_store::NewGoal;
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let db = root.join(".harness/blackboard.db");
+        let goal_id: GoalId = "goal-1".parse()?;
+        let proc_id: ProcessId = "proc-root".parse()?;
+        let mut board = Blackboard::new(&db)?;
+        board.create_goal(&NewGoal {
+            goal_id: goal_id.clone(),
+            workspace_id: WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?).to_string(),
+            title: "Usage".into(),
+            prompt: "prompt".into(),
+            permission_mode: PermissionMode::Auto,
+            isolation_mode: IsolationMode::Worktree,
+            model_name: None,
+            reasoning_effort: None,
+            reference_dirs: vec![],
+            usage_limits: Limits {
+                tokens: Some(5),
+                cost: None,
+            },
+        })?;
+        board.create_process(&NewProcess {
+            process_id: proc_id.clone(),
+            goal_id: goal_id.clone(),
+            parent_id: None,
+            kind: ProcessKind::Root,
+            isolation_mode: IsolationMode::Worktree,
+            context_mode: ContextMode::Persistent,
+            cap_mask: CapMask::for_kind(ProcessKind::Root),
+            depth: 0,
+            generation: 1,
+            preset_id: "claude".into(),
+            model_name: None,
+            reasoning_effort: None,
+            worktree_path: None,
+        })?;
+        drop(board);
+        let kernel = AgentOsKernel::new(dir.path().join("data"), 0, None);
+        let ctx = OutputContext {
+            db_path: db.clone(),
+            goal_id: goal_id.clone(),
+            proc_id: proc_id.clone(),
+            repo_root: root.clone(),
+            terminals: Default::default(),
+            context_threshold_pct: 80,
+            workspace_id: WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?).to_string(),
+            process_log: None,
+            root_exec: None,
+        };
+        let line = r#"{"type":"result","subtype":"success","session_id":"r1","total_cost_usd":0.125,"usage":{"input_tokens":8,"output_tokens":2}}"#;
+        let mut pipeline = OutputPipeline::new("claude");
+        let ext = rusqlite::Connection::open(&db)?;
+        ext.execute_batch("alter table goal_meter_limits rename column tokens to removed")?;
+        assert!(matches!(
+            consume_safe_line(&kernel.inner, &ctx, &mut pipeline, line, ""),
+            LineControl::Stop
+        ));
+        ext.execute_batch("alter table goal_meter_limits rename column removed to tokens")?;
+        assert!(matches!(
+            consume_safe_line(&kernel.inner, &ctx, &mut pipeline, line, ""),
+            LineControl::Stop
+        ));
+        let usage = Blackboard::new(&db)?.goal_usage(&goal_id)?;
+        assert_eq!(usage.requests, 1, "failed frame must not be marked seen");
+        assert_eq!(usage.tokens, Some(10));
+        Ok(())
+    }
+
+    #[test]
+    fn flush_read_failure_retains_pending_tokens_until_repair() -> TestResult {
+        let h = setup(Limits {
+            tokens: Some(100),
+            cost: Some(Charge {
+                currency: "USD".into(),
+                minor: 100,
+            }),
+        })?;
+        let assistant = r#"{"type":"assistant","message":{"id":"msg_f","content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":30,"output_tokens":20}}}"#;
+        assert_eq!(ingest(&h, assistant)?, UsageStatus::Applied);
+        let ext = rusqlite::Connection::open(&h.db)?;
+        ext.execute_batch("alter table goal_meter_limits rename column tokens to removed")?;
+        assert!(flush_pending_usage(&h.db, &h.goal_id, &h.proc_id).is_err());
+        assert_eq!(pending_tokens(&h.db, &h.proc_id), 50);
+        ext.execute_batch("alter table goal_meter_limits rename column removed to tokens")?;
+        assert!(flush_pending_usage(&h.db, &h.goal_id, &h.proc_id)?);
+        assert_eq!(pending_tokens(&h.db, &h.proc_id), 0);
+        assert_eq!(usage(&h.db, &h.goal_id)?.tokens, Some(50));
+        Ok(())
+    }
+    #[test]
+    fn atomic_settlement_retries_after_admit_or_update_failures() -> TestResult {
+        for mode in ["admit", "result", "flush", "direct"] {
+            let h = setup(Limits {
+                tokens: Some(100),
+                cost: None,
+            })?;
+            let ext = rusqlite::Connection::open(&h.db)?;
+            let msg = r#"{"type":"assistant","message":{"id":"msg_f","content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":30,"output_tokens":20}}}"#;
+            let result = r#"{"type":"result","subtype":"success","session_id":"r2","total_cost_usd":0.125,"usage":{"input_tokens":30,"output_tokens":20}}"#;
+            if mode != "direct" {
+                assert_eq!(ingest(&h, msg)?, UsageStatus::Applied);
+            }
+            let op = if mode == "admit" { "INSERT" } else { "UPDATE" };
+            ext.execute_batch(&format!(
+                "CREATE TRIGGER stop BEFORE {op} ON process_meter_requests BEGIN SELECT RAISE(ABORT,'r2 write');END;"
+            ))?;
+            for round in 1..=3 {
+                if round == 2 {
+                    ext.execute_batch("DROP TRIGGER stop")?;
+                }
+                if mode == "flush" {
+                    let res = flush_pending_usage(&h.db, &h.goal_id, &h.proc_id);
+                    if round == 1 {
+                        assert!(res.is_err(), "flush must propagate write failure");
+                        assert_eq!(pending_tokens(&h.db, &h.proc_id), 50);
+                    } else if round == 2 {
+                        assert!(res?, "retry must settle pending tokens");
+                        assert_eq!(pending_tokens(&h.db, &h.proc_id), 0);
+                    } else {
+                        assert!(!res?, "settled tokens must not flush twice");
+                    }
+                } else {
+                    let res = ingest(&h, result);
+                    match round {
+                        1 => assert!(res.is_err(), "{mode} write failure must propagate"),
+                        2 => assert_eq!(res?, UsageStatus::Applied, "{mode} retry must apply"),
+                        _ => assert_eq!(res?, UsageStatus::Duplicate, "{mode} replay"),
+                    }
+                }
+                let usage = usage(&h.db, &h.goal_id)?;
+                if round == 1 {
+                    if mode != "direct" {
+                        assert_eq!(pending_tokens(&h.db, &h.proc_id), 50);
+                    }
+                    assert_eq!(usage.requests, 0, "{mode} failed write must roll back");
+                } else {
+                    assert_eq!(usage.requests, 1, "{mode} round {round}");
+                    assert_eq!(usage.tokens, Some(50), "{mode} round {round}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn flush_usage_state_propagates_error_before_clearing_state() -> TestResult {
+        let h = setup(Limits {
+            tokens: Some(100),
+            cost: Some(Charge {
+                currency: "USD".into(),
+                minor: 100,
+            }),
+        })?;
+        let assistant = r#"{"type":"assistant","message":{"id":"msg_f","content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":30,"output_tokens":20}}}"#;
+        assert_eq!(ingest(&h, assistant)?, UsageStatus::Applied);
+        let ext = rusqlite::Connection::open(&h.db)?;
+        ext.execute_batch("CREATE TRIGGER stop BEFORE UPDATE ON process_meter_requests BEGIN SELECT RAISE(ABORT,'r2 write');END;")?;
+        assert!(super::super::flush_usage_state(&h.db, &h.goal_id, &h.proc_id).is_err());
+        assert_eq!(pending_tokens(&h.db, &h.proc_id), 50);
+        ext.execute_batch("DROP TRIGGER stop")?;
+        super::super::flush_usage_state(&h.db, &h.goal_id, &h.proc_id)?;
+        assert_eq!(pending_tokens(&h.db, &h.proc_id), 0);
+        assert_eq!(usage(&h.db, &h.goal_id)?.tokens, Some(50));
         Ok(())
     }
 }

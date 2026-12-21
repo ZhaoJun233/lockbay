@@ -219,8 +219,9 @@ impl AgentOsKernel {
             .into_iter()
             .enumerate()
         {
-            let elapsed =
-                (!g.state.is_terminal()).then(|| total_goal_exec_ms(&self.inner, &g.goal_id));
+            let elapsed = (!g.state.is_terminal())
+                .then(|| total_goal_exec_ms(&self.inner, &g.goal_id))
+                .transpose()?;
             let row = agg.goal(&db, g, elapsed)?;
             ledger.goals_count += 1;
             ledger.execution_measured_goals += usize::from(row.process_exec_ms.is_some());

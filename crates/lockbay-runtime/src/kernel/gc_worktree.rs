@@ -1,186 +1,247 @@
 use crate::{
-    child_env,
-    git_exec::{self, GitPolicy},
-    tasks::logs::db_path,
+    artifacts::{ArtifactError as E, Result},
+    tasks::{logs::db_path, map_board_err},
     worktrees::Worktree,
 };
 use chrono::{DateTime, Utc};
-use lockbay_core::{GoalId, ProcessId};
-use lockbay_store::Blackboard;
-use std::{collections::BTreeSet, fs, path::Path, process::Command, time::Duration};
+use lockbay_core::{GoalId, ProcessId, WorkspaceId};
+use lockbay_store::{Blackboard, ProcessRecord};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-const GC_GIT_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn run_git_safe(repo_root: &Path, args: &[&str]) -> Option<std::process::Output> {
-    let mut cmd = Command::new("git");
-    cmd.args([
-        "-c",
-        "core.quotepath=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-    ])
-    .args(args)
-    .current_dir(repo_root)
-    .env_clear()
-    .envs(child_env::inherited())
-    .env("GIT_TERMINAL_PROMPT", "0")
-    .env("GIT_NO_REPLACE_OBJECTS", "1");
-    git_exec::run(
-        &mut cmd,
-        GitPolicy {
-            timeout: GC_GIT_TIMEOUT,
-            stdout_limit: 4 * 1024 * 1024,
-            stderr_limit: 64 * 1024,
-            truncate_stdout: false,
-            cancel: Some(git_exec::shutdown_flag()),
-        },
-    )
-    .ok()
+pub(super) fn snapshot(repo: &Path) -> Result<Blackboard> {
+    Blackboard::read_snapshot(&db_path(repo)?)
+        .map_err(|e| E::Conflict(format!("cleanup database unavailable: {e}")))
 }
-
-fn run_git_ok(repo_root: &Path, args: &[&str]) -> bool {
-    run_git_safe(repo_root, args).is_some_and(|out| out.status.success())
+pub(super) fn repo_workspace(repo: &Path) -> Result<String> {
+    let root = dunce::canonicalize(repo)?;
+    Ok(WorkspaceId::for_resolved_root(&root.to_string_lossy()).to_string())
 }
-
-fn run_git_stdout(repo_root: &Path, args: &[&str]) -> String {
-    run_git_safe(repo_root, args)
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default()
+pub(super) fn workspace_matches(repo: &Path, workspace_id: &str) -> Result<bool> {
+    Ok(repo_workspace(repo)? == workspace_id)
 }
-
-fn has_proc_artifact(repo_root: &Path, proc_id: &ProcessId) -> bool {
-    let id = proc_id.as_str();
-    let wt_dir = repo_root.join(".lockbay/worktrees").join(id);
-    let manifest = repo_root
-        .join(".lockbay/env-links")
-        .join(format!("{id}.json"));
-    if wt_dir.exists() || manifest.exists() {
-        return true;
-    }
-    if repo_root.join(".git").exists() {
-        let ref_name = format!("refs/heads/lockbay/{id}");
-        return run_git_ok(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]);
-    }
-    false
-}
-
-/// Stage-2 安全拆解单个 `proc-*` Worktree 与 `refs/heads/lockbay/proc-*` 分支；绝不触碰非 `proc-*` 分支。
-pub(super) fn cleanup_process_worktree(repo_root: &Path, proc_id: &ProcessId) -> bool {
-    let id = proc_id.as_str();
-    if !id.starts_with("proc-") || !has_proc_artifact(repo_root, proc_id) {
-        return false;
-    }
-    if let Ok(wt) = Worktree::locate(repo_root, proc_id.as_safe_id())
-        && wt.remove_for_retry().is_ok()
-    {
-        return true;
-    }
-    let wt_root = repo_root.join(".lockbay/worktrees");
-    let wt_dir = wt_root.join(id);
-    if repo_root.join(".git").exists() {
-        let _ = run_git_ok(repo_root, &["worktree", "prune"]);
-    }
-    if let Ok(meta) = fs::symlink_metadata(&wt_dir)
-        && !meta.file_type().is_symlink()
-        && let (Ok(canon_root), Ok(canon_dir)) =
-            (dunce::canonicalize(&wt_root), dunce::canonicalize(&wt_dir))
-        && canon_dir.starts_with(&canon_root)
-        && canon_dir != canon_root
-    {
-        let _ = fs::remove_dir_all(&canon_dir);
-    }
-    if repo_root.join(".git").exists() {
-        let _ = run_git_ok(repo_root, &["worktree", "prune"]);
-        let ref_name = format!("refs/heads/lockbay/{id}");
-        if run_git_ok(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]) {
-            let _ = run_git_ok(repo_root, &["update-ref", "-d", &ref_name]);
-        }
-    }
-    let _ = fs::remove_file(
-        repo_root
-            .join(".lockbay/env-links")
-            .join(format!("{id}.json")),
-    );
-    !has_proc_artifact(repo_root, proc_id)
-}
-
-pub(super) fn cleanup_goal_worktrees(repo_root: &Path, goal_id: &GoalId) -> usize {
-    let mut removed = 0usize;
-    if let Ok(db) = db_path(repo_root)
-        && db.exists()
-        && let Ok(board) = Blackboard::new(&db)
-        && let Ok(procs) = board.list_processes(goal_id)
-    {
-        for proc_rec in procs {
-            if cleanup_process_worktree(repo_root, &proc_rec.process_id) {
-                removed += 1;
+fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path).map_err(|e| {
+        E::Conflict(format!(
+            "worktree path resolution failed: {}: {e}",
+            path.display()
+        ))
+    })?;
+    let mut suffix = Vec::new();
+    let mut current = absolute;
+    loop {
+        match dunce::canonicalize(&current) {
+            Ok(mut base) => {
+                for part in suffix.iter().rev() {
+                    base.push(part);
+                }
+                return Ok(base);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = current.file_name() else {
+                    return Err(E::Conflict(format!(
+                        "worktree path resolution failed: {}",
+                        path.display()
+                    )));
+                };
+                suffix.push(name.to_os_string());
+                if !current.pop() {
+                    return Err(E::Conflict(format!(
+                        "worktree path resolution failed: {}",
+                        path.display()
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(E::Conflict(format!(
+                    "worktree path resolution failed: {}: {e}",
+                    path.display()
+                )));
             }
         }
     }
-    let runtime_dir = repo_root.join(".lockbay/runtime").join(goal_id.as_str());
-    if runtime_dir.is_dir() {
-        let _ = fs::remove_dir_all(&runtime_dir);
-    }
-    removed
 }
-
-pub(super) fn collect_proc_worktree_ids(repo_root: &Path) -> BTreeSet<ProcessId> {
-    let mut ids = BTreeSet::new();
-    let wt_root = repo_root.join(".lockbay/worktrees");
-    if let Ok(entries) = fs::read_dir(&wt_root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("proc-")
-                && let Ok(pid) = name.parse::<ProcessId>()
-            {
-                ids.insert(pid);
-            }
+pub(super) fn normalized_path(path: &Path) -> Result<PathBuf> {
+    let canonical = match dunce::canonicalize(path) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => resolve_existing_prefix(path)?,
+        Err(e) => {
+            return Err(E::Conflict(format!(
+                "worktree path resolution failed: {}: {e}",
+                path.display()
+            )));
         }
-    }
-    let env_links = repo_root.join(".lockbay/env-links");
-    if let Ok(entries) = fs::read_dir(&env_links) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(stem) = name.strip_suffix(".json")
-                && stem.starts_with("proc-")
-                && let Ok(pid) = stem.parse::<ProcessId>()
-            {
-                ids.insert(pid);
-            }
-        }
-    }
-    if repo_root.join(".git").exists() {
-        let refs = run_git_stdout(
-            repo_root,
-            &[
-                "for-each-ref",
-                "--format=%(refname:short)",
-                "refs/heads/lockbay/proc-*",
-            ],
-        );
-        for line in refs.lines().map(str::trim) {
-            if let Some(raw) = line.strip_prefix("lockbay/")
-                && let Ok(pid) = raw.parse::<ProcessId>()
-            {
-                ids.insert(pid);
-            }
-        }
-    }
-    ids
-}
-
-pub(super) fn is_expired(updated_at: &str, ttl: Duration) -> bool {
-    if ttl.is_zero() {
-        return true;
-    }
-    let Ok(ts) = DateTime::parse_from_rfc3339(updated_at) else {
-        return true;
     };
-    let Ok(ttl_chrono) = chrono::Duration::from_std(ttl) else {
-        return false;
+    #[cfg(windows)]
+    {
+        Ok(PathBuf::from(canonical.to_string_lossy().to_lowercase()))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(canonical)
+    }
+}
+pub(super) fn all_processes(board: &Blackboard) -> Result<Vec<ProcessRecord>> {
+    board.list_all_processes().map_err(map_board_err)
+}
+
+pub(super) fn validate_owner(repo: &Path, board: &Blackboard, proc: &ProcessRecord) -> Result<()> {
+    let pid = proc.process_id.as_str();
+    if super::reap::task_owns_worktree(board, pid, proc.worktree_path.as_deref())? {
+        return Err(E::Conflict(format!("ambiguous task ownership: {pid}")));
+    }
+    let expected = normalized_path(
+        &dunce::canonicalize(repo)?
+            .join(".lockbay/worktrees")
+            .join(pid),
+    )?;
+    let actual = proc
+        .worktree_path
+        .as_deref()
+        .map(|raw| normalized_path(Path::new(raw)))
+        .transpose()?;
+    if !pid.starts_with("proc-") || actual.as_deref() != Some(expected.as_path()) {
+        return Err(E::Conflict(format!("unverified worktree path: {pid}")));
+    }
+    let goal = board
+        .get_goal(&proc.goal_id)
+        .map_err(map_board_err)?
+        .ok_or_else(|| E::Missing(proc.goal_id.to_string()))?;
+    if !workspace_matches(repo, &goal.workspace_id)? {
+        return Err(E::Conflict(format!("workspace mismatch: {pid}")));
+    }
+    Ok(())
+}
+fn retained_by_references(
+    board: &Blackboard,
+    proc: &ProcessRecord,
+    records: &[ProcessRecord],
+) -> Result<bool> {
+    let Some(raw) = proc.worktree_path.as_deref() else {
+        return Ok(false);
     };
-    Utc::now().signed_duration_since(ts.with_timezone(&Utc)) >= ttl_chrono
+    let owner = normalized_path(Path::new(raw))?;
+    let active_goal = board
+        .get_goal(&proc.goal_id)
+        .map_err(map_board_err)?
+        .is_some_and(|goal| !goal.state.is_terminal());
+    let mut same_goal_live = false;
+    for other in records {
+        let Some(other_raw) = other.worktree_path.as_deref() else {
+            continue;
+        };
+        if other.process_id == proc.process_id {
+            continue;
+        }
+        if normalized_path(Path::new(other_raw))? != owner {
+            continue;
+        }
+        if board
+            .get_goal(&other.goal_id)
+            .map_err(map_board_err)?
+            .is_none()
+        {
+            return Err(E::Conflict(format!(
+                "dangling goal worktree reference: {}",
+                other.process_id
+            )));
+        }
+        if other.goal_id != proc.goal_id {
+            return Err(E::Conflict(format!(
+                "cross-goal worktree reference: {}",
+                other.process_id
+            )));
+        }
+        if other.state.is_live() || active_goal {
+            same_goal_live = true;
+        }
+    }
+    Ok(same_goal_live)
+}
+
+pub(super) fn ensure_worktree_unreferenced(board: &Blackboard, proc: &ProcessRecord) -> Result<()> {
+    let records = all_processes(board)?;
+    if retained_by_references(board, proc, &records)? {
+        return Err(E::Conflict(format!(
+            "worktree has live references: {}",
+            proc.process_id
+        )));
+    }
+    Ok(())
+}
+pub(super) fn cleanup_process_worktree(repo: &Path, pid: &ProcessId) -> Result<bool> {
+    let board = snapshot(repo)?;
+    let proc = board
+        .get_process(pid)
+        .map_err(map_board_err)?
+        .ok_or_else(|| E::Missing(pid.to_string()))?;
+    if proc.state.is_live() || proc.worktree_path.is_none() {
+        return Ok(false);
+    }
+    validate_owner(repo, &board, &proc)?;
+    let records = all_processes(&board)?;
+    if retained_by_references(&board, &proc, &records)? {
+        return Ok(false);
+    }
+    is_expired(&proc.updated_at, Duration::ZERO)?;
+    drop(board);
+    let wt = Worktree::locate(repo, pid.as_safe_id())?;
+    if Some(wt.planned_path()) != proc.worktree_path.as_deref().map(Path::new) {
+        return Err(E::Conflict("worktree layout changed".into()));
+    }
+    wt.remove_for_retry()?;
+    Ok(true)
+}
+pub(super) fn cleanup_goal_worktrees(repo: &Path, goal: &GoalId) -> Result<()> {
+    let board = snapshot(repo)?;
+    let goal_record = board
+        .get_goal(goal)
+        .map_err(map_board_err)?
+        .ok_or_else(|| E::Missing(goal.to_string()))?;
+    if !workspace_matches(repo, &goal_record.workspace_id)? {
+        return Err(E::Conflict(format!("workspace mismatch: {goal}")));
+    }
+    let records = board.list_processes(goal).map_err(map_board_err)?;
+    let mut owners = std::collections::BTreeSet::new();
+    for proc in &records {
+        if let Some(path) = &proc.worktree_path {
+            let owner = records
+                .iter()
+                .find(|r| {
+                    r.worktree_path.as_ref() == Some(path)
+                        && Path::new(path).file_name() == Some(r.process_id.as_str().as_ref())
+                })
+                .ok_or_else(|| E::Conflict("unknown inherited worktree".into()))?;
+            validate_owner(repo, &board, owner)?;
+            is_expired(&proc.updated_at, Duration::ZERO)?;
+            owners.insert(owner.process_id.clone());
+        }
+    }
+    drop(board);
+    for pid in owners {
+        cleanup_process_worktree(repo, &pid)?;
+    }
+    remove_runtime(repo, goal)
+}
+pub(super) fn remove_runtime(repo: &Path, goal: &GoalId) -> Result<()> {
+    let dir = repo.join(".lockbay/runtime").join(goal.as_str());
+    for p in [repo.join(".lockbay/runtime"), dir.clone()] {
+        match p.symlink_metadata() {
+            Ok(m) if m.is_dir() && !m.is_symlink() && dunce::canonicalize(&p)? == p => (),
+            Ok(_) => return Err(E::Conflict("unsafe runtime path".into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+pub(super) fn is_expired(updated: &str, ttl: Duration) -> Result<bool> {
+    let ts = DateTime::parse_from_rfc3339(updated)
+        .map_err(|e| E::Conflict(format!("invalid process timestamp: {e}")))?;
+    let delta = chrono::Duration::from_std(ttl).map_err(|e| E::Invalid(e.to_string()))?;
+    Ok(Utc::now().signed_duration_since(ts.with_timezone(&Utc)) >= delta)
 }

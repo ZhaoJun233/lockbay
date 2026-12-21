@@ -4,7 +4,7 @@ use crate::{
     tasks::map_board_err,
 };
 use lockbay_core::{GoalId, ProcessId, SafeId};
-use lockbay_store::{Blackboard, BoardError, StoreError};
+use lockbay_store::{BoardError, StoreError};
 use std::{
     collections::HashSet,
     fs, io,
@@ -72,7 +72,7 @@ fn verify_ownership(db: &Path, binding: &ProcessLogBinding) -> Result<()> {
     loop {
         attempt += 1;
         let checked = (|| -> std::result::Result<bool, BoardError> {
-            let board = Blackboard::new(db)?;
+            let board = crate::kernel::board_pool::checkout(db)?;
             let Some(proc_rec) = board.get_process(&proc_id)? else { return Ok(false); };
             let Some(goal) = board.get_goal(&goal_id)? else { return Ok(false); };
             Ok(proc_rec.goal_id == goal_id && goal.workspace_id == binding.workspace_id)
@@ -204,6 +204,7 @@ impl ProcessLogStore {
 mod tests {
     use super::*;
     use lockbay_core::{ContextMode, IsolationMode, PermissionMode, ProcessKind};
+    use lockbay_store::Blackboard;
     use lockbay_store::usage::Limits;
     use lockbay_store::{NewGoal, NewProcess};
     use tempfile::tempdir;

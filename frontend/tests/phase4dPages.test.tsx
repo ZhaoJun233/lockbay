@@ -250,6 +250,7 @@ it("rejects non-wire fields, unsupported enums, imprecise amounts and write capa
   expect(
     HubSchema.safeParse({ servers: [{ ...hub.servers[0], command: "private" }] }).success,
   ).toBe(false);
+  expect(SkillDetailSchema.safeParse({ ...doc, source: "bad-scope" }).success).toBe(false);
   expect(SkillDetailSchema.safeParse({ ...doc, body_bytes: 1 }).success).toBe(false);
   expect(
     ToolsSchema.safeParse({ ...probed, tools: [{ ...probed.tools[0], input_schema: {} }] }).success,

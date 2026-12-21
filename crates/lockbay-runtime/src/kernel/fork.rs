@@ -13,7 +13,6 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{CapMask, ContextMode, ProcessId, ProcessKind};
-use lockbay_store::Blackboard;
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -127,7 +126,7 @@ impl AgentOsKernel {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let epoch = self.inner.children.epoch();
-            let board = Blackboard::new(&db).map_err(map_board_err)?;
+            let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
             let mut views = Vec::with_capacity(ids.len());
             let mut all_done = true;
             for pid in &ids {

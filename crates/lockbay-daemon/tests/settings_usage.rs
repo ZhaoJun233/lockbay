@@ -25,6 +25,99 @@ fn seed(path: &Path, script: &str) -> TestResult {
     );
     Ok(())
 }
+fn file_user_version(path: &Path) -> Result<u32, Box<dyn Error>> {
+    let bytes = fs::read(path)?;
+    assert!(bytes.len() >= 100, "short sqlite file");
+    Ok(u32::from_be_bytes([
+        bytes[60], bytes[61], bytes[62], bytes[63],
+    ]))
+}
+const LEGACY_TASKS_V0: &str = "CREATE TABLE tasks(task_id TEXT PRIMARY KEY,title TEXT NOT NULL,\
+prompt TEXT NOT NULL,verify_cmd TEXT,depends_on TEXT NOT NULL DEFAULT '[]',\
+status TEXT NOT NULL DEFAULT 'PENDING',assigned_agent_id TEXT,worktree_id TEXT,\
+worktree_path TEXT,base_commit TEXT,attempt_count INTEGER NOT NULL DEFAULT 0,\
+summary_result TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);\
+INSERT INTO tasks(task_id,title,prompt,created_at,updated_at) \
+VALUES('task-old','test','p','2025','2025');\
+CREATE TABLE meter_limits(task TEXT PRIMARY KEY,tokens INTEGER CHECK(tokens>0),\
+currency TEXT,minor INTEGER CHECK(minor>0),CHECK((currency IS NULL)=(minor IS NULL)));\
+CREATE TABLE meter_requests(request_id TEXT PRIMARY KEY,task TEXT NOT NULL,\
+attempt INTEGER NOT NULL CHECK(attempt>0),tokens INTEGER CHECK(tokens>=0),\
+currency TEXT,minor INTEGER CHECK(minor>=0),CHECK((currency IS NULL)=(minor IS NULL)));\
+INSERT INTO meter_requests VALUES('test','task-old',1,42,'EUR',13);";
+
+#[tokio::test]
+async fn cold_read_shows_legacy_v0_ledger_before_migration() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    init_repo(&repo)?;
+    let d = Daemon::start_with_env(
+        &repo,
+        &dir.path().join("data"),
+        &[("LOCKBAY_BUDGET_TICK_MS", "60000")],
+    )
+    .await?;
+    let base = format!("/api/workspaces/{}", d.ws_id);
+    let db = repo.join(".harness/blackboard.db");
+    fs::create_dir_all(db.parent().ok_or("parent")?)?;
+    seed(&db, LEGACY_TASKS_V0)?;
+    let before = fs::read(&db)?;
+    let page = get(&d, &format!("{base}/usage/summary")).await?;
+    let ledger = &page["task_ledger"];
+    assert_eq!(ledger["tasks_count"], 1);
+    assert_eq!(ledger["totals"]["requests"], 1);
+    assert_eq!(ledger["totals"]["tokens"], "42");
+    assert_eq!(ledger["totals"]["costs"], json!({"EUR":"13"}));
+    assert_eq!(ledger["tasks"][0]["task_id"], "task-old");
+    assert_eq!(ledger["tasks"][0]["usage"]["tokens"], "42");
+    assert_eq!(fs::read(&db)?, before, "legacy v0 read must not write");
+    assert_eq!(file_user_version(&db)?, 0);
+    d.stop().await
+}
+
+#[tokio::test]
+async fn damaged_v0_objects_are_rejected_explicitly() -> TestResult {
+    for (name, script) in [
+        (
+            "tasks_garbage",
+            "CREATE TABLE tasks(garbage TEXT); INSERT INTO tasks VALUES('row');",
+        ),
+        ("goals_view", "CREATE VIEW goals AS SELECT 'x' AS broken;"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        init_repo(&repo)?;
+        let d = Daemon::start_with_env(
+            &repo,
+            &dir.path().join("data"),
+            &[("LOCKBAY_BUDGET_TICK_MS", "60000")],
+        )
+        .await?;
+        let base = format!("/api/workspaces/{}", d.ws_id);
+        let db = repo.join(".harness/blackboard.db");
+        fs::create_dir_all(db.parent().ok_or("parent")?)?;
+        seed(&db, script)?;
+        let before = fs::read(&db)?;
+        for suffix in [
+            "goals",
+            "usage/summary",
+            "worktrees",
+            "goals/goal-r3/processes",
+        ] {
+            let res = d.req("GET", &format!("{base}/{suffix}"), None, &[]).await?;
+            assert!(
+                res.status >= 400,
+                "{name} {suffix} must fail, got {} {}",
+                res.status,
+                res.text
+            );
+        }
+        assert_eq!(fs::read(&db)?, before, "{name} read must not write");
+        assert_eq!(file_user_version(&db)?, 0);
+        d.stop().await?;
+    }
+    Ok(())
+}
 #[tokio::test]
 async fn protected_and_uncacheable_even_on_errors() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -79,6 +172,26 @@ async fn ledger_uses_each_process_and_keeps_task_costs_separate() -> TestResult 
     fs::create_dir_all(repo.join(".harness"))?;
     let db = repo.join(".harness/blackboard.db");
     seed(&db, "")?;
+    let empty_bytes = fs::read(&db)?;
+    assert_eq!(
+        d.req("GET", &format!("{url}/goals"), None, &[])
+            .await?
+            .status,
+        200
+    );
+    assert_eq!(
+        fs::read(&db)?,
+        empty_bytes,
+        "empty v0 read must not create or upgrade"
+    );
+    // 通过公开写入口初始化 blackboard.db 夹具，只读查询不承担建库副作用。
+    let kernel =
+        lockbay_runtime::kernel::AgentOsKernel::new(dir.path().join("fixture-data"), 0, None);
+    let init_pid: lockbay_core::ProcessId = "proc-init0001".parse()?;
+    assert!(matches!(
+        kernel.record_process_usage(&repo, &init_pid, "fixture-init", (None, None)),
+        Err(lockbay_runtime::ArtifactError::Missing(_))
+    ));
     assert_eq!(
         d.req("GET", &format!("{url}/goals"), None, &[])
             .await?
@@ -96,13 +209,13 @@ async fn ledger_uses_each_process_and_keeps_task_costs_separate() -> TestResult 
     ('proc-a','goal-one','root','FAILED','worktree','fresh',0,0,1,'claude','Alpha','2025','2025'),
     ('proc-b','goal-one','worker','COMPLETED','worktree','fresh',0,1,1,'codex','Beta','2025','2025'),
     ('proc-c','goal-one','reviewer','COMPLETED','shared_read_only','fresh',0,1,1,'custom',NULL,'2025','2025');
-    INSERT INTO process_meter_requests VALUES
+    INSERT INTO process_meter_requests(request_id,goal_id,process_id,tokens,currency,minor) VALUES
     ('a','goal-one','proc-a',9007199254740993,'USD',9007199254740993),
     ('a2','goal-one','proc-a',NULL,'USD',2),
     ('b','goal-one','proc-b',0,'JPY',0),
     ('c','goal-one','proc-c',NULL,NULL,NULL);
     INSERT INTO tasks(task_id,title,prompt,created_at,updated_at) VALUES ('task-a','t','p','2025','2025');
-    INSERT INTO meter_requests VALUES ('task-request','task-a',1,42,'EUR',13);
+    INSERT INTO meter_requests(request_id,task,attempt,tokens,currency,minor) VALUES ('task-request','task-a',1,42,'EUR',13);
     "#,
             d.ws_id
         ),

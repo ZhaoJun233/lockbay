@@ -12,6 +12,15 @@ fn check(r: HttpRes, status: u16) -> Result<Value, Box<dyn Error>> {
 async fn get(d: &Daemon, path: &str, status: u16) -> Result<Value, Box<dyn Error>> {
     check(d.req("GET", path, None, &[]).await?, status)
 }
+fn user_version(path: &Path) -> Result<u32, Box<dyn Error>> {
+    let bytes = fs::read(path)?;
+    if bytes.len() < 100 {
+        return Ok(0);
+    }
+    Ok(u32::from_be_bytes([
+        bytes[60], bytes[61], bytes[62], bytes[63],
+    ]))
+}
 fn sql(path: &Path, script: &str) -> TestResult {
     let output=Command::new("python").args(["-B","-c","import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.executescript(sys.argv[2]);db.commit()"]).arg(path).arg(script).output()?;
     assert!(
@@ -220,7 +229,32 @@ async fn worktrees_are_read_only_and_expiry_is_worker_specific() -> TestResult {
     assert_eq!(empty["items"], json!([]));
     let db = repo.join(".harness/blackboard.db");
     fs::create_dir_all(repo.join(".harness"))?;
-    sql(&db, "CREATE TABLE IF NOT EXISTS tasks(worktree_id TEXT);")?;
+    sql(
+        &db,
+        "CREATE TABLE tasks(task_id TEXT PRIMARY KEY,title TEXT NOT NULL,prompt TEXT NOT NULL,verify_cmd TEXT,depends_on TEXT NOT NULL DEFAULT '[]',status TEXT NOT NULL DEFAULT 'PENDING',assigned_agent_id TEXT, worktree_id TEXT,worktree_path TEXT,base_commit TEXT,attempt_count INTEGER NOT NULL DEFAULT 0,summary_result TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);",
+    )?;
+    let legacy_bytes = fs::read(&db)?;
+    assert_eq!(user_version(&db)?, 0);
+    let legacy = get(&d, &path, 200).await?;
+    assert_eq!(legacy["items"], json!([]));
+    assert_eq!(
+        fs::read(&db)?,
+        legacy_bytes,
+        "legacy tasks v0 read must stay byte-identical"
+    );
+    assert_eq!(
+        user_version(&db)?,
+        0,
+        "legacy tasks v0 read must not upgrade"
+    );
+    // 公开内核写入口在冷读断言后初始化完整 v1 夹具库。
+    let kernel =
+        lockbay_runtime::kernel::AgentOsKernel::new(dir.path().join("fixture-data"), 0, None);
+    let init_pid: lockbay_core::ProcessId = "proc-init0001".parse()?;
+    assert!(matches!(
+        kernel.record_process_usage(&repo, &init_pid, "fixture-init", (None, None)),
+        Err(lockbay_runtime::ArtifactError::Missing(_))
+    ));
     for id in [
         "proc-orphan",
         "proc-done",
@@ -231,14 +265,6 @@ async fn worktrees_are_read_only_and_expiry_is_worker_specific() -> TestResult {
         fs::create_dir_all(repo.join(".lockbay/worktrees").join(id))?;
     }
     common::git(&repo, &["branch", "lockbay/proc-ref"])?;
-    let _ = d
-        .req(
-            "GET",
-            &format!("/api/workspaces/{}/goals", d.ws_id),
-            None,
-            &[],
-        )
-        .await?;
     sql(
         &db,
         &format!(
@@ -284,6 +310,87 @@ async fn worktrees_are_read_only_and_expiry_is_worker_specific() -> TestResult {
     }
     d.stop().await
 }
+
+#[tokio::test]
+async fn legacy_v0_task_worktree_is_visible_and_damaged_objects_are_rejected() -> TestResult {
+    let dir = tempdir()?;
+    let repo = dir.path().join("repo");
+    init_repo(&repo)?;
+    let d = Daemon::start_with_env(
+        &repo,
+        &dir.path().join("data"),
+        &[
+            ("LOCKBAY_WORKTREE_TTL_MS", "1234"),
+            ("LOCKBAY_GC_TICK_MS", "3600000"),
+            ("LOCKBAY_BUDGET_TICK_MS", "60000"),
+        ],
+    )
+    .await?;
+    let path = format!("/api/workspaces/{}/worktrees", d.ws_id);
+    let db = repo.join(".harness/blackboard.db");
+    fs::create_dir_all(repo.join(".harness"))?;
+    sql(&db, LEGACY_TASKS_V0)?;
+    // 旧 v0 账本中的任务工作树绑定在迁移前即可只读识别。
+    fs::create_dir_all(repo.join(".lockbay/worktrees/task-wt"))?;
+    common::git(&repo, &["branch", "lockbay/task-wt"])?;
+    sql(
+        &db,
+        "UPDATE tasks SET worktree_id='task-wt' WHERE task_id='task-old';",
+    )?;
+    let legacy_bytes = fs::read(&db)?;
+    let page = get(&d, &path, 200).await?;
+    let row = page["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .find(|item| item["worktree_id"] == "task-wt")
+        .ok_or("task worktree item")?;
+    assert_eq!(row["ownership"], "task");
+    assert_eq!(row["retention_reason"], "task");
+    assert_eq!(
+        fs::read(&db)?,
+        legacy_bytes,
+        "legacy v0 read must not write"
+    );
+    assert_eq!(user_version(&db)?, 0);
+    d.stop().await?;
+
+    for script in [
+        "CREATE TABLE tasks(garbage TEXT); INSERT INTO tasks VALUES('row');",
+        "CREATE VIEW goals AS SELECT 'x' AS broken;",
+    ] {
+        let dir = tempdir()?;
+        let repo = dir.path().join("repo");
+        init_repo(&repo)?;
+        let d = Daemon::start_with_env(
+            &repo,
+            &dir.path().join("data"),
+            &[
+                ("LOCKBAY_GC_TICK_MS", "3600000"),
+                ("LOCKBAY_BUDGET_TICK_MS", "60000"),
+            ],
+        )
+        .await?;
+        let db = repo.join(".harness/blackboard.db");
+        fs::create_dir_all(repo.join(".harness"))?;
+        sql(&db, script)?;
+        let before = fs::read(&db)?;
+        let path = format!("/api/workspaces/{}/worktrees", d.ws_id);
+        get(&d, &path, 409).await?;
+        assert_eq!(fs::read(&db)?, before, "damaged v0 read must not write");
+        assert_eq!(user_version(&db)?, 0);
+        d.stop().await?;
+    }
+    Ok(())
+}
+
+const LEGACY_TASKS_V0: &str = "CREATE TABLE tasks(task_id TEXT PRIMARY KEY,title TEXT NOT NULL,\
+prompt TEXT NOT NULL,verify_cmd TEXT,depends_on TEXT NOT NULL DEFAULT '[]',\
+status TEXT NOT NULL DEFAULT 'PENDING',assigned_agent_id TEXT,worktree_id TEXT,\
+worktree_path TEXT,base_commit TEXT,attempt_count INTEGER NOT NULL DEFAULT 0,\
+summary_result TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);\
+INSERT INTO tasks(task_id,title,prompt,created_at,updated_at) \
+VALUES('task-old','test','p','2025','2025');";
 
 #[tokio::test]
 async fn audit_paging_filters_missing_busy_and_schema_error() -> TestResult {

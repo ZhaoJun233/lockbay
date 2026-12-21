@@ -7,13 +7,12 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{ProcessId, ProcessKind, ProcessState};
-use lockbay_store::Blackboard;
 use std::{path::Path, sync::Arc};
 
 impl AgentOsKernel {
     pub fn cancel_process(&self, repo_root: &Path, proc_id: &ProcessId) -> Result<ProcessView> {
         let db = db_path(repo_root)?;
-        let mut board = Blackboard::new(&db).map_err(map_board_err)?;
+        let mut board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
         let existing = board
             .get_process(proc_id)
             .map_err(map_board_err)?
@@ -71,7 +70,9 @@ impl AgentOsKernel {
         )?;
         if existing.kind == ProcessKind::Reviewer {
             remove_review_bundle(repo_root, &existing.goal_id, proc_id);
-            let _ = cleanup_process_worktree(repo_root, proc_id);
+            if let Err(error) = cleanup_process_worktree(repo_root, proc_id) {
+                tracing::error!(%error,"worktree retained");
+            }
         }
         self.inner.children.notify_changed();
         let updated = board

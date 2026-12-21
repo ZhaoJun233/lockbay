@@ -1,7 +1,6 @@
 use super::{
     exec_handle::RootState,
     finalize::terminate_exhausted_goal,
-    redaction::redact_text,
     root_guard::{RootConfig, spawn_root},
     rpc_wire::KernelNotice,
     service::KernelInner,
@@ -12,7 +11,7 @@ use crate::{
     tasks::map_board_err,
 };
 use lockbay_core::{GoalId, ProcessId, ProcessState, TranscriptKind};
-use lockbay_store::{Blackboard, NewGoalHandoff, NewTranscriptEvent, ProcessStatePatch};
+use lockbay_store::{NewGoalHandoff, NewTranscriptEvent, ProcessStatePatch};
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
@@ -47,36 +46,7 @@ pub(super) fn record_status_event(
     );
 }
 
-pub(super) fn reap_in_db(
-    inner: &Arc<KernelInner>,
-    board: &mut Blackboard,
-    ws_id: &str,
-    proc_id: &ProcessId,
-    terminal: (ProcessState, String),
-) -> Result<()> {
-    let (next_state, summary) = terminal;
-    if let Some(proc_rec) = board.get_process(proc_id).map_err(map_board_err)?
-        && proc_rec.state.is_live()
-    {
-        let _ = board.update_process_state(
-            proc_id,
-            &ProcessStatePatch {
-                next_state,
-                worktree_path: None,
-                snapshot_commit: None,
-                exit_summary: Some(redact_text(&summary)),
-            },
-        );
-        if let Ok(reaped) = board.update_process_state(proc_id, &state_only(ProcessState::Reaped)) {
-            inner.emit(KernelNotice::ProcessReaped {
-                workspace_id: ws_id.to_owned(),
-                payload: ProcessView::from(reaped),
-            });
-        }
-    }
-    Ok(())
-}
-
+pub(super) use super::reap::reap_in_db;
 /// 原子执行 Root 接力交接：同时严格按 Goal 串行化，避免与权限变更或派生并发竞争。
 pub(super) fn perform_handoff(
     inner: &Arc<KernelInner>,
@@ -89,16 +59,26 @@ pub(super) fn perform_handoff(
     perform_handoff_locked(inner, goal_id, expected_proc, reason)
 }
 
-pub(super) fn preserve_worktree_path(cfg: &RootConfig, proc_id: &ProcessId) -> Option<PathBuf> {
+pub(super) fn preserve_worktree_path(
+    cfg: &RootConfig,
+    proc_id: &ProcessId,
+) -> Result<Option<PathBuf>> {
     if cfg.isolation_mode != lockbay_core::IsolationMode::Worktree {
-        return None;
+        return Ok(None);
     }
-    let from_db = Blackboard::new(&cfg.db_path)
-        .ok()
-        .and_then(|b| b.get_process(proc_id).ok().flatten())
-        .and_then(|p| p.worktree_path)
-        .map(PathBuf::from);
-    from_db.filter(|p| p.is_dir())
+    let board = lockbay_store::Blackboard::read_snapshot(&cfg.db_path)
+        .map_err(|e| E::Conflict(e.to_string()))?;
+    let proc = board
+        .get_process(proc_id)
+        .map_err(map_board_err)?
+        .ok_or_else(|| E::Missing(proc_id.to_string()))?;
+    let Some(path) = proc.worktree_path.map(PathBuf::from) else {
+        return Ok(None);
+    };
+    if !path.metadata()?.is_dir() {
+        return Err(E::Conflict("invalid worktree directory".into()));
+    }
+    Ok(Some(path))
 }
 
 #[rustfmt::skip]
@@ -150,9 +130,9 @@ pub(super) fn perform_handoff_locked(
     inner.tokens.revoke_process(expected_proc);
     cfg.terminals
         .mark_process_channel_ended(expected_proc.as_safe_id());
-    let preserved_wt = preserve_worktree_path(&cfg, expected_proc);
+    let preserved_wt = preserve_worktree_path(&cfg, expected_proc)?;
 
-    let mut board = Blackboard::new(&cfg.db_path).map_err(map_board_err)?;
+    let mut board = crate::kernel::board_pool::checkout(&cfg.db_path).map_err(map_board_err)?;
     let auto_count = board
         .list_goal_handoffs(goal_id)
         .map_err(map_board_err)?
@@ -185,14 +165,14 @@ pub(super) fn perform_handoff_locked(
         inner.prune_transcript_if_idle(goal_id);
         return Ok(None);
     }
-    if super::budget_guard::budget_exhausted(&board, &cfg.db_path, goal_id, expected_proc) {
+    if super::budget_guard::budget_exhausted(&board, &cfg.db_path, goal_id, expected_proc)? {
         drop(board);
-        super::budget_guard::terminate_budget_exhausted(inner, &cfg, goal_id, expected_proc);
+        super::budget_guard::terminate_budget_exhausted(inner, &cfg, goal_id, expected_proc)?;
         return Ok(None);
     }
     if exhausted {
         drop(board);
-        terminate_exhausted_goal(inner, &cfg, goal_id);
+        terminate_exhausted_goal(inner, &cfg, goal_id)?;
         return Ok(None);
     }
 
@@ -240,8 +220,7 @@ pub(super) fn perform_handoff_locked(
         );
     }
     let new_root_pid = Some(new_proc.process_id.clone());
-    let view =
-        super::session_meta::goal_view_with_meta_db(&cfg.db_path, updated_goal, new_root_pid);
+    let view = super::session_meta::goal_view_with_meta_db(&cfg.db_path, updated_goal, new_root_pid)?;
     inner.emit(KernelNotice::GoalUpdated {
         workspace_id: cfg.workspace_id,
         payload: view,

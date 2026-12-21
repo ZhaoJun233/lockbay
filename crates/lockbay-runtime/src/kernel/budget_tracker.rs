@@ -1,6 +1,6 @@
 use super::service::KernelInner;
 use lockbay_core::{GoalId, ProcessId};
-use lockbay_store::{Blackboard, usage::Usage};
+use lockbay_store::usage::Usage;
 use std::{collections::HashMap, path::Path, sync::Mutex};
 
 mod usage_decimal;
@@ -13,8 +13,26 @@ mod usage_tokens;
 
 pub(super) use usage_session::ingest_stdout_usage;
 pub(super) use usage_session::pending_tokens;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UsageStatus {
+    NoUsage,
+    Duplicate,
+    Applied,
+}
+
 #[allow(unused_imports)]
 pub(super) use usage_session::{clear_process_usage_state, flush_pending_usage};
+
+/// 仅在待结算用量成功落库（或无 pending）后清理内存状态；失败时保留并向上传播。
+pub(super) fn flush_usage_state(
+    db: &Path,
+    goal_id: &GoalId,
+    proc_id: &ProcessId,
+) -> crate::artifacts::Result<()> {
+    flush_pending_usage(db, goal_id, proc_id).map_err(crate::tasks::map_board_err)?;
+    clear_process_usage_state(db, proc_id);
+    Ok(())
+}
 
 #[derive(Default)]
 pub(super) struct BudgetTracker {
@@ -70,30 +88,25 @@ impl BudgetTracker {
     }
 }
 
-pub(super) fn total_goal_exec_ms(inner: &KernelInner, gid: &GoalId) -> u64 {
-    let root_arc = inner
-        .roots
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(gid)
-        .cloned();
-    let root_ms = root_arc
-        .and_then(|arc| arc.lock().ok().map(|r| r.clock.elapsed_ms()))
-        .unwrap_or(0);
-    let child_ms: u64 = inner
-        .children
-        .all_handles()
-        .into_iter()
-        .filter_map(|arc| {
-            let c = arc.lock().ok()?;
-            (c.goal_id == *gid).then(|| c.clock.elapsed_ms())
-        })
-        .fold(0u64, u64::saturating_add);
-    inner
-        .budgets
-        .retired_ms(gid)
-        .saturating_add(root_ms)
-        .saturating_add(child_ms)
+fn poisoned<T>(_: std::sync::PoisonError<T>) -> crate::artifacts::ArtifactError {
+    crate::artifacts::ArtifactError::Conflict("budget lock poisoned".into())
+}
+pub(super) fn total_goal_exec_ms(
+    inner: &KernelInner,
+    gid: &GoalId,
+) -> crate::artifacts::Result<u64> {
+    let root = inner.roots.lock().map_err(poisoned)?.get(gid).cloned();
+    let mut total = inner.budgets.retired_ms(gid);
+    if let Some(root) = root {
+        total = total.saturating_add(root.lock().map_err(poisoned)?.clock.elapsed_ms());
+    }
+    for arc in inner.children.all_handles() {
+        let child = arc.lock().map_err(poisoned)?;
+        if child.goal_id == *gid {
+            total = total.saturating_add(child.clock.elapsed_ms());
+        }
+    }
+    Ok(total)
 }
 
 /// 计入内存待结算 token 判断预算是否耗尽（已结算耗尽或 settled + pending 达到上限）。
@@ -116,39 +129,12 @@ pub(super) fn goal_exhausted_with_pending(
     db: &Path,
     goal_id: &GoalId,
     proc_id: &ProcessId,
-) -> bool {
-    let Ok(board) = Blackboard::new(db) else {
-        return false;
-    };
-    let Ok(usage) = board.goal_usage(goal_id) else {
-        return false;
-    };
-    usage_exhausted_with_pending(&usage, pending_tokens(db, proc_id))
-}
-
-pub(super) fn goal_pending_tokens(inner: &KernelInner, db: &Path, goal_id: &GoalId) -> i64 {
-    let root_arc = inner
-        .roots
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(goal_id)
-        .cloned();
-    let mut pending = root_arc
-        .and_then(|arc| {
-            arc.lock()
-                .ok()
-                .map(|live| pending_tokens(db, &live.process_id))
-        })
-        .unwrap_or(0);
-    for arc in inner.children.all_handles() {
-        if let Ok(child) = arc.lock()
-            && child.goal_id == *goal_id
-            && child.db_path == db
-        {
-            pending = pending.saturating_add(pending_tokens(db, &child.process_id));
-        }
-    }
-    pending
+) -> Result<bool, lockbay_store::BoardError> {
+    let usage = lockbay_store::Blackboard::read_snapshot(db)?.goal_usage(goal_id)?;
+    Ok(usage_exhausted_with_pending(
+        &usage,
+        pending_tokens(db, proc_id),
+    ))
 }
 
 pub(super) fn goal_usage_exhausted(
@@ -156,6 +142,17 @@ pub(super) fn goal_usage_exhausted(
     db: &Path,
     goal_id: &GoalId,
     usage: &Usage,
-) -> bool {
-    usage_exhausted_with_pending(usage, goal_pending_tokens(inner, db, goal_id))
+) -> crate::artifacts::Result<bool> {
+    let root = inner.roots.lock().map_err(poisoned)?.get(goal_id).cloned();
+    let mut pending = 0i64;
+    if let Some(root) = root {
+        pending = pending_tokens(db, &root.lock().map_err(poisoned)?.process_id);
+    }
+    for arc in inner.children.all_handles() {
+        let child = arc.lock().map_err(poisoned)?;
+        if child.goal_id == *goal_id && child.db_path == db {
+            pending = pending.saturating_add(pending_tokens(db, &child.process_id));
+        }
+    }
+    Ok(usage_exhausted_with_pending(usage, pending))
 }

@@ -1,8 +1,9 @@
 use super::{
     child_monitor::{ChildMeta, ChildMonitorSpec, spawn_child_monitors},
     child_prep::{
-        ChildLaunchRequest, allocate_process_id, build_child_env, compose_prompt,
-        ensure_skills_index, prepare_child_cwd, resolve_child_spec, rollback_child_spawn,
+        ChildLaunchRequest, SpawnRollback, allocate_process_id, build_child_env, cleanup_worktree,
+        compose_prompt, ensure_skills_index, prepare_child_cwd, resolve_child_spec,
+        rollback_child_spawn, rollback_error,
     },
     child_proc::{ExecClock, LiveChild},
     fork::{MAX_CONCURRENT_CHILDREN_PER_GOAL, validate_fork_limits},
@@ -20,7 +21,7 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{CapMask, IsolationMode, ProcessId, ProcessKind, ProcessState};
-use lockbay_store::{Blackboard, NewProcess, ProcessStatePatch};
+use lockbay_store::{NewProcess, ProcessStatePatch};
 use std::{
     path::Path,
     process::{Command, Stdio},
@@ -39,7 +40,9 @@ pub(super) fn spawn_child(
     input: ChildSpawnInput,
 ) -> Result<ProcessView> {
     let lock = inner.coord.goal_lock(&claims.goal_id);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock
+        .lock()
+        .map_err(|_| E::Conflict("goal lock poisoned".into()))?;
     spawn_child_locked(inner, claims, repo_root, terminals, input)
 }
 
@@ -92,6 +95,10 @@ pub(super) fn spawn_child_locked(
         IsolationMode::SharedReadOnly
     };
     let cap_mask = CapMask::for_kind(input.kind);
+    let rollback = |err: E| {
+        let target = SpawnRollback { db: &db, ws_id: &claims.workspace_id, goal_id: &claims.goal_id, proc_id: &proc_id, wt: created_wt.as_ref() };
+        rollback_error(err, rollback_child_spawn(inner, target))
+    };
     let token = inner
         .tokens
         .issue(NewTokenClaims {
@@ -103,13 +110,11 @@ pub(super) fn spawn_child_locked(
             depth: next_depth,
         })
         .map_err(|err| {
-            if let Some(wt) = created_wt.as_ref() {
-                let _ = wt.remove_for_retry();
-            }
-            E::Invalid(err.to_string())
+            let original = E::Invalid(err.to_string());
+            rollback_error(original, cleanup_worktree(created_wt.as_ref()))
         })?;
     inner.coord.register_process(&proc_id, &claims.goal_id);
-    let mut board = Blackboard::new(&db).map_err(map_board_err)?;
+    let mut board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
     board
         .create_process(&NewProcess {
             process_id: proc_id.clone(),
@@ -141,14 +146,7 @@ pub(super) fn spawn_child_locked(
     drop(board);
     let skills_index = ensure_skills_index(inner, repo_root, claims.goal_id.as_str());
     if let Err(err) = terminals.open_process_channel(proc_id.as_safe_id()) {
-        rollback_child_spawn(
-            inner,
-            &db,
-            &claims.workspace_id,
-            &proc_id,
-            created_wt.as_ref(),
-        );
-        return Err(err);
+        return Err(rollback(err));
     }
     let mut env = build_child_env(
         inner,
@@ -167,29 +165,13 @@ pub(super) fn spawn_child_locked(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     tree::prepare(&mut cmd);
-    let mut child = cmd.spawn().map_err(|err| {
-        rollback_child_spawn(
-            inner,
-            &db,
-            &claims.workspace_id,
-            &proc_id,
-            created_wt.as_ref(),
-        );
-        E::Io(err)
-    })?;
+    let mut child = cmd.spawn().map_err(|err| rollback(E::Io(err)))?;
     let mut guard = tree::attach(&child);
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
         tree::kill(&mut child, &mut guard);
-        rollback_child_spawn(
-            inner,
-            &db,
-            &claims.workspace_id,
-            &proc_id,
-            created_wt.as_ref(),
-        );
-        return Err(E::Io(std::io::Error::other("missing child stdio pipes")));
+        return Err(rollback(E::Io(std::io::Error::other("missing child stdio pipes"))));
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let gate = StartupGate::new();
@@ -230,14 +212,7 @@ pub(super) fn spawn_child_locked(
     if let Err(err) = sent {
         gate.abort();
         if let Some(arc) = inner.children.remove(&proc_id) { arc.lock().unwrap_or_else(|e| e.into_inner()).kill_tree(); }
-        rollback_child_spawn(
-            inner,
-            &db,
-            &claims.workspace_id,
-            &proc_id,
-            created_wt.as_ref(),
-        );
-        return Err(err);
+        return Err(rollback(err));
     }
     gate.commit();
     let view = ProcessView::from(running);
