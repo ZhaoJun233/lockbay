@@ -29,7 +29,6 @@ pub(super) fn freeze_worker_snapshot(
 ) -> crate::artifacts::Result<String> {
     Worktree::locate(repo_root, proc_id.as_safe_id())?.complete_snapshot()
 }
-
 pub(super) fn settle_child_panic(inner: &Arc<KernelInner>, meta: &ChildMeta) -> Result<()> {
     flush_usage_state(&meta.db_path, &meta.goal_id, &meta.proc_id)?;
     if let Some(arc) = inner.children.remove(&meta.proc_id) {
@@ -52,7 +51,6 @@ pub(super) fn settle_child_panic(inner: &Arc<KernelInner>, meta: &ChildMeta) -> 
     );
     Ok(())
 }
-
 pub(super) fn settle_root_panic(
     inner: &Arc<KernelInner>,
     cfg: &RootConfig,
@@ -142,7 +140,6 @@ fn reviewer_has_verdict(
         .iter()
         .any(|row| row.reviewer_process_id == *proc_id))
 }
-
 fn resolve_child_outcome(meta: &ChildMeta, disposition: ExitDisposition) -> (ProcessState, String) {
     match disposition {
         ExitDisposition::Cancelled => (ProcessState::Cancelled, format!("{} cancelled", meta.kind)),
@@ -193,15 +190,18 @@ pub(super) fn reap_exited_child(
             .map_err(|_| E::Conflict("child lock poisoned".into()))?;
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            match child.child.try_wait() {
-                Ok(Some(status)) => {
+            match child.handle.try_wait() {
+                Ok(Some(facts)) => {
                     exited = true;
-                    exit_ok = status.success();
-                    exit_code = status.code();
+                    exit_ok = facts.success;
+                    exit_code = facts.exit_code;
                     break;
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(20)),
-                Err(_) => break,
+                Err(error) => {
+                    tracing::error!(%error, "child wait failed");
+                    break;
+                }
             }
         }
         inner

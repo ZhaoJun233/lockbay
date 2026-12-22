@@ -1,5 +1,5 @@
 import { useUsageLedger } from "../hooks/useUsageLedger";
-import type { UsageSummary } from "../types/usageLedger";
+import { exactUsageCounts, type UsageSummary } from "../types/usageLedger";
 import {
   ChooseWorkspace,
   RequestStatus,
@@ -16,6 +16,7 @@ function AgentLedger({
   readonly byModel: boolean;
 }) {
   const { totals } = agent;
+  const exact = exactUsageCounts(totals);
   return (
     <section aria-label="Agent OS Goals 账本">
       <h2>
@@ -28,6 +29,10 @@ function AgentLedger({
           <dt>
             请求 {totals.requests} · 缺报 {totals.missing_tokens} 笔
           </dt>
+          <dt>
+            精确 {exact.exact_tokens_count ?? "—"} · 估算 {totals.estimated_tokens_count} · 待结算{" "}
+            {totals.pending}
+          </dt>
         </div>
         <div>
           <dt>实报费用 · 分币种</dt>
@@ -35,6 +40,9 @@ function AgentLedger({
             <Costs usage={totals} />
           </dd>
           <dt>费用缺报 {totals.missing_cost} 笔</dt>
+          <dt>
+            费用精确 {exact.exact_cost_count ?? "—"} · 估算 {totals.estimated_cost_count}
+          </dt>
         </div>
         <div>
           <dt>进程累计执行时长</dt>

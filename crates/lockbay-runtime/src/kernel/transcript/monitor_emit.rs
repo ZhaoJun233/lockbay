@@ -1,6 +1,7 @@
 use super::{FlushReason, ParsedItem};
 use crate::kernel::{
-    monitor_io::{LineControl, OutputContext, OutputPipeline},
+    exec_output::OutputPipeline,
+    monitor_io::{LineControl, OutputContext},
     redaction::{self, StderrCapture, StderrSummary},
     service::KernelInner,
 };
@@ -46,7 +47,8 @@ pub(in crate::kernel) fn flush_delta(
     pipeline: &mut OutputPipeline,
     reason: FlushReason,
 ) -> LineControl {
-    let items = pipeline.transcript_delta.flush(reason);
+    let mut items = pipeline.take_pending_deltas();
+    items.extend(pipeline.transcript_delta.flush(reason));
     let mut hit_threshold = false;
     emit_items(inner, ctx, pipeline, items, &mut hit_threshold);
     if hit_threshold {
@@ -61,7 +63,8 @@ pub(in crate::kernel) fn finish_delta(
     ctx: &OutputContext,
     pipeline: &mut OutputPipeline,
 ) -> LineControl {
-    let items = pipeline.transcript_delta.finish();
+    let mut items = pipeline.take_pending_deltas();
+    items.extend(pipeline.transcript_delta.finish());
     let mut hit_threshold = false;
     emit_items(inner, ctx, pipeline, items, &mut hit_threshold);
     if hit_threshold {
@@ -77,7 +80,8 @@ pub(in crate::kernel) fn tick_delta(
     pipeline: &mut OutputPipeline,
 ) -> LineControl {
     let now = pipeline.now_ms();
-    let items = pipeline.transcript_delta.tick(now);
+    let mut items = pipeline.take_expired_deltas(now);
+    items.extend(pipeline.transcript_delta.tick(now));
     let mut hit_threshold = false;
     emit_items(inner, ctx, pipeline, items, &mut hit_threshold);
     if hit_threshold {

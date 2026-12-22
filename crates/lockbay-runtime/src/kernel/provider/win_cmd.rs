@@ -95,46 +95,6 @@ pub(crate) fn prepare_command(exe: &Path, args: &[String]) -> Result<LaunchSpec>
     })
 }
 
-/// Windows launch resolution prefers native `.exe`/`.com` siblings, then validated `.cmd`/`.bat`.
-pub(crate) fn resolve_provider_executable(path: &Path) -> Result<PathBuf> {
-    let raw = path
-        .to_str()
-        .ok_or_else(|| E::Invalid("Executable path has lossy encoding".into()))?;
-    reject_nonlocal_path_str(raw)?;
-    #[cfg(not(windows))]
-    {
-        Ok(path.to_path_buf())
-    }
-    #[cfg(windows)]
-    {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        if matches!(ext.as_deref(), Some("exe" | "com")) {
-            return Ok(path.to_path_buf());
-        }
-        if let (Some(stem), Some(dir)) = (path.file_stem().and_then(|s| s.to_str()), path.parent())
-        {
-            for ext in ["exe", "com", "cmd", "bat"] {
-                let candidate = dir.join(format!("{stem}.{ext}"));
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
-            }
-        }
-        if is_batch_path(path) {
-            return Ok(path.to_path_buf());
-        }
-        if path.is_file() {
-            return Err(E::Invalid(format!(
-                "Unsupported Windows launcher (expected native executable or .cmd/.bat): {raw}"
-            )));
-        }
-        Err(E::Invalid(format!("Executable not found: {raw}")))
-    }
-}
-
 #[cfg(windows)]
 pub(super) fn cmd_exe() -> Result<PathBuf> {
     env::var_os("SystemRoot")
@@ -157,17 +117,6 @@ mod tests {
         let unc = Path::new("\\\\fixture\\share\\tool.cmd");
         assert!(reject_nonlocal_path_str("\\\\fixture\\share\\tool.cmd").is_err());
         assert!(prepare_command(unc, &[]).is_err());
-        assert!(resolve_provider_executable(unc).is_err());
-
-        let script = dir.join("run.cmd");
-        let _ = std::fs::write(&script, "@echo off\n");
-        let exe = dir.join("run.exe");
-        let _ = std::fs::write(&exe, "MZ");
-        let resolved = resolve_provider_executable(&script).unwrap_or_else(|_| script.clone());
-        #[cfg(windows)]
-        assert_eq!(resolved, exe);
-        #[cfg(not(windows))]
-        assert_eq!(resolved, script);
 
         let name = if cfg!(windows) {
             "lockbay.exe"

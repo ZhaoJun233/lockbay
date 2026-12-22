@@ -1,6 +1,5 @@
 use super::{
     handoff::{PERMISSION_HANDOFF_REASON, perform_handoff_locked},
-    model::resolve_reasoning_effort,
     provider::{self, RootPolicy},
     rpc_wire::KernelNotice,
     service::AgentOsKernel,
@@ -25,7 +24,7 @@ impl AgentOsKernel {
             .parse()
             .map_err(|err: lockbay_core::InvalidAgentOsValue| E::Invalid(err.to_string()))?;
         let effort = match req.reasoning_effort.as_deref() {
-            Some(raw) => resolve_reasoning_effort("custom", Some(raw))?,
+            Some(raw) => Some(provider::normalized_effort(raw)?),
             None => None,
         };
         let lock = self.inner.coord.goal_lock(goal_id);
@@ -75,8 +74,9 @@ impl AgentOsKernel {
                     .max_by_key(|p| p.generation);
                 let preset = latest
                     .map(|p| p.preset_id)
-                    .unwrap_or_else(|| "claude".to_owned());
-                let custom = preset == "custom";
+                    .unwrap_or_else(|| super::drivers::default_preset_id().to_owned());
+                let custom = super::drivers::driver_for(&preset)
+                    .is_ok_and(|driver| driver.meta().custom_preset);
                 (
                     preset,
                     custom,
@@ -96,6 +96,13 @@ impl AgentOsKernel {
             trusted_custom_script: true,
             has_reference_dirs: existing_reference_dirs,
         })?;
+        if live_arc.is_some()
+            && super::budget_guard::budget_blocked(&board, &db, goal_id, live_pid.as_ref())?
+        {
+            return Err(E::Conflict(format!(
+                "Goal {goal_id} usage budget exhausted or settlement pending"
+            )));
+        }
         let updated = board
             .update_goal_permission_config(goal_id, mode, effort.as_deref())
             .map_err(map_board_err)?;

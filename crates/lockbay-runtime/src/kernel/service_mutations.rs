@@ -46,7 +46,7 @@ impl AgentOsKernel {
         if goal.state.is_terminal() {
             return Err(E::Conflict(format!("Goal {goal_id} is terminal")));
         }
-        let usage = board.goal_usage(goal_id).map_err(map_board_err)?;
+        let usage = board.goal_usage_report(goal_id).map_err(map_board_err)?;
         if usage.exhausted() {
             return Err(E::Conflict(format!(
                 "Goal {goal_id} usage budget exhausted"
@@ -64,7 +64,7 @@ impl AgentOsKernel {
         let handoff_pid = {
             let live = live_arc.lock().unwrap_or_else(|e| e.into_inner());
             let pending = super::budget_tracker::pending_tokens(&db, &live.process_id);
-            if super::budget_tracker::usage_exhausted_with_pending(&usage, pending) {
+            if super::budget_tracker::aggregate_exhausted_with_pending(&usage, pending) {
                 return Err(E::Conflict(format!(
                     "Goal {goal_id} usage budget exhausted"
                 )));

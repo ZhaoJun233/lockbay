@@ -83,6 +83,9 @@ const amount = {
   requests: 12,
   missing_tokens: 3,
   missing_cost: 4,
+  estimated_tokens_count: 2,
+  estimated_cost_count: 1,
+  pending: 2,
 };
 const limits = { tokens: "1000", cost: { currency: "CNY", minor: "10000" } };
 const taskUsage = {
@@ -112,7 +115,16 @@ const goal = {
     },
   ],
 };
-const empty = { tokens: null, costs: {}, requests: 0, missing_tokens: 0, missing_cost: 0 };
+const empty = {
+  tokens: null,
+  costs: {},
+  requests: 0,
+  missing_tokens: 0,
+  missing_cost: 0,
+  estimated_tokens_count: 0,
+  estimated_cost_count: 0,
+  pending: 0,
+};
 export const summary = {
   offset: 0,
   limit: 50,

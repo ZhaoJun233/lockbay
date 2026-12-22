@@ -5,7 +5,6 @@ use super::super::{
 use super::{LiveRoot, RootState, TurnLauncher, TurnRequest, TurnStart};
 use crate::{
     artifacts::{ArtifactError as E, Result},
-    git_exec::tree,
     tasks::map_board_err,
 };
 use lockbay_core::{GoalId, ProcessId, TranscriptKind};
@@ -42,6 +41,7 @@ enum DeliveryPlan {
         cfg: Box<RootConfig>,
         proc_id: ProcessId,
         cwd: PathBuf,
+        generation: u32,
         exec_seq: u64,
         launcher: Arc<TurnLauncher>,
     },
@@ -72,6 +72,7 @@ pub(crate) fn deliver_line(
                     cfg: Box::new(live.config.clone()),
                     proc_id: live.process_id.clone(),
                     cwd: live.cwd.clone(),
+                    generation: live.generation,
                     exec_seq: live.exec_seq,
                     launcher,
                 }
@@ -84,6 +85,7 @@ pub(crate) fn deliver_line(
             cfg,
             proc_id,
             cwd,
+            generation,
             exec_seq,
             launcher,
         } => {
@@ -92,6 +94,7 @@ pub(crate) fn deliver_line(
                 cfg: &cfg,
                 proc_id: &proc_id,
                 cwd: &cwd,
+                generation,
                 exec_seq: next_seq,
                 input: text,
             })?;
@@ -148,7 +151,7 @@ fn discard_started(
     gate.abort();
     cancel.store(true, Ordering::Release);
     stdin.close();
-    tree::kill(&mut exec.child, &mut exec.guard);
+    exec.kill_tree();
     inner.tokens.revoke_process(proc_id);
 }
 

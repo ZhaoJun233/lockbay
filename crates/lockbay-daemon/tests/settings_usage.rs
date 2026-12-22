@@ -209,11 +209,11 @@ async fn ledger_uses_each_process_and_keeps_task_costs_separate() -> TestResult 
     ('proc-a','goal-one','root','FAILED','worktree','fresh',0,0,1,'claude','Alpha','2025','2025'),
     ('proc-b','goal-one','worker','COMPLETED','worktree','fresh',0,1,1,'codex','Beta','2025','2025'),
     ('proc-c','goal-one','reviewer','COMPLETED','shared_read_only','fresh',0,1,1,'custom',NULL,'2025','2025');
-    INSERT INTO process_meter_requests(request_id,goal_id,process_id,tokens,currency,minor) VALUES
-    ('a','goal-one','proc-a',9007199254740993,'USD',9007199254740993),
-    ('a2','goal-one','proc-a',NULL,'USD',2),
-    ('b','goal-one','proc-b',0,'JPY',0),
-    ('c','goal-one','proc-c',NULL,NULL,NULL);
+    INSERT INTO process_meter_requests(request_id,goal_id,process_id,tokens,currency,minor,tokens_precision,cost_precision,settled) VALUES
+    ('a','goal-one','proc-a',9007199254740993,'USD',9007199254740993,'exact','exact',1),
+    ('a2','goal-one','proc-a',NULL,'USD',2,'missing','exact',1),
+    ('b','goal-one','proc-b',0,'JPY',0,'exact','exact',1),
+    ('c','goal-one','proc-c',NULL,NULL,NULL,'missing','missing',1);
     INSERT INTO tasks(task_id,title,prompt,created_at,updated_at) VALUES ('task-a','t','p','2025','2025');
     INSERT INTO meter_requests(request_id,task,attempt,tokens,currency,minor) VALUES ('task-request','task-a',1,42,'EUR',13);
     "#,
@@ -225,7 +225,7 @@ async fn ledger_uses_each_process_and_keeps_task_costs_separate() -> TestResult 
     let total = &agent["totals"];
     assert_eq!(
         total,
-        &json!({"tokens":"9007199254740993","costs":{"USD":"9007199254740995","JPY":"0"},"requests":4,"missing_tokens":2,"missing_cost":1})
+        &json!({"tokens":"9007199254740993","costs":{"USD":"9007199254740995","JPY":"0"},"requests":4,"missing_tokens":2,"missing_cost":1,"estimated_tokens_count":0,"estimated_cost_count":0,"pending":0})
     );
     assert_eq!(&agent["goals"][0]["usage"], total);
     assert_eq!(

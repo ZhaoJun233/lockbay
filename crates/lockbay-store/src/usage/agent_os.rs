@@ -1,7 +1,11 @@
-use super::{Limits, Usage, charge};
+use super::{
+    Limits, Usage,
+    meter_row::{self},
+    v2_read::legacy_goal_usage,
+};
 use crate::{Blackboard, BoardError, StoreError, goals::require_goal, processes::require_process};
 use lockbay_core::{GoalId, ProcessId};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 
 pub(crate) const SCHEMA: &str = "
@@ -51,71 +55,16 @@ pub(crate) fn insert_goal_limits(
     Ok(())
 }
 
-fn accumulate(usage: &mut Usage, row: &rusqlite::Row<'_>) -> Result<(), BoardError> {
-    usage.requests += 1;
-    if let Some(tokens) = row.get::<_, Option<i64>>(0).map_err(StoreError::from)? {
-        *usage.tokens.get_or_insert(0) += i128::from(tokens);
-    } else {
-        usage.missing_tokens += 1;
-    }
-    if let Some(cost) = charge(row).map_err(StoreError::from)? {
-        *usage.costs.entry(cost.currency).or_default() += i128::from(cost.minor);
-    } else {
-        usage.missing_cost += 1;
-    }
-    Ok(())
-}
-
-pub(super) fn read_goal_usage(db: &Connection, goal_id: &GoalId) -> Result<Usage, BoardError> {
-    require_goal(db, goal_id)?;
-    let limits = if crate::migration::table_exists(db, "goal_meter_limits")? {
-        db.query_row(
-            "SELECT tokens,currency,minor FROM goal_meter_limits WHERE goal_id = ?1;",
-            [goal_id.as_str()],
-            |row| {
-                Ok(Limits {
-                    tokens: row.get(0)?,
-                    cost: charge(row)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(StoreError::from)?
-        .unwrap_or_default()
-    } else {
-        Limits::default()
-    };
-    let mut usage = Usage {
-        limits,
-        tokens: None,
-        costs: BTreeMap::new(),
-        requests: 0,
-        missing_tokens: 0,
-        missing_cost: 0,
-    };
-    if !crate::migration::table_exists(db, "process_meter_requests")? {
-        return Ok(usage);
-    }
-    let mut stmt = db
-        .prepare("SELECT tokens,currency,minor FROM process_meter_requests WHERE goal_id = ?1;")
-        .map_err(StoreError::from)?;
-    let mut rows = stmt.query([goal_id.as_str()]).map_err(StoreError::from)?;
-    while let Some(row) = rows.next().map_err(StoreError::from)? {
-        accumulate(&mut usage, row)?;
-    }
-    Ok(usage)
-}
-
 impl Blackboard {
     pub fn goal_usage(&self, goal_id: &GoalId) -> Result<Usage, BoardError> {
         if !self.conn.is_autocommit() {
-            return read_goal_usage(&self.conn, goal_id);
+            return legacy_goal_usage(&self.conn, goal_id);
         }
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(StoreError::from)?;
-        read_goal_usage(&tx, goal_id)
+        legacy_goal_usage(&tx, goal_id)
     }
 
     pub fn process_usage(&self, process_id: &ProcessId) -> Result<Usage, BoardError> {
@@ -128,20 +77,17 @@ impl Blackboard {
             missing_tokens: 0,
             missing_cost: 0,
         };
-        if !crate::migration::table_exists(&self.conn, "process_meter_requests")? {
+        let Some(select) = meter_row::projection(&self.conn)? else {
             return Ok(usage);
-        }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT tokens,currency,minor FROM process_meter_requests WHERE process_id = ?1;",
-            )
-            .map_err(StoreError::from)?;
+        };
+        let sql = format!("SELECT {select} FROM process_meter_requests WHERE process_id = ?1;");
+        let mut stmt = self.conn.prepare(&sql).map_err(StoreError::from)?;
         let mut rows = stmt
             .query([process_id.as_str()])
             .map_err(StoreError::from)?;
         while let Some(row) = rows.next().map_err(StoreError::from)? {
-            accumulate(&mut usage, row)?;
+            let parsed = meter_row::parse_row(row, 0)?;
+            meter_row::accumulate_legacy(&mut usage, &parsed);
         }
         Ok(usage)
     }
@@ -152,19 +98,18 @@ impl Blackboard {
     ) -> Result<BTreeMap<String, Usage>, BoardError> {
         require_goal(&self.conn, goal_id)?;
         let mut by_proc: BTreeMap<String, Usage> = BTreeMap::new();
-        if !crate::migration::table_exists(&self.conn, "process_meter_requests")? {
+        let Some(select) = meter_row::projection(&self.conn)? else {
             return Ok(by_proc);
-        }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT tokens,currency,minor,process_id FROM process_meter_requests \
-                 WHERE goal_id = ?1 ORDER BY process_id ASC, rowid ASC;",
-            )
-            .map_err(StoreError::from)?;
+        };
+        let sql = format!(
+            "SELECT {select},process_id FROM process_meter_requests \
+             WHERE goal_id = ?1 ORDER BY process_id ASC, rowid ASC;"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(StoreError::from)?;
         let mut rows = stmt.query([goal_id.as_str()]).map_err(StoreError::from)?;
         while let Some(row) = rows.next().map_err(StoreError::from)? {
-            let proc_id: String = row.get(3).map_err(StoreError::from)?;
+            let proc_id: String = row.get(6).map_err(StoreError::from)?;
+            let parsed = meter_row::parse_row(row, 0)?;
             let entry = by_proc.entry(proc_id).or_insert_with(|| Usage {
                 limits: Limits::default(),
                 tokens: None,
@@ -173,7 +118,7 @@ impl Blackboard {
                 missing_tokens: 0,
                 missing_cost: 0,
             });
-            accumulate(entry, row)?;
+            meter_row::accumulate_legacy(entry, &parsed);
         }
         Ok(by_proc)
     }

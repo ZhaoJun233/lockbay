@@ -22,17 +22,6 @@ pub enum TranscriptFormat {
     Raw,
 }
 
-impl TranscriptFormat {
-    pub fn from_preset(preset_id: &str) -> Self {
-        match preset_id {
-            "claude" => Self::Claude,
-            "codex" => Self::Codex,
-            "gemini" => Self::Gemini,
-            _ => Self::Raw,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedItem {
     pub kind: TranscriptKind,

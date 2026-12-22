@@ -6,7 +6,7 @@ mod frames;
 mod probe;
 
 pub(super) use ask::defer_for_open_ask;
-pub(super) use frames::{TerminalFrameOutcome, terminal_frame_outcome, verdict_satisfied};
+pub(super) use frames::{TerminalFrameOutcome, verdict_satisfied};
 pub(super) use probe::probe_root_exit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +155,6 @@ pub(super) fn merge_exit_outcome(
 
 #[cfg(test)]
 mod tests {
-    use super::frames::{is_terminal_frame, terminal_frame_outcome};
     use super::*;
 
     fn signals(exited: bool, success: bool, terminal: bool) -> ExitSignals {
@@ -252,49 +251,6 @@ mod tests {
             merge_exit(signals(true, true, false), ExitRole::DerivedChild),
             ExitDisposition::Completed
         );
-    }
-
-    #[test]
-    fn terminal_frame_outcome_distinguishes_success_failure_and_none() {
-        assert_eq!(
-            terminal_frame_outcome("claude", r#"{"type":"result"}"#),
-            TerminalFrameOutcome::Success
-        );
-        assert_eq!(
-            terminal_frame_outcome("gemini", r#"{"type":"result","is_error":true}"#),
-            TerminalFrameOutcome::Failed
-        );
-        assert_eq!(
-            terminal_frame_outcome("claude", r#"{"type":"result","subtype":"error_max_turns"}"#),
-            TerminalFrameOutcome::Failed
-        );
-        assert_eq!(
-            terminal_frame_outcome("codex", r#"{"type":"turn.completed"}"#),
-            TerminalFrameOutcome::Success
-        );
-        assert_eq!(
-            terminal_frame_outcome("codex", r#"{"type":"turn.failed"}"#),
-            TerminalFrameOutcome::Failed
-        );
-        assert_eq!(
-            terminal_frame_outcome("codex", r#"{"type":"result"}"#),
-            TerminalFrameOutcome::None
-        );
-        assert_eq!(
-            terminal_frame_outcome("claude", "plain text"),
-            TerminalFrameOutcome::None
-        );
-        assert_eq!(
-            terminal_frame_outcome("claude", r#"{"type":"assistant"}"#),
-            TerminalFrameOutcome::None
-        );
-        assert_eq!(
-            terminal_frame_outcome("claude", "{not json"),
-            TerminalFrameOutcome::None
-        );
-        assert!(is_terminal_frame("claude", r#"{"type":"result"}"#));
-        assert!(is_terminal_frame("codex", r#"{"type":"turn.completed"}"#));
-        assert!(!is_terminal_frame("codex", r#"{"type":"turn.failed"}"#));
     }
 
     #[test]

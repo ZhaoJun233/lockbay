@@ -149,15 +149,7 @@ pub(super) fn validate_goal_policy(
     repo_root: &Path,
     req: &CreateGoalRequest,
 ) -> Result<(PermissionMode, IsolationMode, Vec<String>, PolicyGate)> {
-    if !matches!(
-        req.preset_id.as_str(),
-        "claude" | "codex" | "gemini" | "shell" | "custom"
-    ) {
-        return Err(E::Invalid(format!(
-            "Unsupported preset_id '{}'",
-            req.preset_id
-        )));
-    }
+    let driver = super::drivers::driver_for(&req.preset_id)?;
     let permission_mode: PermissionMode = req
         .permission_mode
         .parse()
@@ -200,7 +192,7 @@ pub(super) fn validate_goal_policy(
         scope,
     })
     .map_err(|err| E::Invalid(err.to_string()))?;
-    if req.preset_id == "shell"
+    if driver.meta().command_policy
         && !matches!(
             gate.evaluate_command(&req.prompt, repo_root),
             GateDecision::Allow

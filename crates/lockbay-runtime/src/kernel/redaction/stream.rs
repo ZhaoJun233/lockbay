@@ -1,4 +1,9 @@
-use super::text::redact_text;
+use super::{
+    delta::{DeltaRedactor, sanitize_json_line},
+    text::redact_text,
+};
+
+pub(crate) use super::stderr::{StderrCapture, StderrSummary};
 
 const MAX_PENDING_CHARS: usize = 65_536;
 pub(super) const MAX_STDERR_CAPTURE: usize = 4096;
@@ -11,6 +16,7 @@ pub(crate) struct StreamRedactor {
     pending: String,
     truncated: bool,
     discarding: bool,
+    json_delta: DeltaRedactor,
 }
 
 impl StreamRedactor {
@@ -41,7 +47,7 @@ impl StreamRedactor {
         self.pending.push_str(input);
         while let Some(pos) = self.pending.find('\n') {
             let line: String = self.pending.drain(..=pos).collect();
-            out.push_str(&redact_text(&line));
+            out.push_str(&self.sanitize_line(&line));
         }
         if self.pending.len() > MAX_PENDING_CHARS {
             let target = floor_char_boundary(&self.pending, MAX_PENDING_CHARS / 2);
@@ -61,16 +67,125 @@ impl StreamRedactor {
         out
     }
 
+    /// Consume a final line without trailing newline; JSON frames keep held literal tails inside the frame,
+    /// while text-less JSON frames flush the held tail as an independent safe frame first.
+    pub(crate) fn push_final(&mut self, chunk: &str) -> Vec<String> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut input = chunk;
+        if self.discarding {
+            let Some(pos) = input.find('\n') else {
+                return out;
+            };
+            self.discarding = false;
+            input = &input[pos + 1..];
+            if input.is_empty() {
+                return out;
+            }
+        }
+        self.pending.push_str(input);
+        while let Some(pos) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=pos).collect();
+            out.push(self.sanitize_line(&line));
+        }
+        if !self.pending.is_empty() {
+            let line = std::mem::take(&mut self.pending);
+            out.extend(self.sanitize_line_final(&line));
+        }
+        out
+    }
+
     pub(crate) fn finish_raw(&mut self) -> String {
         std::mem::take(&mut self.pending)
     }
 
     pub(crate) fn finish(&mut self) -> String {
         let rest = self.finish_raw();
-        if rest.is_empty() {
-            return String::new();
+        let mut out = if rest.is_empty() {
+            String::new()
+        } else {
+            self.sanitize_line(&rest)
+        };
+        out.push_str(&self.json_delta.finish());
+        out
+    }
+
+    fn sanitize_line(&mut self, line: &str) -> String {
+        sanitize_json_line(&mut self.json_delta, line).unwrap_or_else(|| redact_text(line))
+    }
+
+    fn sanitize_line_final(&mut self, line: &str) -> Vec<String> {
+        let Some(out) = sanitize_json_line(&mut self.json_delta, line) else {
+            return vec![redact_text(line)];
+        };
+        let had_newline = out.ends_with('\n');
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(out.trim_end()) else {
+            return vec![out];
+        };
+        let leaf_count = text_leaf_count(&value);
+        let pending = self.json_delta.finish();
+        if leaf_count == 0 {
+            let mut frames = Vec::new();
+            if !pending.is_empty() {
+                frames.push(pending);
+            }
+            frames.push(out);
+            return frames;
         }
-        redact_text(&rest)
+        if pending.is_empty() {
+            return vec![out];
+        }
+        let mut remaining = leaf_count;
+        append_nth_text_leaf(&mut value, &mut remaining, &pending);
+        let mut out = value.to_string();
+        if had_newline {
+            out.push('\n');
+        }
+        vec![out]
+    }
+}
+
+fn text_leaf_count(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Array(items) => items.iter().map(text_leaf_count).sum(),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(key, item)| {
+                if matches!(key.as_str(), "text" | "thinking") && item.is_string() {
+                    1
+                } else {
+                    text_leaf_count(item)
+                }
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+fn append_nth_text_leaf(value: &mut serde_json::Value, remaining: &mut usize, pending: &str) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                append_nth_text_leaf(item, remaining, pending);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if matches!(key.as_str(), "text" | "thinking")
+                    && let serde_json::Value::String(text) = item
+                {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        text.push_str(pending);
+                    }
+                } else {
+                    append_nth_text_leaf(item, remaining, pending);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -82,131 +197,6 @@ pub(super) fn floor_char_boundary(raw: &str, mut index: usize) -> usize {
         index -= 1;
     }
     index
-}
-
-pub(crate) struct StderrSummary {
-    pub category: &'static str,
-    pub truncated: bool,
-    pub summary: String,
-}
-
-pub(crate) struct StderrCapture {
-    redactor: StreamRedactor,
-    text: String,
-    truncated: bool,
-}
-
-impl StderrCapture {
-    pub(crate) fn new() -> Self {
-        Self {
-            redactor: StreamRedactor::new(),
-            text: String::new(),
-            truncated: false,
-        }
-    }
-
-    pub(crate) fn push(&mut self, chunk: &str) {
-        let safe = self.redactor.push(chunk);
-        self.append_safe(&safe);
-    }
-
-    fn append_safe(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if self.redactor.take_truncated() {
-            self.truncated = true;
-        }
-        if self.text.len() >= MAX_STDERR_CAPTURE {
-            self.truncated = true;
-            return;
-        }
-        let remaining = MAX_STDERR_CAPTURE - self.text.len();
-        if text.len() > remaining {
-            self.truncated = true;
-            let end = floor_char_boundary(text, remaining);
-            self.text.push_str(&text[..end]);
-        } else {
-            self.text.push_str(text);
-        }
-    }
-
-    /// Default-safe stderr summary: fixed category digest only; never echoes raw diagnostics or paths.
-    pub(crate) fn summary(&mut self) -> Option<StderrSummary> {
-        let tail = self.redactor.finish();
-        self.append_safe(&tail);
-        if self.redactor.take_truncated() {
-            self.truncated = true;
-        }
-        let lower = self.text.to_ascii_lowercase();
-        if self.text.trim().is_empty() {
-            return None;
-        }
-        let category = classify_stderr(&lower);
-        let (summary, clipped) = clip_chars(safe_template(category), MAX_STDERR_SUMMARY);
-        Some(StderrSummary {
-            category,
-            truncated: self.truncated || clipped,
-            summary,
-        })
-    }
-}
-
-fn safe_template(category: &str) -> &'static str {
-    match category {
-        "rate_limit" => "rate limit detected; stderr details suppressed [REDACTED]",
-        "auth" => "authentication or unauthorized failure; stderr details suppressed [REDACTED]",
-        "permission" => "permission denied; stderr details suppressed [REDACTED]",
-        "not_found" => "resource not found; stderr details suppressed [REDACTED]",
-        "crash" => "process crash or exception; stderr details suppressed [REDACTED]",
-        "protocol" => "protocol or parse error; stderr details suppressed [REDACTED]",
-        _ => "stderr output suppressed; details redacted [REDACTED]",
-    }
-}
-
-fn clip_chars(raw: &str, max_chars: usize) -> (String, bool) {
-    let mut out = String::new();
-    for (idx, ch) in raw.chars().enumerate() {
-        if idx >= max_chars {
-            return (out, true);
-        }
-        out.push(ch);
-    }
-    (out, false)
-}
-
-fn classify_stderr(lower: &str) -> &'static str {
-    if lower.contains("rate limit") || lower.contains("429") || lower.contains("quota") {
-        "rate_limit"
-    } else if lower.contains("unauthorized")
-        || lower.contains("401")
-        || lower.contains("api key")
-        || lower.contains("authentication")
-    {
-        "auth"
-    } else if lower.contains("permission denied")
-        || lower.contains("forbidden")
-        || lower.contains("403")
-        || lower.contains("access denied")
-    {
-        "permission"
-    } else if lower.contains("not found") || lower.contains("404") || lower.contains("no such file")
-    {
-        "not_found"
-    } else if lower.contains("panic")
-        || lower.contains("traceback")
-        || lower.contains("exception")
-        || lower.contains("segmentation")
-    {
-        "crash"
-    } else if lower.contains("invalid json")
-        || lower.contains("parse error")
-        || lower.contains("protocol")
-    {
-        "protocol"
-    } else {
-        "unknown"
-    }
 }
 
 #[cfg(test)]
@@ -243,6 +233,94 @@ mod tests {
         let out2 = r2.push(&mixed) + &r2.finish();
         assert!(!out2.contains('\u{3000}'));
         assert!(!out2.contains("tail"));
+    }
+
+    #[test]
+    fn p1r3_tail_no_newline() {
+        let mut redactor = StreamRedactor::new();
+        let frame = serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hello token"}
+        });
+        let mut out = redactor.push_final(&frame.to_string()).join("");
+        out.push_str(&redactor.finish());
+        let parsed: serde_json::Value =
+            serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+        assert_eq!(parsed["delta"]["text"], "hello token");
+        assert_eq!(out.trim().matches("token").count(), 1);
+    }
+
+    #[test]
+    fn p1r4_tail_after_delta() {
+        let mut redactor = StreamRedactor::new();
+        let delta = serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hello token"}
+        });
+        let first = redactor.push(&format!("{delta}\n"));
+        let first: serde_json::Value =
+            serde_json::from_str(first.trim()).unwrap_or_else(|e| panic!("{e}: {first}"));
+        let frames =
+            redactor.push_final(r#"{"type":"result","usage":{"total_tokens":1},"cost_usd":0.01}"#);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0], "token");
+        let result: serde_json::Value =
+            serde_json::from_str(&frames[1]).unwrap_or_else(|e| panic!("{e}: {}", frames[1]));
+        assert_eq!(result["type"], "result");
+        assert!(redactor.finish().is_empty());
+        let text = format!(
+            "{}{}",
+            first["delta"]["text"].as_str().unwrap_or(""),
+            frames[0]
+        );
+        assert_eq!(text, "hello token");
+    }
+
+    #[test]
+    fn p1r4_newline_control() {
+        let mut redactor = StreamRedactor::new();
+        let delta = serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hello token"}
+        });
+        let first = redactor.push(&format!("{delta}\n"));
+        let first: serde_json::Value =
+            serde_json::from_str(first.trim()).unwrap_or_else(|e| panic!("{e}: {first}"));
+        let second = redactor
+            .push("{\"type\":\"result\",\"usage\":{\"total_tokens\":1},\"cost_usd\":0.01}\n");
+        let second: serde_json::Value =
+            serde_json::from_str(second.trim()).unwrap_or_else(|e| panic!("{e}: {second}"));
+        assert_eq!(second["type"], "result");
+        let text = format!(
+            "{}{}{}",
+            first["delta"]["text"].as_str().unwrap_or(""),
+            second["delta"]["text"].as_str().unwrap_or(""),
+            redactor.finish()
+        );
+        assert_eq!(text, "hello token");
+    }
+
+    #[test]
+    fn p1r3_literal_end() {
+        let mut redactor = StreamRedactor::new();
+        let mut text = String::new();
+        for piece in ["hello ", "tok", "en"] {
+            let frame = serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": piece}
+            });
+            let safe = redactor.push(&format!("{}\n", frame));
+            let parsed: serde_json::Value =
+                serde_json::from_str(safe.trim()).unwrap_or_else(|e| panic!("{e}: {safe}"));
+            text.push_str(parsed["delta"]["text"].as_str().unwrap_or(""));
+        }
+        let tail = redactor.finish();
+        text.push_str(&tail);
+        assert_eq!(text, "hello token");
     }
 
     #[test]

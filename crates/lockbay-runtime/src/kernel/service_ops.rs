@@ -100,12 +100,10 @@ impl AgentOsKernel {
             .get_process(process_id)
             .map_err(map_board_err)?
             .ok_or_else(|| E::Missing(format!("Process not found: {process_id}")))?;
-        let usage = board.process_usage(process_id).map_err(map_board_err)?;
-        Ok(ProcessUsageView::from_usage(
-            process_id.to_string(),
-            proc.goal_id.to_string(),
-            usage,
-        ))
+        let usage = board
+            .process_usage_report(process_id)
+            .map_err(map_board_err)?;
+        Ok(ProcessUsageView::from_process(&proc, usage))
     }
 
     pub fn reap_process(

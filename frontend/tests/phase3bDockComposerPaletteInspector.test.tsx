@@ -390,11 +390,14 @@ describe("Phase 3B ProcessTreePill, ApprovalDockBar, ChatComposer, CommandPalett
           rootUsage: {
             process_id: "proc-root",
             goal_id: "goal-99",
-            tokens: 42000,
-            costs: { USD: 125 },
+            tokens: "42000",
+            costs: { USD: "125" },
             requests: 4,
             missing_tokens: 0,
             missing_cost: 0,
+            estimated_tokens_count: 0,
+            estimated_cost_count: 0,
+            pending: 0,
           },
           submitting: false,
           onCreateGoal,
@@ -547,11 +550,14 @@ describe("Phase 3B ProcessTreePill, ApprovalDockBar, ChatComposer, CommandPalett
         return Response.json({
           process_id: "proc-root",
           goal_id: "goal-99",
-          tokens: 18500,
-          costs: { USD: 42 },
+          tokens: "18500",
+          costs: { USD: "42" },
           requests: 3,
           missing_tokens: 0,
           missing_cost: 0,
+          estimated_tokens_count: 0,
+          estimated_cost_count: 0,
+          pending: 0,
         });
       }
       return Response.json({});
@@ -590,7 +596,8 @@ describe("Phase 3B ProcessTreePill, ApprovalDockBar, ChatComposer, CommandPalett
     await act(async () => usageTab?.click());
     const usageText = container.querySelector('[data-process-usage-view="true"]')?.textContent;
     expect(usageText).toContain("18,500");
-    expect(usageText).toContain("USD 0.42");
+    expect(usageText).toContain("0.42 USD");
+    expect(usageText).toContain("精确 Token 3");
 
     // 点击收起 × 关闭检视器
     const closeBtn = container.querySelector<HTMLButtonElement>(

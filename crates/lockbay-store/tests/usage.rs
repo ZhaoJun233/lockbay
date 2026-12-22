@@ -1,6 +1,10 @@
+use lockbay_core::{
+    CapMask, ContextMode, GoalId, IsolationMode, PermissionMode, ProcessId, ProcessKind,
+    UsageCharge, UsageReport, UsageSettlement,
+};
 use lockbay_store::{
-    Attempt, Blackboard, NewTask, RetryPatch, Step,
-    usage::{Charge, Limits},
+    Attempt, Blackboard, NewGoal, NewProcess, NewTask, RetryPatch, Step,
+    usage::{Charge, Limits, UsageAggregate, UsageApplyOutcome},
 };
 use std::{error::Error, sync::Barrier};
 
@@ -373,5 +377,749 @@ fn competing_admission_and_duplicate_settlement_count_once() -> Result {
         assert_eq!(usage.tokens, Some(5));
         assert_eq!(usage.requests, 1);
     }
+    Ok(())
+}
+
+fn setup_v2(
+    path: &std::path::Path,
+    limits: Limits,
+) -> std::result::Result<(Blackboard, GoalId, ProcessId), Box<dyn Error>> {
+    let mut board = Blackboard::new(path)?;
+    let goal: GoalId = "goal-usage0001".parse()?;
+    let process: ProcessId = "proc-usage0001".parse()?;
+    board.create_goal(&NewGoal {
+        goal_id: goal.clone(),
+        workspace_id: "ws-1".into(),
+        title: "Usage".into(),
+        prompt: "p".into(),
+        permission_mode: PermissionMode::Auto,
+        isolation_mode: IsolationMode::Worktree,
+        model_name: None,
+        reasoning_effort: None,
+        reference_dirs: vec![],
+        usage_limits: limits,
+    })?;
+    board.create_process(&NewProcess {
+        process_id: process.clone(),
+        goal_id: goal.clone(),
+        parent_id: None,
+        kind: ProcessKind::Root,
+        isolation_mode: IsolationMode::Worktree,
+        context_mode: ContextMode::Persistent,
+        cap_mask: CapMask::for_kind(ProcessKind::Root),
+        depth: 0,
+        generation: 1,
+        preset_id: "claude".into(),
+        model_name: None,
+        reasoning_effort: None,
+        worktree_path: None,
+    })?;
+    Ok((board, goal, process))
+}
+
+fn v2_settlement(
+    request_id: &str,
+    tokens: UsageReport<i64>,
+    cost: UsageReport<UsageCharge>,
+) -> UsageSettlement {
+    UsageSettlement {
+        request_id: request_id.into(),
+        tokens,
+        cost,
+    }
+}
+
+fn usd(minor: i64) -> UsageReport<UsageCharge> {
+    UsageReport::Exact(UsageCharge {
+        currency: "USD".into(),
+        minor,
+    })
+}
+
+fn applied(outcome: UsageApplyOutcome) -> UsageAggregate {
+    match outcome {
+        UsageApplyOutcome::Applied(report) => report,
+        other => panic!("expected Applied, got {other:?}"),
+    }
+}
+
+fn upgraded(outcome: UsageApplyOutcome) -> UsageAggregate {
+    match outcome {
+        UsageApplyOutcome::Upgraded(report) => report,
+        other => panic!("expected Upgraded, got {other:?}"),
+    }
+}
+
+fn duplicate(outcome: UsageApplyOutcome) -> UsageAggregate {
+    match outcome {
+        UsageApplyOutcome::Duplicate(report) => report,
+        other => panic!("expected Duplicate, got {other:?}"),
+    }
+}
+
+#[test]
+fn v2_apply_upgrades_per_dimension_and_rejects_invalid_transitions() -> Result {
+    let home = tempfile::tempdir()?;
+    let (board, goal, process) = setup_v2(
+        &home.path().join("board.db"),
+        Limits {
+            tokens: Some(1000),
+            cost: Some(Charge {
+                currency: "USD".into(),
+                minor: 1000,
+            }),
+        },
+    )?;
+    let pid = process.as_str();
+    let gid = goal.as_str();
+    let first = board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement(
+            "r1",
+            UsageReport::Estimated(10),
+            UsageReport::Estimated(UsageCharge {
+                currency: "USD".into(),
+                minor: 5,
+            }),
+        ),
+    )?;
+    let report = applied(first);
+    report.validate()?;
+    assert_eq!(report.requests, 1);
+    assert_eq!(report.estimated_tokens_count, 1);
+    assert_eq!(report.estimated_cost_count, 1);
+    assert_eq!(report.missing_tokens, 0);
+    assert_eq!(report.missing_cost, 0);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.tokens, Some(10));
+    assert_eq!(report.costs.get("USD"), Some(&5));
+    assert_eq!(report.limits.tokens, Some(1000));
+
+    let report = upgraded(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement("r1", UsageReport::Exact(12), usd(6)),
+    )?);
+    report.validate()?;
+    assert_eq!(report.requests, 1);
+    assert_eq!(report.estimated_tokens_count, 0);
+    assert_eq!(report.estimated_cost_count, 0);
+    assert_eq!(report.tokens, Some(12));
+    assert_eq!(report.costs.get("USD"), Some(&6));
+    assert_eq!(report.counts().exact_tokens_count(), Some(1));
+    assert_eq!(report.counts().exact_cost_count(), Some(1));
+
+    let same = duplicate(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement("r1", UsageReport::Exact(12), usd(6)),
+    )?);
+    assert_eq!(same, report);
+
+    for conflicting in [
+        v2_settlement("r1", UsageReport::Exact(13), UsageReport::Missing),
+        v2_settlement("r1", UsageReport::Missing, usd(7)),
+        v2_settlement("r1", UsageReport::Estimated(12), UsageReport::Missing),
+        v2_settlement(
+            "r1",
+            UsageReport::Missing,
+            UsageReport::Estimated(UsageCharge {
+                currency: "USD".into(),
+                minor: 6,
+            }),
+        ),
+        v2_settlement(
+            "r1",
+            UsageReport::Missing,
+            UsageReport::Exact(UsageCharge {
+                currency: "EUR".into(),
+                minor: 6,
+            }),
+        ),
+    ] {
+        assert!(
+            matches!(
+                board.apply_usage_settlement(pid, gid, &conflicting),
+                Err(lockbay_store::BoardError::Conflict(_))
+            ),
+            "must conflict: {conflicting:?}"
+        );
+    }
+    assert_eq!(board.goal_usage_report(&goal)?, report);
+    let missing_keeps = duplicate(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement("r1", UsageReport::Missing, usd(6)),
+    )?);
+    assert_eq!(missing_keeps, report);
+
+    let report = applied(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement("r2", UsageReport::Exact(5), UsageReport::Missing),
+    )?);
+    report.validate()?;
+    assert_eq!(report.requests, 2);
+    assert_eq!(report.missing_cost, 1);
+    assert_eq!(report.tokens, Some(17));
+    assert_eq!(report.costs.get("USD"), Some(&6));
+    assert_eq!(report.counts().exact_tokens_count(), Some(2));
+    assert_eq!(report.counts().exact_cost_count(), Some(1));
+
+    let report = upgraded(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement(
+            "r2",
+            UsageReport::Missing,
+            UsageReport::Estimated(UsageCharge {
+                currency: "USD".into(),
+                minor: 3,
+            }),
+        ),
+    )?);
+    report.validate()?;
+    assert_eq!(report.requests, 2);
+    assert_eq!(report.estimated_cost_count, 1);
+    assert_eq!(report.missing_cost, 0);
+    assert_eq!(report.tokens, Some(17));
+    assert_eq!(report.costs.get("USD"), Some(&9));
+
+    let report = upgraded(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement("r2", UsageReport::Missing, usd(4)),
+    )?);
+    assert_eq!(report.costs.get("USD"), Some(&10));
+    assert_eq!(report.estimated_cost_count, 0);
+    assert_eq!(report.counts().exact_cost_count(), Some(2));
+    assert_eq!(report.tokens, Some(17));
+
+    for rejected in [
+        v2_settlement(
+            "r2",
+            UsageReport::Missing,
+            UsageReport::Estimated(UsageCharge {
+                currency: "USD".into(),
+                minor: 4,
+            }),
+        ),
+        v2_settlement(
+            "r2",
+            UsageReport::Missing,
+            UsageReport::Exact(UsageCharge {
+                currency: "EUR".into(),
+                minor: 4,
+            }),
+        ),
+        v2_settlement("r2", UsageReport::Missing, UsageReport::Missing),
+        v2_settlement("r2", UsageReport::Exact(-1), UsageReport::Missing),
+        v2_settlement("   ", UsageReport::Exact(1), UsageReport::Missing),
+    ] {
+        assert!(board.apply_usage_settlement(pid, gid, &rejected).is_err());
+    }
+    assert_eq!(board.goal_usage_report(&goal)?, report);
+    Ok(())
+}
+
+#[test]
+fn v2_pending_admission_and_finalize_missing_flow() -> Result {
+    let home = tempfile::tempdir()?;
+    let (board, goal, process) = setup_v2(
+        &home.path().join("board.db"),
+        Limits {
+            tokens: Some(5),
+            cost: Some(Charge {
+                currency: "USD".into(),
+                minor: 10,
+            }),
+        },
+    )?;
+    let pid = process.as_str();
+    let gid = goal.as_str();
+    let report = applied(board.admit_pending_usage(pid, gid, "r-pending")?);
+    report.validate()?;
+    assert_eq!(report.requests, 0);
+    assert_eq!(report.pending, 1);
+    assert_eq!(report.tokens, None);
+    assert!(report.pending());
+    assert!(matches!(
+        board.admit_pending_usage(pid, gid, "r-blocked"),
+        Err(lockbay_store::BoardError::Conflict(_))
+    ));
+
+    let report = applied(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement("r-pending", UsageReport::Estimated(3), UsageReport::Missing),
+    )?);
+    report.validate()?;
+    assert_eq!(report.requests, 1);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.estimated_tokens_count, 1);
+    assert_eq!(report.missing_cost, 1);
+    assert_eq!(report.tokens, Some(3));
+    assert!(report.pending());
+    let report = upgraded(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement("r-pending", UsageReport::Missing, usd(2)),
+    )?);
+    report.validate()?;
+    assert_eq!(report.requests, 1);
+    assert_eq!(report.estimated_tokens_count, 1);
+    assert_eq!(report.missing_cost, 0);
+    assert_eq!(report.tokens, Some(3));
+    assert_eq!(report.costs.get("USD"), Some(&2));
+    assert!(!report.pending());
+
+    let report = applied(board.admit_pending_usage(pid, gid, "r-new")?);
+    assert_eq!(report.pending, 1);
+    let report = applied(board.finalize_missing_usage(pid, gid, "r-new")?);
+    report.validate()?;
+    assert_eq!(report.requests, 2);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.missing_tokens, 1);
+    assert_eq!(report.missing_cost, 1);
+    assert_eq!(report.estimated_tokens_count, 1);
+    assert_eq!(report.counts().exact_tokens_count(), Some(0));
+    assert_eq!(report.counts().exact_cost_count(), Some(1));
+    let same = duplicate(board.finalize_missing_usage(pid, gid, "r-new")?);
+    assert_eq!(same, report);
+
+    let report = applied(board.finalize_missing_usage(pid, gid, "r-ghost")?);
+    report.validate()?;
+    assert_eq!(report.requests, 3);
+    assert_eq!(report.missing_tokens, 2);
+    assert_eq!(report.missing_cost, 2);
+    assert_eq!(report.tokens, Some(3));
+    assert_eq!(report.costs.get("USD"), Some(&2));
+    let conn = rusqlite::Connection::open(home.path().join("board.db"))?;
+    let ghost: (
+        Option<i64>,
+        String,
+        Option<String>,
+        Option<i64>,
+        String,
+        i64,
+    ) = conn.query_row(
+        "SELECT tokens,tokens_precision,currency,minor,cost_precision,settled \
+         FROM process_meter_requests WHERE request_id='r-ghost';",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
+    )?;
+    assert_eq!(
+        ghost,
+        (None, "missing".into(), None, None, "missing".into(), 1)
+    );
+
+    let report = applied(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement(
+            "r-real",
+            UsageReport::Exact(4),
+            UsageReport::Estimated(UsageCharge {
+                currency: "USD".into(),
+                minor: 1,
+            }),
+        ),
+    )?);
+    assert_eq!(report.requests, 4);
+    assert_eq!(report.tokens, Some(7));
+    assert_eq!(report.costs.get("USD"), Some(&3));
+    assert!(matches!(
+        board.finalize_missing_usage(pid, gid, "r-real"),
+        Err(lockbay_store::BoardError::Conflict(_))
+    ));
+    assert_eq!(board.goal_usage_report(&goal)?, report);
+    Ok(())
+}
+
+#[test]
+fn v2_zero_values_and_i128_accumulation_beyond_safe_integer() -> Result {
+    let home = tempfile::tempdir()?;
+    let (board, goal, process) = setup_v2(&home.path().join("board.db"), Limits::default())?;
+    let pid = process.as_str();
+    let gid = goal.as_str();
+    let report = applied(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement("r0", UsageReport::Exact(0), usd(0)),
+    )?);
+    assert_eq!(report.tokens, Some(0));
+    assert_eq!(report.costs.get("USD"), Some(&0));
+    assert_eq!(report.missing_tokens, 0);
+    assert_eq!(report.missing_cost, 0);
+
+    let big = 9_007_199_254_740_993_i64;
+    let report = applied(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement("r1", UsageReport::Exact(big), usd(big)),
+    )?);
+    assert_eq!(report.tokens, Some(i128::from(big)));
+    assert_eq!(report.costs.get("USD"), Some(&i128::from(big)));
+
+    let report = applied(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement(
+            "r2",
+            UsageReport::Estimated(i64::MAX),
+            UsageReport::Estimated(UsageCharge {
+                currency: "USD".into(),
+                minor: i64::MAX,
+            }),
+        ),
+    )?);
+    assert_eq!(report.estimated_tokens_count, 1);
+    assert_eq!(report.estimated_cost_count, 1);
+
+    applied(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement("r3", UsageReport::Exact(i64::MAX), UsageReport::Missing),
+    )?);
+    let report = applied(board.apply_usage_settlement(
+        pid,
+        gid,
+        &v2_settlement(
+            "r4",
+            UsageReport::Missing,
+            UsageReport::Exact(UsageCharge {
+                currency: "JPY".into(),
+                minor: 0,
+            }),
+        ),
+    )?);
+    report.validate()?;
+    let expected_tokens = i128::from(big) + i128::from(i64::MAX) + i128::from(i64::MAX);
+    let expected_usd = i128::from(big) + i128::from(i64::MAX);
+    assert!(expected_tokens > i128::from(i64::MAX));
+    assert!(expected_tokens > 9_007_199_254_740_991_i128);
+    assert_eq!(report.tokens, Some(expected_tokens));
+    assert_eq!(report.costs.get("USD"), Some(&expected_usd));
+    assert_eq!(report.costs.get("JPY"), Some(&0));
+    assert_eq!(report.requests, 5);
+    assert_eq!(report.estimated_tokens_count, 1);
+    assert_eq!(report.estimated_cost_count, 1);
+    assert_eq!(report.missing_tokens, 1);
+    assert_eq!(report.missing_cost, 1);
+    assert_eq!(report.pending, 0);
+    let counts = report.counts();
+    assert_eq!(counts.exact_tokens_count(), Some(3));
+    assert_eq!(counts.exact_cost_count(), Some(3));
+    assert_eq!(board.goal_usage_report(&goal)?, report);
+    Ok(())
+}
+
+#[test]
+fn v2_goal_rollup_merges_process_aggregates() -> Result {
+    let home = tempfile::tempdir()?;
+    let (mut board, goal, root) = setup_v2(
+        &home.path().join("board.db"),
+        Limits {
+            tokens: Some(100),
+            cost: None,
+        },
+    )?;
+    let child: ProcessId = "proc-child0001".parse()?;
+    board.create_process(&NewProcess {
+        process_id: child.clone(),
+        goal_id: goal.clone(),
+        parent_id: Some(root.clone()),
+        kind: ProcessKind::Worker,
+        isolation_mode: IsolationMode::Worktree,
+        context_mode: ContextMode::Fresh,
+        cap_mask: CapMask::for_kind(ProcessKind::Worker),
+        depth: 1,
+        generation: 1,
+        preset_id: "codex".into(),
+        model_name: Some("model-b".into()),
+        reasoning_effort: None,
+        worktree_path: Some(".lockbay/worktrees/child".into()),
+    })?;
+    applied(board.apply_usage_settlement(
+        root.as_str(),
+        goal.as_str(),
+        &v2_settlement("r-root", UsageReport::Exact(10), usd(3)),
+    )?);
+    applied(board.apply_usage_settlement(
+        child.as_str(),
+        goal.as_str(),
+        &v2_settlement("r-child", UsageReport::Estimated(20), UsageReport::Missing),
+    )?);
+    let goal_report = board.goal_usage_report(&goal)?;
+    goal_report.validate()?;
+    assert_eq!(goal_report.requests, 2);
+    assert_eq!(goal_report.estimated_tokens_count, 1);
+    assert_eq!(goal_report.missing_cost, 1);
+    assert_eq!(goal_report.tokens, Some(30));
+    let by_process = board.goal_usage_report_by_process(&goal)?;
+    assert_eq!(by_process.len(), 2);
+    assert_eq!(
+        by_process.get(root.as_str()),
+        Some(&board.process_usage_report(&root)?)
+    );
+    assert_eq!(
+        by_process.get(child.as_str()),
+        Some(&board.process_usage_report(&child)?)
+    );
+    let mut merged = UsageAggregate {
+        limits: goal_report.limits.clone(),
+        ..Default::default()
+    };
+    for aggregate in by_process.values() {
+        merged.merge(aggregate);
+    }
+    assert_eq!(merged, goal_report);
+    assert!(board.goal_usage(&goal)?.tokens.is_some());
+    Ok(())
+}
+
+#[test]
+fn v2_missing_tables_return_errors_on_open_connections() -> Result {
+    use lockbay_store::BoardError;
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("requests.db");
+    let (board, goal, process) = setup_v2(
+        &path,
+        Limits {
+            tokens: Some(100),
+            cost: None,
+        },
+    )?;
+    applied(board.apply_usage_settlement(
+        process.as_str(),
+        goal.as_str(),
+        &v2_settlement("one", UsageReport::Exact(100), UsageReport::Missing),
+    )?);
+    assert!(board.goal_usage_report(&goal)?.exhausted());
+    rusqlite::Connection::open(&path)?.execute_batch("DROP TABLE process_meter_requests;")?;
+    assert!(matches!(
+        board.goal_usage_report(&goal),
+        Err(BoardError::Store(_))
+    ));
+    assert!(board.process_usage_report(&process).is_err());
+    assert!(board.goal_usage_report_by_process(&goal).is_err());
+    assert!(board.goal_usage(&goal).is_err());
+    assert!(board.process_usage(&process).is_err());
+    assert!(
+        board
+            .usage_request_snapshot(process.as_str(), goal.as_str(), "one")
+            .is_err()
+    );
+    assert!(
+        board
+            .apply_usage_settlement(
+                process.as_str(),
+                goal.as_str(),
+                &v2_settlement("two", UsageReport::Exact(1), UsageReport::Missing),
+            )
+            .is_err()
+    );
+
+    let path = home.path().join("limits.db");
+    let (board, goal, process) = setup_v2(
+        &path,
+        Limits {
+            tokens: Some(100),
+            cost: None,
+        },
+    )?;
+    rusqlite::Connection::open(&path)?.execute_batch("DROP TABLE goal_meter_limits;")?;
+    assert!(matches!(
+        board.goal_usage_report(&goal),
+        Err(BoardError::Store(_))
+    ));
+    assert!(board.goal_usage(&goal).is_err());
+    assert!(
+        board
+            .apply_usage_settlement(
+                process.as_str(),
+                goal.as_str(),
+                &v2_settlement("one", UsageReport::Exact(1), UsageReport::Missing),
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn checked_settlement_allows_existing_rows_and_blocks_new_requests() -> Result {
+    use lockbay_core::GoalState;
+    use lockbay_store::BoardError;
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("checked.db");
+    let (mut board, goal, process) = setup_v2(
+        &path,
+        Limits {
+            tokens: Some(100),
+            cost: Some(Charge {
+                currency: "USD".into(),
+                minor: 100,
+            }),
+        },
+    )?;
+    let pid = process.as_str();
+    let gid = goal.as_str();
+
+    let pending = applied(board.admit_pending_usage(pid, gid, "p")?);
+    assert_eq!(pending.pending, 1);
+    let snapshot = board
+        .usage_request_snapshot(pid, gid, "p")?
+        .ok_or("pending row must exist")?;
+    assert!(!snapshot.settled);
+    assert_eq!(snapshot.tokens, UsageReport::Missing);
+    assert_eq!(snapshot.cost, UsageReport::Missing);
+    assert_eq!(board.usage_request_snapshot(pid, gid, "absent")?, None);
+
+    let fresh = v2_settlement("new", UsageReport::Exact(1), UsageReport::Missing);
+    assert!(matches!(
+        board.apply_usage_settlement_checked(pid, gid, &fresh),
+        Err(BoardError::Conflict(_))
+    ));
+    assert!(matches!(
+        board.apply_usage_settlement_checked(
+            pid,
+            gid,
+            &v2_settlement("dm", UsageReport::Missing, UsageReport::Missing),
+        ),
+        Err(BoardError::Validation(_))
+    ));
+    assert!(matches!(
+        board.apply_usage_settlement_checked(
+            pid,
+            gid,
+            &v2_settlement("   ", UsageReport::Exact(1), UsageReport::Missing),
+        ),
+        Err(BoardError::Validation(_))
+    ));
+
+    let settled = board.apply_usage_settlement_checked(
+        pid,
+        gid,
+        &v2_settlement("p", UsageReport::Exact(70), usd(5)),
+    )?;
+    let aggregate = settled.aggregate();
+    assert_eq!(aggregate.requests, 1);
+    assert_eq!(aggregate.pending, 0);
+    assert_eq!(aggregate.tokens, Some(70));
+    assert_eq!(aggregate.costs.get("USD"), Some(&5));
+    let snapshot = board
+        .usage_request_snapshot(pid, gid, "p")?
+        .ok_or("settled row must exist")?;
+    assert!(snapshot.settled);
+    assert_eq!(snapshot.tokens, UsageReport::Exact(70));
+    assert_eq!(snapshot.cost, usd(5));
+
+    let q = board.apply_usage_settlement_checked(
+        pid,
+        gid,
+        &v2_settlement("q", UsageReport::Exact(30), UsageReport::Missing),
+    )?;
+    assert!(q.aggregate().exhausted());
+    assert!(matches!(
+        board.apply_usage_settlement_checked(
+            pid,
+            gid,
+            &v2_settlement("r", UsageReport::Exact(1), UsageReport::Missing),
+        ),
+        Err(BoardError::Conflict(_))
+    ));
+    let replay = board.apply_usage_settlement_checked(
+        pid,
+        gid,
+        &v2_settlement("p", UsageReport::Exact(70), usd(5)),
+    )?;
+    assert!(replay.is_duplicate());
+    let upgraded = board.apply_usage_settlement_checked(
+        pid,
+        gid,
+        &v2_settlement("q", UsageReport::Missing, usd(2)),
+    )?;
+    assert!(matches!(upgraded, UsageApplyOutcome::Upgraded(_)));
+    let snapshot = board
+        .usage_request_snapshot(pid, gid, "q")?
+        .ok_or("q row must exist")?;
+    assert_eq!(snapshot.tokens, UsageReport::Exact(30));
+    assert_eq!(snapshot.cost, usd(2));
+
+    let goal2: GoalId = "goal-usage0002".parse()?;
+    let proc2: ProcessId = "proc-usage0002".parse()?;
+    board.create_goal(&NewGoal {
+        goal_id: goal2.clone(),
+        workspace_id: "ws-1".into(),
+        title: "Usage 2".into(),
+        prompt: "p".into(),
+        permission_mode: PermissionMode::Auto,
+        isolation_mode: IsolationMode::Worktree,
+        model_name: None,
+        reasoning_effort: None,
+        reference_dirs: vec![],
+        usage_limits: Limits::default(),
+    })?;
+    board.create_process(&NewProcess {
+        process_id: proc2.clone(),
+        goal_id: goal2.clone(),
+        parent_id: None,
+        kind: ProcessKind::Root,
+        isolation_mode: IsolationMode::Worktree,
+        context_mode: ContextMode::Persistent,
+        cap_mask: CapMask::for_kind(ProcessKind::Root),
+        depth: 0,
+        generation: 1,
+        preset_id: "claude".into(),
+        model_name: None,
+        reasoning_effort: None,
+        worktree_path: None,
+    })?;
+    assert!(matches!(
+        board.apply_usage_settlement_checked(
+            proc2.as_str(),
+            goal2.as_str(),
+            &v2_settlement("p", UsageReport::Exact(70), usd(5)),
+        ),
+        Err(BoardError::Conflict(_))
+    ));
+    assert!(matches!(
+        board.usage_request_snapshot(proc2.as_str(), goal2.as_str(), "p"),
+        Err(BoardError::Conflict(_))
+    ));
+    assert!(matches!(
+        board.apply_usage_settlement_checked(
+            pid,
+            goal2.as_str(),
+            &v2_settlement("fresh2", UsageReport::Exact(1), UsageReport::Missing),
+        ),
+        Err(BoardError::Conflict(_))
+    ));
+
+    board.update_goal_state(&goal, GoalState::Cancelled)?;
+    assert!(matches!(
+        board.apply_usage_settlement_checked(
+            pid,
+            gid,
+            &v2_settlement("after-cancel", UsageReport::Exact(1), UsageReport::Missing),
+        ),
+        Err(BoardError::Conflict(_))
+    ));
+    let replay = board.apply_usage_settlement_checked(
+        pid,
+        gid,
+        &v2_settlement("p", UsageReport::Exact(70), usd(5)),
+    )?;
+    assert!(replay.is_duplicate());
     Ok(())
 }

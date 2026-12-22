@@ -1,4 +1,3 @@
-use super::redaction::redact_text;
 use crate::{
     artifacts::{ArtifactError as E, Result},
     tasks::map_board_err,
@@ -16,11 +15,19 @@ use std::{
 #[path = "process_log_io.rs"]
 mod log_io;
 
+#[path = "process_log_redact.rs"]
+mod log_redact;
+use log_redact::{read_log_content, redact_log_text};
+
 const TRUNCATED_MARKER: &str = "[... earlier process output truncated ...]\n";
 const MAINT_INTERVAL_SECS: u64 = 60;
 static FILE_LOCKS: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
 static DIR_LOCK: Mutex<()> = Mutex::new(());
 static VERIFIED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+// 旧读取入口保留引用；读取改走结构保真脱敏实现，避免二次扁平正则破坏 JSON 帧。
+#[allow(dead_code, clippy::type_complexity)]
+const _READ_TARGET_REF: fn(&Path, &ProcessLogLimits) -> Result<Option<(String, bool)>> =
+    log_io::read_target;
 
 #[rustfmt::skip]
 #[derive(Clone, Debug)]
@@ -156,7 +163,7 @@ impl ProcessLogStore {
     pub fn append(&self, binding: &ProcessLogBinding, db: &Path, text: &str) -> Result<()> {
         if text.is_empty() { return Ok(()); }
         verify_cached(db, binding)?;
-        let safe = redact_text(text);
+        let safe = redact_log_text(text);
         let Some((goal_dir, target)) = self.target_path(binding, true)? else { return Err(E::Io(io::Error::other("process log path unavailable"))); };
         let _guard = lock_for(&target);
         let cap = self.file_cap();
@@ -187,7 +194,7 @@ impl ProcessLogStore {
     pub fn read_log(&self, binding: &ProcessLogBinding, db: &Path) -> Result<Option<(String, bool)>> {
         verify_cached(db, binding)?;
         match self.target_path(binding, false)? {
-            Some((_, path)) => { let _guard = lock_for(&path); log_io::read_target(&path, &self.limits) }
+            Some((_, path)) => { let _guard = lock_for(&path); read_log_content(&path, &self.limits) }
             None => Ok(None),
         }
     }
@@ -318,6 +325,35 @@ mod tests {
                 .map_err(E::Io)?;
             assert_eq!(file.permissions().mode() & 0o077, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn p1r3_mirror_frame() -> Result<()> {
+        let (fx, store) = fixture(ProcessLogLimits::default())?;
+        let b = binding(&fx);
+        let projected = r#"{"delta":{"text":"Authorization: [REDACTED]","type":"text_delta"},"index":0,"type":"content_block_delta"}"#;
+        let secret = r#"{"delta":{"text":"Bearer SUPERSECRET tail","type":"text_delta"},"index":0,"type":"content_block_delta"}"#;
+        let keyed = r#"{"token":"raw-secret","text":"keep"}"#;
+        store.append(
+            &b,
+            &fx.db,
+            &format!("{projected}\r\n{secret}\r\n{keyed}\r\n"),
+        )?;
+        let (raw, _) = store.read_log(&b, &fx.db)?.unwrap_or_default();
+        assert!(!raw.contains("SUPERSECRET"), "{raw}");
+        assert!(!raw.contains("raw-secret"), "{raw}");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 3, "{raw}");
+        for line in lines {
+            let value: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("mirror line is not JSON ({e}): {line}"));
+            assert!(
+                value.get("delta").is_some() || value.get("text").is_some(),
+                "{line}"
+            );
+        }
+        assert!(raw.contains("\"delta\""), "{raw}");
         Ok(())
     }
 

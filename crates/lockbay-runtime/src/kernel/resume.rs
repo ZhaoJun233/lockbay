@@ -11,7 +11,7 @@ use lockbay_core::{GoalId, GoalState, IsolationMode, PermissionMode, ProcessKind
 use lockbay_store::{
     GoalRecord,
     agent_sessions::{AgentSessionMeta, NewAgentSessionMeta},
-    usage::{Charge, Limits, Usage},
+    usage::{Charge, Limits, UsageAggregate},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -121,7 +121,7 @@ fn plan_permission(goal: &GoalRecord, req: &ResumeGoalRequest) -> Result<(Permis
 }
 
 #[rustfmt::skip]
-fn plan_limits(goal: &GoalRecord, usage: &Usage, explicit: Option<&LimitsDto>) -> Result<Limits> {
+fn plan_limits(goal: &GoalRecord, usage: &UsageAggregate, explicit: Option<&LimitsDto>) -> Result<Limits> {
     if usage.pending() { return Err(E::Conflict("budget_unsettled: source goal has unsettled usage".into())); }
     if let Some(dto) = explicit { return Ok(Limits::from(dto)); }
     if usage.exhausted() { return Err(E::Conflict("budget_exhausted: source goal exhausted its usage budget".into())); }
@@ -191,17 +191,15 @@ impl AgentOsKernel {
         let meta = board.get_agent_session_meta(source_goal_id).map_err(map_board_err)?;
         let plan = plan_source(&goal, meta.as_ref(), &summaries, latest_seq)?;
         let (max_turns, max_exec_ms) = plan_limits_explicit(&plan, &req)?;
-        let usage = board.goal_usage(source_goal_id).map_err(map_board_err)?;
+        let usage = board.goal_usage_report(source_goal_id).map_err(map_board_err)?;
         let limits = plan_limits(&goal, &usage, req.usage_limits.as_ref())?;
         let (permission, isolation) = plan_permission(&goal, &req)?;
         let root_proc = procs.iter().filter(|p| p.kind == ProcessKind::Root).max_by_key(|p| p.generation);
-        let source_preset = root_proc.map(|p| p.preset_id.clone()).unwrap_or_else(|| "claude".into());
+        let source_preset = root_proc.map(|p| p.preset_id.clone()).unwrap_or_else(|| super::drivers::default_preset_id().to_owned());
         let preset_id = req.preset_id.clone().unwrap_or(source_preset.clone());
-        if preset_id == "shell" && req.prompt.is_none() {
-            return Err(E::Conflict("resume_missing_config: shell goal history cannot be replayed; supply an explicit prompt".into()));
-        }
-        if preset_id == "custom" && req.custom_cmd.as_deref().map(str::trim).is_none_or(str::is_empty) {
-            return Err(E::Conflict("resume_missing_config: custom goal requires explicit custom_cmd".into()));
+        let driver = super::drivers::driver_for(&preset_id)?;
+        if let Some(message) = driver.resume_config_error(req.prompt.is_some(), req.custom_cmd.as_deref()) {
+            return Err(E::Conflict(message.into()));
         }
         let same_preset = preset_id == source_preset;
         let source_model = root_proc.and_then(|p| p.model_name.clone()).or_else(|| goal.model_name.clone());
@@ -402,19 +400,18 @@ mod tests {
             },
         );
         assert!(matches!(down, Ok((PermissionMode::Ask, _))));
-        let usage = Usage {
+        let usage = UsageAggregate {
             limits: src.usage_limits.clone(),
             tokens: Some(40),
             costs: BTreeMap::from([("USD".to_string(), 20)]),
             requests: 2,
-            missing_tokens: 0,
-            missing_cost: 0,
+            ..Default::default()
         };
         let remaining = plan_limits(&src, &usage, None);
         assert!(
             matches!(remaining, Ok(l) if l.tokens == Some(60) && l.cost.as_ref().is_some_and(|c| c.minor == 30))
         );
-        let exhausted = Usage {
+        let exhausted = UsageAggregate {
             tokens: Some(100),
             ..usage.clone()
         };
@@ -422,7 +419,7 @@ mod tests {
             plan_limits(&src, &exhausted, None),
             Err(E::Conflict(_))
         ));
-        let pending = Usage {
+        let pending = UsageAggregate {
             missing_tokens: 1,
             ..usage
         };

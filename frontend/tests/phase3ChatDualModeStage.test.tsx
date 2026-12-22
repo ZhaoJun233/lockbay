@@ -330,11 +330,14 @@ describe("Phase 3A ChatTimeline, Brand Icons, Zero-Disconnect Stage, and Legacy 
       Response.json({
         process_id: "proc-root",
         goal_id: "goal-42",
-        tokens: 1200,
+        tokens: "1200",
         costs: {},
         requests: 1,
         missing_tokens: 0,
         missing_cost: 0,
+        estimated_tokens_count: 0,
+        estimated_cost_count: 0,
+        pending: 0,
       }),
     );
     window.localStorage.clear();

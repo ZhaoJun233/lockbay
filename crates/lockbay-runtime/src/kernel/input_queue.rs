@@ -2,7 +2,6 @@ use crate::artifacts::{ArtifactError as E, Result};
 use std::{
     collections::VecDeque,
     io::Write,
-    process::ChildStdin,
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
@@ -44,7 +43,7 @@ pub(super) struct InputQueue {
 }
 
 impl InputQueue {
-    pub(super) fn start(stdin: ChildStdin) -> Self {
+    pub(super) fn start<W: Write + Send + 'static>(stdin: W) -> Self {
         Self::with_writer(stdin)
     }
 

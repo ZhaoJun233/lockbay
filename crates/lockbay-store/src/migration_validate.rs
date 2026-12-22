@@ -2,7 +2,7 @@ use crate::StoreError;
 use rusqlite::Connection;
 use std::io;
 
-const REQUIRED_TABLES: &[(&str, &[&str])] = &[
+pub(super) const REQUIRED_TABLES: &[(&str, &[&str])] = &[
     ("tasks", &["task_id"]),
     ("meter_limits", &["task"]),
     ("meter_requests", &["request_id"]),
@@ -17,7 +17,7 @@ const REQUIRED_TABLES: &[(&str, &[&str])] = &[
     ("process_meter_requests", &["request_id"]),
 ];
 
-const REQUIRED_UNIQUE: &[(&str, &[&str])] = &[
+pub(super) const REQUIRED_UNIQUE: &[(&str, &[&str])] = &[
     ("agent_session_meta", &["idempotency_key"]),
     (
         "goal_handoffs",
@@ -26,7 +26,7 @@ const REQUIRED_UNIQUE: &[(&str, &[&str])] = &[
 ];
 
 /// 每张必填表的当前完整列集合；v0 只读时 tasks 允许缺少已知历史升级列。
-const COLUMN_SPECS: &[(&str, &str)] = &[
+pub(super) const COLUMN_SPECS: &[(&str, &str)] = &[
     (
         "tasks",
         "task_id,title,prompt,design_assets,verify_cmd,depends_on,status,\
@@ -76,17 +76,18 @@ status,created_at,answered_at",
     ("goal_meter_limits", "goal_id,tokens,currency,minor"),
     (
         "process_meter_requests",
-        "request_id,goal_id,process_id,tokens,currency,minor",
+        "request_id,goal_id,process_id,tokens,currency,minor,tokens_precision,\
+cost_precision,settled",
     ),
 ];
-const TASKS_LEGACY_OPTIONAL: &[&str] = &[
+pub(super) const TASKS_LEGACY_OPTIONAL: &[&str] = &[
     "design_assets",
     "snapshot_commit",
     "execution_ns",
     "verification_ns",
 ];
 
-fn invalid(message: impl Into<String>) -> StoreError {
+pub(super) fn invalid(message: impl Into<String>) -> StoreError {
     io::Error::other(message.into()).into()
 }
 
@@ -96,7 +97,7 @@ pub(crate) fn table_columns(
     table: &str,
 ) -> Result<Option<Vec<String>>, StoreError> {
     let mut stmt = conn
-        .prepare("SELECT type FROM sqlite_schema WHERE name = ?1;")
+        .prepare("SELECT type FROM sqlite_schema WHERE lower(name) = lower(?1);")
         .map_err(StoreError::from)?;
     let kinds = stmt
         .query_map([table], |row| row.get::<_, String>(0))
@@ -107,7 +108,7 @@ pub(crate) fn table_columns(
         [] => Ok(None),
         [kind] if kind == "table" => {
             let mut stmt = conn
-                .prepare("SELECT name FROM pragma_table_info(?1);")
+                .prepare("SELECT lower(name) FROM pragma_table_info(?1);")
                 .map_err(StoreError::from)?;
             let cols = stmt
                 .query_map([table], |row| row.get::<_, String>(0))
@@ -130,9 +131,12 @@ fn require_table(conn: &Connection, table: &str) -> Result<(), StoreError> {
     }
 }
 
-fn primary_key_columns(conn: &Connection, table: &str) -> Result<Vec<String>, StoreError> {
+pub(super) fn primary_key_columns(
+    conn: &Connection,
+    table: &str,
+) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn
-        .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk;")
+        .prepare("SELECT lower(name) FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk;")
         .map_err(StoreError::from)?;
     let cols = stmt
         .query_map([table], |row| row.get::<_, String>(0))
@@ -142,9 +146,12 @@ fn primary_key_columns(conn: &Connection, table: &str) -> Result<Vec<String>, St
     Ok(cols)
 }
 
-fn unique_key_columns(conn: &Connection, index: &str) -> Result<Option<Vec<String>>, StoreError> {
+pub(super) fn unique_key_columns(
+    conn: &Connection,
+    index: &str,
+) -> Result<Option<Vec<String>>, StoreError> {
     let mut stmt = conn
-        .prepare("SELECT name FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno;")
+        .prepare("SELECT lower(name) FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno;")
         .map_err(StoreError::from)?;
     let cols = stmt
         .query_map([index], |row| row.get::<_, Option<String>>(0))
@@ -157,7 +164,11 @@ fn unique_key_columns(conn: &Connection, index: &str) -> Result<Option<Vec<Strin
     Ok(Some(cols.into_iter().flatten().collect()))
 }
 
-fn require_unique(conn: &Connection, table: &str, expected: &[&str]) -> Result<(), StoreError> {
+pub(super) fn require_unique(
+    conn: &Connection,
+    table: &str,
+    expected: &[&str],
+) -> Result<(), StoreError> {
     let mut stmt = conn
         .prepare("SELECT name FROM pragma_index_list(?1) WHERE \"unique\" = 1 AND partial = 0;")
         .map_err(StoreError::from)?;
@@ -187,7 +198,11 @@ pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool, Store
     Ok(table_columns(conn, table)?.is_some())
 }
 
-fn require_primary_key(conn: &Connection, table: &str, pk: &[&str]) -> Result<(), StoreError> {
+pub(super) fn require_primary_key(
+    conn: &Connection,
+    table: &str,
+    pk: &[&str],
+) -> Result<(), StoreError> {
     let actual = primary_key_columns(conn, table)?;
     let wanted: Vec<String> = pk.iter().map(|name| (*name).to_owned()).collect();
     if actual != wanted {
@@ -210,36 +225,19 @@ pub(crate) fn validate_structure(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// v0 只读校验：缺失表按空集合放行，已存在表必须是当前列结构或受支持的旧结构。
-pub(crate) fn validate_legacy_reader(conn: &Connection) -> Result<(), StoreError> {
+/// v2 结构强校验：每张表列集合必须与当前完整列定义完全一致。
+pub(crate) fn validate_columns(conn: &Connection) -> Result<(), StoreError> {
     for (table, spec) in COLUMN_SPECS {
-        let Some(actual) = table_columns(conn, table)? else {
-            continue;
-        };
+        let actual = table_columns(conn, table)?
+            .ok_or_else(|| invalid(format!("missing schema object: {table}")))?;
         let expected: Vec<&str> = spec.split(',').collect();
-        let required: Vec<&str> = if *table == "tasks" {
-            expected
-                .iter()
-                .copied()
-                .filter(|col| !TASKS_LEGACY_OPTIONAL.contains(col))
-                .collect()
-        } else {
-            expected.clone()
-        };
-        let missing = required
+        let missing = expected
             .iter()
             .any(|col| !actual.iter().any(|name| name.as_str() == *col));
         let unexpected = actual.iter().any(|col| !expected.contains(&col.as_str()));
-        if missing || unexpected {
-            return Err(invalid(format!(
-                "unsupported legacy schema for table {table}"
-            )));
+        if missing || unexpected || actual.len() != expected.len() {
+            return Err(invalid(format!("unsupported schema for table {table}")));
         }
-        let pk = REQUIRED_TABLES
-            .iter()
-            .find(|(name, _)| name == table)
-            .map_or(&[][..], |(_, pk)| *pk);
-        require_primary_key(conn, table, pk)?;
     }
     Ok(())
 }

@@ -8,6 +8,7 @@ import {
   ProcessAskSchema,
   ReviewVerdictSchema,
 } from "./agentOs";
+import { CurrencyCode, DecimalString, UsageCount } from "./usageLedger";
 
 export const ProcessLogSchema = z
   .object({
@@ -32,11 +33,14 @@ export const ProcessUsageSchema = z
   .object({
     process_id: z.string(),
     goal_id: z.string(),
-    tokens: z.number().int().nullable(),
-    costs: z.record(z.string(), z.number().int()).readonly(),
-    requests: z.number().int().nonnegative(),
-    missing_tokens: z.number().int().nonnegative(),
-    missing_cost: z.number().int().nonnegative(),
+    tokens: DecimalString.nullable(),
+    costs: z.record(CurrencyCode, DecimalString).readonly(),
+    requests: UsageCount,
+    missing_tokens: UsageCount,
+    missing_cost: UsageCount,
+    estimated_tokens_count: UsageCount,
+    estimated_cost_count: UsageCount,
+    pending: UsageCount,
   })
   .readonly();
 export type ProcessUsage = z.infer<typeof ProcessUsageSchema>;

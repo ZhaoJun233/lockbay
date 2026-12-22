@@ -58,5 +58,19 @@ pub(super) fn precheck_child_spawn_locked(
 ) -> Result<()> {
     let (goal, parent) = load_goal_parent(claims, repo_root)?;
     provider::authorize_spawn(req.kind, req.preset_id, req.custom_cmd, &parent, &goal)?;
+    ensure_budget_allows_child(claims, repo_root)?;
+    Ok(())
+}
+
+/// 派生准入统一门禁：复用 Goal 限额、缺报/未决与内存暂存 token 判断。
+pub(super) fn ensure_budget_allows_child(claims: &ProcessClaims, repo_root: &Path) -> Result<()> {
+    let db = db_path(repo_root)?;
+    let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
+    if super::budget_guard::budget_exhausted(&board, &db, &claims.goal_id, &claims.process_id)? {
+        return Err(E::Conflict(format!(
+            "Goal {} usage budget exhausted or settlement pending",
+            claims.goal_id
+        )));
+    }
     Ok(())
 }

@@ -410,7 +410,7 @@ sys.exit(1)
     );
     let usage = process_usage(&daemon, &crash_pid).await?;
     assert_eq!(usage["requests"], 1, "{usage}");
-    assert_eq!(usage["tokens"], 10, "{usage}");
+    assert_eq!(usage["tokens"], "10", "{usage}");
     daemon.stop().await?;
     Ok(())
 }

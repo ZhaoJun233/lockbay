@@ -1,6 +1,7 @@
 use super::{
+    drivers,
     model::{resolve_model_name, resolve_reasoning_effort},
-    provider::{self, LaunchRequest, LaunchSpec},
+    provider,
     service::KernelInner,
     token::ProcessClaims,
 };
@@ -9,19 +10,14 @@ use crate::{
     skills::{SkillRegistry, write_index_file},
     worktrees::Worktree,
 };
-use lockbay_core::{PermissionMode, ProcessId, ProcessKind, RedactedSecret};
+use lockbay_core::{ProcessId, ProcessKind};
 use lockbay_store::ProcessRecord;
-use std::{
-    collections::BTreeMap,
-    ffi::OsString,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 pub(super) struct ResolvedChildSpec {
     pub preset_id: String,
     pub model_name: Option<String>,
     pub reasoning_effort: Option<String>,
-    pub launch: LaunchSpec,
 }
 
 pub(super) struct ChildLaunchRequest<'a> {
@@ -29,11 +25,10 @@ pub(super) struct ChildLaunchRequest<'a> {
     pub model_name: Option<String>,
     pub reasoning_effort: Option<String>,
     pub custom_cmd: Option<&'a str>,
-    pub permission: PermissionMode,
 }
 
 pub(super) fn resolve_child_spec(
-    repo_root: &Path,
+    _repo_root: &Path,
     parent: &ProcessRecord,
     req: ChildLaunchRequest<'_>,
 ) -> Result<ResolvedChildSpec> {
@@ -44,12 +39,7 @@ pub(super) fn resolve_child_spec(
     let preset_id = req
         .preset_override
         .unwrap_or_else(|| parent.preset_id.clone());
-    if !matches!(
-        preset_id.as_str(),
-        "claude" | "codex" | "gemini" | "shell" | "custom"
-    ) {
-        return Err(E::Invalid(format!("Unsupported preset_id '{preset_id}'")));
-    }
+    drivers::driver_for(&preset_id)?;
     // 跨供应商派生重置隐式继承，避免把父供应商模型/推理档位传给子供应商。
     let (parent_model, parent_effort) = if inherited {
         (
@@ -68,19 +58,10 @@ pub(super) fn resolve_child_spec(
         &preset_id,
         req.reasoning_effort.as_deref().or(parent_effort),
     )?;
-    let launch = provider::resolve_launch_command(LaunchRequest {
-        repo_root,
-        preset_id: &preset_id,
-        model_name: model_name.as_deref(),
-        reasoning_effort: reasoning_effort.as_deref(),
-        custom_cmd: req.custom_cmd,
-        permission: req.permission,
-    })?;
     Ok(ResolvedChildSpec {
         preset_id,
         model_name,
         reasoning_effort,
-        launch,
     })
 }
 
@@ -125,33 +106,38 @@ pub(super) fn build_child_env(
     claims: &ProcessClaims,
     proc_id: &ProcessId,
     meta: (ProcessKind, &ResolvedChildSpec, &Path),
-    token: &RedactedSecret<String>,
-) -> BTreeMap<OsString, OsString> {
+) -> Vec<(String, String)> {
     let (kind, spec, skills_index) = meta;
-    let mut env = super::token::child_process_env(token);
-    for (k, v) in [
+    let mut env = vec![
         (
-            "LOCKBAY_API_URL",
+            "LOCKBAY_API_URL".to_owned(),
             format!("http://127.0.0.1:{}", inner.api_port),
         ),
-        ("LOCKBAY_CLIENT_HEADER", "agent-kernel".into()),
-        ("LOCKBAY_WORKSPACE_ID", claims.workspace_id.clone()),
-        ("LOCKBAY_GOAL_ID", claims.goal_id.to_string()),
-        ("LOCKBAY_PROCESS_ID", proc_id.to_string()),
-        ("LOCKBAY_PARENT_PROCESS_ID", claims.process_id.to_string()),
-        ("LOCKBAY_PROCESS_KIND", kind.as_str().into()),
-        ("LOCKBAY_SKILLS_INDEX", skills_index.display().to_string()),
-    ] {
-        env.insert(k.into(), v.into());
-    }
+        ("LOCKBAY_CLIENT_HEADER".to_owned(), "agent-kernel".into()),
+        (
+            "LOCKBAY_WORKSPACE_ID".to_owned(),
+            claims.workspace_id.clone(),
+        ),
+        ("LOCKBAY_GOAL_ID".to_owned(), claims.goal_id.to_string()),
+        ("LOCKBAY_PROCESS_ID".to_owned(), proc_id.to_string()),
+        (
+            "LOCKBAY_PARENT_PROCESS_ID".to_owned(),
+            claims.process_id.to_string(),
+        ),
+        ("LOCKBAY_PROCESS_KIND".to_owned(), kind.as_str().into()),
+        (
+            "LOCKBAY_SKILLS_INDEX".to_owned(),
+            skills_index.display().to_string(),
+        ),
+    ];
     if let Some(m) = &spec.model_name {
-        env.insert("LOCKBAY_MODEL_NAME".into(), m.into());
+        env.push(("LOCKBAY_MODEL_NAME".to_owned(), m.clone()));
     }
     if let Some(e) = &spec.reasoning_effort {
-        env.insert("LOCKBAY_REASONING_EFFORT".into(), e.into());
+        env.push(("LOCKBAY_REASONING_EFFORT".to_owned(), e.clone()));
     }
-    if !provider::inject_same_package_path(&mut env) {
-        env.insert("LOCKBAY_KERNEL_CLI".into(), "disabled".into());
+    if !provider::is_same_package_cli_available() {
+        env.push(("LOCKBAY_KERNEL_CLI".to_owned(), "disabled".into()));
     }
     env
 }
@@ -196,7 +182,6 @@ mod tests {
                 model_name: None,
                 reasoning_effort: None,
                 custom_cmd: custom,
-                permission: PermissionMode::Auto,
             },
         );
         let Some(spec) = spec.ok() else {
@@ -214,7 +199,6 @@ mod tests {
                 model_name: None,
                 reasoning_effort: None,
                 custom_cmd: custom,
-                permission: PermissionMode::Auto,
             },
         );
         let Some(same) = same.ok() else {

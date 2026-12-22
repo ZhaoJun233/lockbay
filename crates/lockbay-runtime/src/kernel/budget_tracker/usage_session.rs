@@ -1,19 +1,25 @@
 use super::{
     UsageStatus,
+    usage_meter::MeterCtx,
+    usage_state::{clear_state, peek_state, with_state},
+};
+#[cfg(test)]
+use super::{
     usage_flow::{
         ClaudeMessageInput, ClaudeResultInput, Settlement, handle_claude_message,
         handle_claude_result, settle_event,
     },
     usage_parse::{ParsedEvent, parse_event_scoped},
-    usage_state::{clear_state, peek_state, with_state},
 };
-use lockbay_core::{GoalId, ProcessId};
+use lockbay_core::{GoalId, ProcessId, UsagePrecision, UsageReport, UsageSettlement};
 use lockbay_store::BoardError;
+#[cfg(test)]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// Parse one projected stdout line, merge token/cost into a single idempotent admit/settle request.
+#[cfg(test)]
 pub(crate) fn ingest_stdout_usage(
     db: &Path,
     goal_id: &GoalId,
@@ -37,28 +43,25 @@ pub(crate) fn ingest_stdout_usage(
         return Ok(UsageStatus::NoUsage);
     };
     let mut board = crate::kernel::board_pool::checkout(db)?;
-    with_state(db, proc_id, |state| match event {
-        ParsedEvent::Immediate { key, tokens, cost } => settle_event(
-            &mut board,
+    with_state(db, proc_id, |state| {
+        let mut ctx = MeterCtx {
+            board: &mut board,
             state,
             goal_id,
             proc_id,
-            Settlement { key, tokens, cost },
-        ),
-        ParsedEvent::ClaudeMessage { key, tokens, cost } => handle_claude_message(
-            &mut board,
-            state,
-            goal_id,
-            proc_id,
-            ClaudeMessageInput { key, tokens, cost },
-        ),
-        ParsedEvent::ClaudeResult { key, tokens, cost } => handle_claude_result(
-            &mut board,
-            state,
-            goal_id,
-            proc_id,
-            ClaudeResultInput { key, tokens, cost },
-        ),
+            db,
+        };
+        match event {
+            ParsedEvent::Immediate { key, tokens, cost } => {
+                settle_event(&mut ctx, Settlement { key, tokens, cost })
+            }
+            ParsedEvent::ClaudeMessage { key, tokens, cost } => {
+                handle_claude_message(&mut ctx, ClaudeMessageInput { key, tokens, cost })
+            }
+            ParsedEvent::ClaudeResult { key, tokens, cost } => {
+                handle_claude_result(&mut ctx, ClaudeResultInput { key, tokens, cost })
+            }
+        }
     })
 }
 
@@ -71,10 +74,9 @@ pub(crate) fn flush_pending_usage(
 ) -> Result<bool, BoardError> {
     let mut board = crate::kernel::board_pool::checkout(db)?;
     with_state(db, proc_id, |state| {
-        let pending = state.pending_tokens;
-        if pending <= 0 {
+        let Some((pending, precision)) = state.pending_total() else {
             return Ok(false);
-        }
+        };
         let seq = state.flush_seq.wrapping_add(1);
         let mut hasher = Sha256::new();
         hasher.update(proc_id.as_str().as_bytes());
@@ -83,23 +85,29 @@ pub(crate) fn flush_pending_usage(
         let digest = format!("{:x}", hasher.finalize());
         let short = digest.get(..32).unwrap_or(digest.as_str());
         let key = format!("lb1:claude-flush:{short}");
-        let status = settle_event(
-            &mut board,
+        let tokens = match precision {
+            UsagePrecision::Estimated => UsageReport::Estimated(pending),
+            _ => UsageReport::Exact(pending),
+        };
+        let settlement = UsageSettlement {
+            request_id: key,
+            tokens,
+            cost: UsageReport::Missing,
+        };
+        let mut ctx = MeterCtx {
+            board: &mut board,
             state,
             goal_id,
             proc_id,
-            Settlement {
-                key,
-                tokens: Some(pending),
-                cost: None,
-            },
-        )?;
+            db,
+        };
+        let status = ctx.apply_flush(&settlement)?;
         if matches!(status, UsageStatus::NoUsage) {
             return Ok(false);
         }
-        state.pending_tokens = 0;
-        state.flush_seq = seq;
-        state.claude_tokens_settled = false;
+        ctx.state.clear_pending();
+        ctx.state.flush_seq = seq;
+        ctx.state.claude_tokens_settled = false;
         Ok(true)
     })
 }
@@ -112,7 +120,22 @@ pub(crate) fn clear_process_usage_state(db: &Path, proc_id: &ProcessId) {
 
 /// 读取内存中尚未随终端 result 结算的 Claude token，供预算检查计入。
 pub(crate) fn pending_tokens(db: &Path, proc_id: &ProcessId) -> i64 {
-    peek_state(db, proc_id, |state| state.pending_tokens.max(0)).unwrap_or(0)
+    peek_state(db, proc_id, |state| {
+        state.pending_total().map_or(0, |(tokens, _)| tokens.max(0))
+    })
+    .unwrap_or(0)
+}
+
+/// 标记该进程发生计量/落库失败，供监控线程在停止前执行失败收敛。
+pub(crate) fn mark_usage_failure(db: &Path, proc_id: &ProcessId) {
+    with_state(db, proc_id, |state| {
+        state.metering_failed = true;
+    });
+}
+
+/// 查询进程是否记录过计量/落库失败。
+pub(crate) fn usage_metering_failed(db: &Path, proc_id: &ProcessId) -> bool {
+    peek_state(db, proc_id, |state| state.metering_failed).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -568,7 +591,8 @@ mod tests {
     #[test]
     fn usage_read_failures_propagate_without_committing_seen_or_pending() -> TestResult {
         use crate::kernel::{
-            monitor_io::{LineControl, OutputContext, OutputPipeline, consume_safe_line},
+            exec_events::consume_usage_settlement,
+            monitor_io::{LineControl, OutputContext, OutputPipeline},
             service::AgentOsKernel,
         };
         use lockbay_core::WorkspaceId;
@@ -622,17 +646,24 @@ mod tests {
             process_log: None,
             root_exec: None,
         };
-        let line = r#"{"type":"result","subtype":"success","session_id":"r1","total_cost_usd":0.125,"usage":{"input_tokens":8,"output_tokens":2}}"#;
+        let settlement = UsageSettlement {
+            request_id: "os1:claude-result:test1".into(),
+            tokens: UsageReport::Exact(10),
+            cost: UsageReport::Exact(lockbay_core::UsageCharge {
+                currency: "USD".into(),
+                minor: 13,
+            }),
+        };
         let mut pipeline = OutputPipeline::new("claude");
         let ext = rusqlite::Connection::open(&db)?;
         ext.execute_batch("alter table goal_meter_limits rename column tokens to removed")?;
         assert!(matches!(
-            consume_safe_line(&kernel.inner, &ctx, &mut pipeline, line, ""),
+            consume_usage_settlement(&kernel.inner, &ctx, &mut pipeline, &settlement),
             LineControl::Stop
         ));
         ext.execute_batch("alter table goal_meter_limits rename column removed to tokens")?;
         assert!(matches!(
-            consume_safe_line(&kernel.inner, &ctx, &mut pipeline, line, ""),
+            consume_usage_settlement(&kernel.inner, &ctx, &mut pipeline, &settlement),
             LineControl::Stop
         ));
         let usage = Blackboard::new(&db)?.goal_usage(&goal_id)?;
@@ -675,7 +706,7 @@ mod tests {
             if mode != "direct" {
                 assert_eq!(ingest(&h, msg)?, UsageStatus::Applied);
             }
-            let op = if mode == "admit" { "INSERT" } else { "UPDATE" };
+            let op = "INSERT";
             ext.execute_batch(&format!(
                 "CREATE TRIGGER stop BEFORE {op} ON process_meter_requests BEGIN SELECT RAISE(ABORT,'r2 write');END;"
             ))?;
@@ -729,7 +760,7 @@ mod tests {
         let assistant = r#"{"type":"assistant","message":{"id":"msg_f","content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":30,"output_tokens":20}}}"#;
         assert_eq!(ingest(&h, assistant)?, UsageStatus::Applied);
         let ext = rusqlite::Connection::open(&h.db)?;
-        ext.execute_batch("CREATE TRIGGER stop BEFORE UPDATE ON process_meter_requests BEGIN SELECT RAISE(ABORT,'r2 write');END;")?;
+        ext.execute_batch("CREATE TRIGGER stop BEFORE INSERT ON process_meter_requests BEGIN SELECT RAISE(ABORT,'r2 write');END;")?;
         assert!(super::super::flush_usage_state(&h.db, &h.goal_id, &h.proc_id).is_err());
         assert_eq!(pending_tokens(&h.db, &h.proc_id), 50);
         ext.execute_batch("DROP TRIGGER stop")?;

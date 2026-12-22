@@ -16,6 +16,7 @@ AND EXISTS (SELECT 1 FROM json_each(c.depends_on) AS dep WHERE dep.value = ?1) L
 
 pub struct Blackboard {
     pub(crate) conn: Connection,
+    pub(crate) _temp_dir: Option<tempfile::TempDir>,
 }
 
 /// 生成只读兼容投影：旧 v0 tasks 缺历史升级列时以 NULL 补位，不迁移数据库。
@@ -43,6 +44,7 @@ impl Blackboard {
     pub fn new(path: &Path) -> Result<Self, BoardError> {
         Ok(Self {
             conn: crate::migration::open(path, true)?,
+            _temp_dir: None,
         })
     }
 

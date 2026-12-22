@@ -1,4 +1,4 @@
-use super::{root_guard::RootConfig, wire::GoalView};
+use super::{exec_handle::RootState, root_guard::RootConfig, wire::GoalView};
 use crate::artifacts::Result as KernelResult;
 use crate::tasks::map_board_err;
 use lockbay_core::{GoalId, GoalState, ProcessId};
@@ -11,7 +11,6 @@ use std::{
 
 static LAST_SESSIONS: LazyLock<Mutex<HashMap<(PathBuf, String), String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
 fn default_meta(
     goal_id: &GoalId,
     process_id: Option<String>,
@@ -111,29 +110,58 @@ pub(super) fn provider_session_for(
         .and_then(|meta| meta.provider_session_id))
 }
 
-fn parse_session_id(raw_line: &str) -> Option<String> {
-    let trimmed = raw_line.trim();
-    if !trimmed.starts_with('{')
-        || (!trimmed.contains("\"session_id\"") && !trimmed.contains("\"thread_id\""))
-    {
-        return None;
+fn valid_session_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.starts_with('-')
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// 仅将已校验 Provider 会话 ID 绑定当前 Root 代次持久化（同值去重，避免逐行写库）。
+pub(super) fn capture_provider_session_id(db: &Path, goal_id: &GoalId, session_id: &str) {
+    let authority = super::monitor_io::take_capture_authority();
+    if !valid_session_id(session_id) {
+        return;
     }
-    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    for key in ["session_id", "thread_id"] {
-        let Some(raw) = value.get(key).and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let valid = !raw.is_empty()
-            && raw.len() <= 128
-            && !raw.starts_with('-')
-            && raw
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-        if valid {
-            return Some(raw.to_owned());
+    let lock = super::monitor_io::capture_lock(db, goal_id);
+    let _serial = lock.lock().unwrap_or_else(|e| e.into_inner());
+    match authority {
+        Some(authority) => {
+            if authority.db != db || authority.goal_id != *goal_id {
+                return;
+            }
+            let live = authority.live.lock().unwrap_or_else(|e| e.into_inner());
+            if live.process_id != authority.process_id
+                || live.generation != authority.generation
+                || live.exec_seq != authority.exec_seq
+                || live.state != RootState::Running
+            {
+                return;
+            }
+            persist_cached_session(db, goal_id, session_id);
+        }
+        None => persist_cached_session(db, goal_id, session_id),
+    }
+}
+
+fn persist_cached_session(db: &Path, goal_id: &GoalId, session_id: &str) {
+    let key = (db.to_path_buf(), goal_id.to_string());
+    {
+        let cache = LAST_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.get(&key).is_some_and(|seen| seen == session_id) {
+            return;
         }
     }
-    None
+    if let Err(error) = persist_provider_session(db, goal_id, session_id) {
+        tracing::error!(%error, "provider session persistence failed");
+    } else {
+        LAST_SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, session_id.to_owned());
+    }
 }
 
 fn persist_provider_session(
@@ -160,28 +188,6 @@ fn persist_provider_session(
         max_exec_ms: None,
     })?;
     Ok(())
-}
-
-/// 从 Provider stdout 原始行捕获 `session_id`/`thread_id` 并持久化（同值去重，避免逐行写库）。
-pub(super) fn capture_provider_session(db: &Path, goal_id: &GoalId, raw_line: &str) {
-    let Some(session_id) = parse_session_id(raw_line) else {
-        return;
-    };
-    let key = (db.to_path_buf(), goal_id.to_string());
-    {
-        let cache = LAST_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.get(&key).is_some_and(|seen| seen == &session_id) {
-            return;
-        }
-    }
-    if let Err(error) = persist_provider_session(db, goal_id, &session_id) {
-        tracing::error!(%error,"provider session persistence failed");
-    } else {
-        LAST_SESSIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, session_id);
-    }
 }
 
 /// 推进已确认游标至最新 transcript 序号，保留其余会话元数据。
@@ -243,22 +249,22 @@ pub(super) fn goal_view_with_meta_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::{
+        monitor_io::{RootCaptureRequest, arm_root_capture},
+        root_guard::LiveRoot,
+    };
     use lockbay_store::usage::Limits;
+    use std::sync::Arc;
     use tempfile::tempdir;
 
     #[test]
-    fn parses_only_safe_session_ids() {
-        assert_eq!(
-            parse_session_id(r#"{"type":"system","session_id":"abc-123_x.y"}"#),
-            Some("abc-123_x.y".into())
-        );
-        assert_eq!(
-            parse_session_id(r#"{"type":"thread.started","thread_id":"th-1"}"#),
-            Some("th-1".into())
-        );
-        assert_eq!(parse_session_id(r#"{"type":"result"}"#), None);
-        assert_eq!(parse_session_id(r#"{"session_id":"--flag"}"#), None);
-        assert_eq!(parse_session_id(r#"{"session_id":"a b"}"#), None);
+    fn accepts_only_safe_session_ids() {
+        assert!(valid_session_id("abc-123_x.y"));
+        assert!(valid_session_id("th-1"));
+        assert!(!valid_session_id(""));
+        assert!(!valid_session_id("--flag"));
+        assert!(!valid_session_id("a b"));
+        assert!(!valid_session_id(&"a".repeat(129)));
     }
 
     #[test]
@@ -310,7 +316,7 @@ mod tests {
             context_threshold_pct: Some(80),
             max_exec_ms: None,
         })?;
-        capture_provider_session(&db, &gid, r#"{"type":"system","session_id":"sess-42"}"#);
+        capture_provider_session_id(&db, &gid, "sess-42");
         let meta = board
             .get_agent_session_meta(&gid)?
             .unwrap_or_else(|| unreachable!());
@@ -386,6 +392,144 @@ mod tests {
             Blackboard::read_snapshot(&db)?
                 .get_agent_session_meta(&gid)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    fn test_live_root(repo: &Path, goal_id: &GoalId, proc_id: &ProcessId) -> LiveRoot {
+        use crate::kernel::{
+            paths::PathScope,
+            policy_gate::{PolicyContext, PolicyGate},
+        };
+        use lockbay_core::{CapMask, IsolationMode, PermissionMode, ProcessKind};
+        let gate = PolicyGate::new(PolicyContext {
+            kind: ProcessKind::Root,
+            cap_mask: CapMask::for_kind(ProcessKind::Root),
+            permission_mode: PermissionMode::Auto,
+            isolation_mode: IsolationMode::SharedReadWrite,
+            scope: PathScope::new(repo, vec![]).unwrap_or_else(|e| panic!("{e}")),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        let cfg = RootConfig {
+            workspace_id: "ws-0123456789ab".into(),
+            repo_root: repo.to_path_buf(),
+            db_path: repo.join("board.db"),
+            goal_id: goal_id.clone(),
+            prompt: "p".into(),
+            preset_id: "claude".into(),
+            model_name: None,
+            reasoning_effort: None,
+            custom_cmd: None,
+            isolation_mode: IsolationMode::SharedReadWrite,
+            permission_mode: PermissionMode::Auto,
+            skills_index_path: repo.join("skills.json"),
+            max_turns: 4,
+            context_threshold_pct: 80,
+            terminals: Default::default(),
+            policy_gate: gate,
+            max_exec_ms: None,
+        };
+        LiveRoot {
+            process_id: proc_id.clone(),
+            generation: 2,
+            turns: 1,
+            config: cfg,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            clock: crate::kernel::child_proc::ExecClock::start_running(),
+            stdin: None,
+            state: RootState::Running,
+            exec_seq: 7,
+            cwd: repo.to_path_buf(),
+            single_turn: false,
+            launcher: None,
+            on_running: None,
+            exec: None,
+        }
+    }
+
+    #[test]
+    fn capture_revalidates_running_authority_and_serializes_state_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let repo = tmp.path();
+        let db = repo.join("board.db");
+        let mut board = Blackboard::new(&db)?;
+        let gid: GoalId = "goal-sessionauth".parse().map_err(std::io::Error::other)?;
+        let proc_id: ProcessId = "proc-sessionauth".parse().map_err(std::io::Error::other)?;
+        board.create_goal(&lockbay_store::NewGoal {
+            goal_id: gid.clone(),
+            workspace_id: "ws-0123456789ab".into(),
+            title: "t".into(),
+            prompt: "p".into(),
+            permission_mode: lockbay_core::PermissionMode::Auto,
+            isolation_mode: lockbay_core::IsolationMode::SharedReadWrite,
+            model_name: None,
+            reasoning_effort: None,
+            reference_dirs: Vec::new(),
+            usage_limits: Limits::default(),
+        })?;
+        drop(board);
+        let live = Arc::new(Mutex::new(test_live_root(repo, &gid, &proc_id)));
+        fn request<'a>(
+            db: &'a Path,
+            gid: &'a GoalId,
+            process_id: &'a ProcessId,
+            generation: u32,
+            exec_seq: u64,
+        ) -> RootCaptureRequest<'a> {
+            RootCaptureRequest {
+                db,
+                goal_id: gid,
+                process_id,
+                generation,
+                exec_seq,
+            }
+        }
+        arm_root_capture(request(&db, &gid, &proc_id, 2, 7), Arc::clone(&live));
+        capture_provider_session_id(&db, &gid, "sess-valid");
+        assert_eq!(
+            provider_session_for(&db, &gid)?.as_deref(),
+            Some("sess-valid")
+        );
+        arm_root_capture(request(&db, &gid, &proc_id, 2, 8), Arc::clone(&live));
+        capture_provider_session_id(&db, &gid, "sess-wrong-seq");
+        arm_root_capture(request(&db, &gid, &proc_id, 1, 7), Arc::clone(&live));
+        capture_provider_session_id(&db, &gid, "sess-wrong-gen");
+        let other_proc: ProcessId = "proc-other".parse().map_err(std::io::Error::other)?;
+        arm_root_capture(request(&db, &gid, &other_proc, 2, 7), Arc::clone(&live));
+        capture_provider_session_id(&db, &gid, "sess-wrong-proc");
+        live.lock().unwrap_or_else(|e| e.into_inner()).state = RootState::IdleForTurn;
+        arm_root_capture(request(&db, &gid, &proc_id, 2, 7), Arc::clone(&live));
+        capture_provider_session_id(&db, &gid, "sess-idle");
+        assert_eq!(
+            provider_session_for(&db, &gid)?.as_deref(),
+            Some("sess-valid")
+        );
+
+        live.lock().unwrap_or_else(|e| e.into_inner()).state = RootState::Running;
+        arm_root_capture(request(&db, &gid, &proc_id, 2, 7), Arc::clone(&live));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let live_worker = Arc::clone(&live);
+        let worker = std::thread::spawn(move || {
+            let mut guard = live_worker.lock().unwrap_or_else(|e| e.into_inner());
+            locked_tx.send(()).unwrap_or_else(|e| panic!("{e}"));
+            release_rx.recv().unwrap_or_else(|e| panic!("{e}"));
+            guard.state = RootState::IdleForTurn;
+        });
+        locked_rx
+            .recv()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        release_tx
+            .send(())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        capture_provider_session_id(&db, &gid, "sess-race");
+        worker
+            .join()
+            .map_err(|_| std::io::Error::other("worker panicked"))?;
+        assert_eq!(
+            provider_session_for(&db, &gid)?.as_deref(),
+            Some("sess-valid")
         );
         Ok(())
     }

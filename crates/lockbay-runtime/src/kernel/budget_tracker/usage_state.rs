@@ -1,4 +1,6 @@
-use lockbay_core::ProcessId;
+use super::{usage_decimal::NANO_PER_MINOR, usage_raw_ledger::load_process_records};
+use lockbay_core::{ProcessId, UsagePrecision};
+use lockbay_store::BoardError;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
@@ -33,13 +35,107 @@ impl SeenKeys {
     }
 }
 
+/// 已成功落库的原始十进制读数，用于幂等重放与更正时的残差回退。
+#[derive(Clone)]
+pub(super) struct AppliedRawCost {
+    pub(super) currency: String,
+    pub(super) raw_nano: i128,
+    pub(super) precision: UsagePrecision,
+    pub(super) applied_minor: i64,
+}
+
+/// 暂存无费用 assistant 帧的 token，按 request_id 独立记录以便同 ID 补费用时精确消费。
+#[derive(Clone)]
+pub(super) struct PendingAssistant {
+    pub(super) request_id: String,
+    pub(super) tokens: i64,
+    pub(super) precision: UsagePrecision,
+}
+
 #[derive(Default)]
 pub(super) struct ProcessUsageState {
     pub(super) seen: SeenKeys,
-    pub(super) pending_tokens: i64,
+    pub(super) pending: Vec<PendingAssistant>,
     pub(super) claude_tokens_settled: bool,
     pub(super) residual: HashMap<String, i128>,
+    pub(super) applied_raw_costs: HashMap<String, AppliedRawCost>,
+    pub(super) raw_ledger_hydrated: bool,
+    pub(super) metering_failed: bool,
     pub(super) flush_seq: u64,
+}
+
+impl ProcessUsageState {
+    /// 汇总全部待决暂存 token；任一暂存为估算则整体按估算上报。
+    pub(super) fn pending_total(&self) -> Option<(i64, UsagePrecision)> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let mut total = 0i64;
+        let mut precision = UsagePrecision::Exact;
+        for entry in &self.pending {
+            total = total.saturating_add(entry.tokens);
+            if entry.precision == UsagePrecision::Estimated {
+                precision = UsagePrecision::Estimated;
+            }
+        }
+        Some((total, precision))
+    }
+
+    pub(super) fn stash_pending(
+        &mut self,
+        request_id: String,
+        tokens: i64,
+        precision: UsagePrecision,
+    ) {
+        if let Some(entry) = self
+            .pending
+            .iter_mut()
+            .find(|item| item.request_id == request_id)
+        {
+            entry.tokens = entry.tokens.saturating_add(tokens);
+            if precision == UsagePrecision::Estimated {
+                entry.precision = UsagePrecision::Estimated;
+            }
+            return;
+        }
+        self.pending.push(PendingAssistant {
+            request_id,
+            tokens,
+            precision,
+        });
+    }
+
+    /// 仅移除匹配 request_id 的暂存项，保留其他消息的独立暂存。
+    pub(super) fn drop_pending(&mut self, request_id: &str) {
+        self.pending.retain(|item| item.request_id != request_id);
+    }
+
+    pub(super) fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+}
+
+/// 冷态首次进入时从持久化旁记账本恢复已应用原始费用与每币种亚分残差。
+pub(super) fn hydrate_raw_ledger(
+    state: &mut ProcessUsageState,
+    db: &Path,
+    proc_id: &ProcessId,
+) -> Result<(), BoardError> {
+    if state.raw_ledger_hydrated {
+        return Ok(());
+    }
+    for (request_id, record) in load_process_records(db, proc_id)? {
+        let delta = record
+            .raw_nano
+            .saturating_sub(i128::from(record.applied_minor).saturating_mul(NANO_PER_MINOR));
+        let residual = state.residual.get(&record.currency).copied().unwrap_or(0);
+        state
+            .residual
+            .insert(record.currency.clone(), residual.saturating_add(delta));
+        state.applied_raw_costs.insert(request_id, record);
+    }
+    state.raw_ledger_hydrated = true;
+    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]

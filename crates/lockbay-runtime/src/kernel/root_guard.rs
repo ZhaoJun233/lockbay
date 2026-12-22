@@ -91,6 +91,7 @@ fn turn_launcher(inner: &Arc<KernelInner>) -> Arc<TurnLauncher> {
             cfg: req.cfg,
             proc_id: req.proc_id,
             cwd: req.cwd,
+            generation: req.generation,
             exec_seq: req.exec_seq,
             initial: req.input,
         });
@@ -198,6 +199,7 @@ pub(super) fn spawn_root(
         cfg: &cfg,
         proc_id: &proc_id,
         cwd: &cwd,
+        generation,
         exec_seq,
         initial: initial_input,
     }) {

@@ -1,32 +1,31 @@
 pub(super) use super::transcript::monitor_emit::emit_stderr_summary;
-pub(super) use super::transcript::read_bounded_line;
 use super::{
+    budget_tracker::{fail_root_metering, finish_pipeline_guarded, flush_guarded},
     child_finish::settle_root_panic,
+    drivers::AgentDriver,
+    exec_events::{consume_stderr_chunk, consume_stdout_chunk, finish_pipeline},
     exec_handle::{enter_idle_for_turn_checked, is_current_exec},
+    exec_output::{OutputPipeline, process_log_mirror},
     exit_merge::{
         ExitDisposition, ExitRole, ExitSignals, TerminalFrameOutcome, merge_exit_outcome,
-        probe_root_exit, terminal_frame_outcome,
+        probe_root_exit,
     },
     handoff::perform_handoff,
     input_queue::StartupGate,
-    monitor_io::{
-        LineControl, OutputContext, OutputPipeline, consume_safe_line, finish_delta,
-        flush_process_usage, tick_delta,
-    },
+    monitor_io::{LineControl, OutputContext, finish_delta, tick_delta},
     process_log::ProcessLogStore,
     redaction::StderrCapture,
     root_guard::RootConfig,
     service::KernelInner,
+    stdio_pump::{PumpItem, StdioPump},
 };
-use lockbay_core::ProcessId;
+use lockbay_core::{EndReason, ExecKey, ProcessId};
 use std::{
-    io::{BufReader, Read},
+    io::Read,
     panic::AssertUnwindSafe,
-    process::{ChildStderr, ChildStdout},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{RecvTimeoutError, sync_channel},
     },
     thread,
     time::Duration,
@@ -36,14 +35,19 @@ const EXEC_EXIT_WAIT: Duration = Duration::from_secs(3);
 
 pub(super) struct MonitorTarget {
     pub proc_id: ProcessId,
+    pub generation: u32,
     pub exec_seq: u64,
     pub cancel: Arc<AtomicBool>,
-    pub stdout: ChildStdout,
+    pub stdout: Box<dyn Read + Send>,
+    pub stderr: Box<dyn Read + Send>,
+    pub driver: Arc<dyn AgentDriver>,
+    pub exec_key: ExecKey,
     pub gate: StartupGate,
 }
 
 struct MonitorRef<'a> {
     proc_id: &'a ProcessId,
+    generation: u32,
     exec_seq: u64,
     cancel: &'a Arc<AtomicBool>,
     gate: &'a StartupGate,
@@ -52,13 +56,20 @@ struct MonitorRef<'a> {
 enum MonitorEnd {
     Stop,
     Handoff,
+    MeteringFailed,
     Eof,
 }
 
 fn threshold_handoff(inner: &Arc<KernelInner>, cfg: &RootConfig, target: &MonitorRef<'_>) {
     if target.gate.wait()
         && !target.cancel.load(Ordering::Acquire)
-        && is_current_exec(inner, &cfg.goal_id, target.proc_id, target.exec_seq)
+        && is_current_exec(
+            inner,
+            &cfg.goal_id,
+            target.proc_id,
+            target.generation,
+            target.exec_seq,
+        )
     {
         let _ = perform_handoff(inner, &cfg.goal_id, target.proc_id, "context_threshold");
     }
@@ -97,7 +108,13 @@ fn finish_exit(
                 enter_idle_for_turn_checked(inner, cfg, target.proc_id, target.exec_seq, outcome);
         }
         ExitDisposition::Handoff { reason, .. } => {
-            if is_current_exec(inner, &cfg.goal_id, target.proc_id, target.exec_seq) {
+            if is_current_exec(
+                inner,
+                &cfg.goal_id,
+                target.proc_id,
+                target.generation,
+                target.exec_seq,
+            ) {
                 let _ = perform_handoff(inner, &cfg.goal_id, target.proc_id, reason);
             }
         }
@@ -105,8 +122,13 @@ fn finish_exit(
         | ExitDisposition::Completed
         | ExitDisposition::Failed { .. } => {}
     }
-    if is_current_exec(inner, &cfg.goal_id, target.proc_id, target.exec_seq)
-        && let Err(error) = super::session_meta::refresh_confirmed_seq(&cfg.db_path, &cfg.goal_id)
+    if is_current_exec(
+        inner,
+        &cfg.goal_id,
+        target.proc_id,
+        target.generation,
+        target.exec_seq,
+    ) && let Err(error) = super::session_meta::refresh_confirmed_seq(&cfg.db_path, &cfg.goal_id)
     {
         tracing::error!(%error, "confirmed_seq refresh failed");
     }
@@ -119,108 +141,87 @@ fn run_root_monitor(
     target: MonitorTarget,
     capture: Arc<Mutex<StderrCapture>>,
 ) {
-    let MonitorTarget { proc_id, exec_seq, cancel, stdout, gate } = target;
+    let MonitorTarget { proc_id, generation, exec_seq, cancel, stdout, stderr, driver, exec_key, gate } = target;
+    let process_log = match ProcessLogStore::new(&inner.data_dir) {
+        Ok(store) => Some(store),
+        Err(error) => { tracing::debug!(%error, "process log store unavailable"); None }
+    };
     let ctx = OutputContext {
-        db_path: cfg.db_path.clone(),
-        goal_id: cfg.goal_id.clone(),
-        proc_id: proc_id.clone(),
-        repo_root: cfg.repo_root.clone(),
-        terminals: cfg.terminals.clone(),
-        context_threshold_pct: cfg.context_threshold_pct,
-        workspace_id: cfg.workspace_id.clone(),
-        process_log: ProcessLogStore::new(&inner.data_dir).ok(),
-        root_exec: Some((exec_seq, gate.clone())),
+        db_path: cfg.db_path.clone(), goal_id: cfg.goal_id.clone(), proc_id: proc_id.clone(),
+        repo_root: cfg.repo_root.clone(), terminals: cfg.terminals.clone(),
+        context_threshold_pct: cfg.context_threshold_pct, workspace_id: cfg.workspace_id.clone(),
+        process_log, root_exec: Some((generation, exec_seq, gate.clone())),
     };
-    let monitor = MonitorRef { proc_id: &proc_id, exec_seq, cancel: &cancel, gate: &gate };
-    let mut pipeline = OutputPipeline::new(&cfg.preset_id);
-    let mut outcome = TerminalFrameOutcome::None;
-    let (tx, rx) = sync_channel::<String>(64);
-    let reader = thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            match read_bounded_line(&mut reader, &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => if tx.send(std::mem::take(&mut line)).is_err() { break; },
-            }
-        }
-    });
+    let monitor = MonitorRef { proc_id: &proc_id, generation, exec_seq, cancel: &cancel, gate: &gate };
+    let mut pipeline = OutputPipeline::from_driver(driver, exec_key, process_log_mirror(&ctx));
+    let pump = StdioPump::start(stdout, stderr);
     let ending = loop {
-        match rx.recv_timeout(pipeline.wait_timeout()) {
-            Ok(line) => {
-                let safe_line = pipeline.push_line(&line);
-                if outcome == TerminalFrameOutcome::None { outcome = terminal_frame_outcome(&cfg.preset_id, &safe_line); }
-                ctx.push_terminal(&pipeline.terminal_safe(&safe_line));
-                match consume_safe_line(&inner, &ctx, &mut pipeline, &line, &safe_line) {
-                    LineControl::Stop => break MonitorEnd::Stop,
-                    LineControl::Handoff => break MonitorEnd::Handoff,
-                    LineControl::Continue => {}
+        match pump.next(pipeline.wait_timeout()) {
+            PumpItem::Stdout(line) => match consume_stdout_chunk(&inner, &ctx, &mut pipeline, &line) {
+                Ok(LineControl::Continue) => {}
+                Ok(LineControl::Stop) => break MonitorEnd::Stop,
+                Ok(LineControl::Handoff) => break MonitorEnd::Handoff,
+                Err(error) => { tracing::error!(%error, "root stdout stream failed"); break MonitorEnd::MeteringFailed; }
+            },
+            PumpItem::Stderr(chunk) => {
+                capture.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk);
+                if let Err(error) = consume_stderr_chunk(&inner, &ctx, &mut pipeline, &chunk) {
+                    tracing::error!(%error, "root stderr stream failed"); break MonitorEnd::MeteringFailed;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {
-                if matches!(tick_delta(&inner, &ctx, &mut pipeline), LineControl::Handoff) {
-                    break MonitorEnd::Handoff;
-                }
+            PumpItem::Timeout => {
+                if matches!(tick_delta(&inner, &ctx, &mut pipeline), LineControl::Handoff) { break MonitorEnd::Handoff; }
             }
-            Err(RecvTimeoutError::Disconnected) => break MonitorEnd::Eof,
+            PumpItem::Eof => break MonitorEnd::Eof,
         }
     };
+    let handoff = matches!(ending, MonitorEnd::Handoff);
     match ending {
-        MonitorEnd::Stop => { flush_process_usage(&inner, &ctx); return; }
-        MonitorEnd::Handoff => { flush_process_usage(&inner, &ctx); threshold_handoff(&inner, &cfg, &monitor); return; }
-        MonitorEnd::Eof => {}
-    }
-    let _ = reader.join();
-    if !gate.wait() { return; }
-    let (tail, tail_raw) = pipeline.finish_with_raw();
-    if outcome == TerminalFrameOutcome::None { outcome = terminal_frame_outcome(&cfg.preset_id, &tail); }
-    ctx.push_terminal(&pipeline.terminal_safe(&tail));
-    match consume_safe_line(&inner, &ctx, &mut pipeline, &tail_raw, &tail) {
-        LineControl::Stop => { flush_process_usage(&inner, &ctx); return; }
-        LineControl::Handoff => {
-            let _ = finish_delta(&inner, &ctx, &mut pipeline);
-            flush_process_usage(&inner, &ctx);
-            threshold_handoff(&inner, &cfg, &monitor);
+        MonitorEnd::Stop | MonitorEnd::Handoff => {
+            drop(pump);
+            if finish_pipeline_guarded(&inner, &cfg, &ctx, &mut pipeline, EndReason::Terminated) && handoff {
+                threshold_handoff(&inner, &cfg, &monitor);
+            }
             return;
         }
-        LineControl::Continue => {}
+        MonitorEnd::MeteringFailed => {
+            drop(pump);
+            if let Err(error) = finish_pipeline(&inner, &ctx, &mut pipeline, EndReason::Terminated) { tracing::error!(%error, "root pipeline finish failed"); }
+            fail_root_metering(&inner, &cfg, &proc_id);
+            return;
+        }
+        MonitorEnd::Eof => pump.finish(),
+    }
+    if !gate.wait() { return; }
+    let reason = if cancel.load(Ordering::Acquire) { EndReason::Cancelled } else { EndReason::Eof };
+    match finish_pipeline(&inner, &ctx, &mut pipeline, reason) {
+        Ok(LineControl::Continue) => {}
+        Ok(LineControl::Stop) => { flush_guarded(&inner, &cfg, &ctx); return; }
+        Ok(LineControl::Handoff) => {
+            let _ = finish_delta(&inner, &ctx, &mut pipeline);
+            if flush_guarded(&inner, &cfg, &ctx) { threshold_handoff(&inner, &cfg, &monitor); }
+            return;
+        }
+        Err(error) => { tracing::error!(%error, "root pipeline finish failed"); fail_root_metering(&inner, &cfg, &proc_id); return; }
     }
     if matches!(finish_delta(&inner, &ctx, &mut pipeline), LineControl::Handoff) {
-        flush_process_usage(&inner, &ctx);
-        threshold_handoff(&inner, &cfg, &monitor);
+        if flush_guarded(&inner, &cfg, &ctx) { threshold_handoff(&inner, &cfg, &monitor); }
         return;
     }
-    flush_process_usage(&inner, &ctx);
+    if !flush_guarded(&inner, &cfg, &ctx) { return; }
+    let outcome = pipeline.protocol_terminal;
     let stderr_present = emit_stderr_summary(&inner, &cfg.db_path, &cfg.goal_id, &proc_id, &capture);
     finish_exit(&inner, &cfg, &monitor, outcome, stderr_present);
 }
 
 #[rustfmt::skip]
-pub(super) fn spawn_io_monitors(
-    inner: &Arc<KernelInner>,
-    cfg: &RootConfig,
-    target: MonitorTarget,
-    mut stderr: ChildStderr,
-) {
+pub(super) fn spawn_io_monitors(inner: &Arc<KernelInner>, cfg: &RootConfig, target: MonitorTarget) {
     let capture = Arc::new(Mutex::new(StderrCapture::new()));
-    let stderr_capture = Arc::clone(&capture);
-    let panic_proc = target.proc_id.clone();
-    thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        loop {
-            match stderr.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    stderr_capture.lock().unwrap_or_else(|e| e.into_inner()).push(&text);
-                }
-            }
-        }
-    });
     let inner_ref = Arc::clone(inner);
     let cfg_clone = cfg.clone();
     let panic_inner = Arc::clone(inner);
     let panic_cfg = cfg.clone();
+    let panic_proc = target.proc_id.clone();
     thread::spawn(move || {
         let result = std::panic::catch_unwind(AssertUnwindSafe(move || {
             run_root_monitor(inner_ref, cfg_clone, target, capture);

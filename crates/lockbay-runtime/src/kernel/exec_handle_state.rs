@@ -10,7 +10,7 @@ use super::RootState;
 use crate::artifacts::Result;
 use lockbay_core::{GoalId, ProcessId, ProcessState};
 use serde_json::json;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
 fn update_root_state(
     inner: &Arc<KernelInner>,
@@ -69,8 +69,7 @@ pub(crate) fn enter_idle_for_turn_checked(
         live.clock.pause();
         live.stdin.take();
         if let Some(mut exec) = live.exec.take() {
-            exec.cancel.store(true, Ordering::Release);
-            crate::git_exec::tree::kill(&mut exec.child, &mut exec.guard);
+            exec.kill_tree();
         }
         live.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         inner.tokens.revoke_process(proc_id);
@@ -90,6 +89,7 @@ pub(crate) fn is_current_exec(
     inner: &KernelInner,
     goal_id: &GoalId,
     proc_id: &ProcessId,
+    generation: u32,
     exec_seq: u64,
 ) -> bool {
     let arc = inner
@@ -101,6 +101,7 @@ pub(crate) fn is_current_exec(
     arc.is_some_and(|arc| {
         arc.lock().is_ok_and(|live| {
             live.process_id == *proc_id
+                && live.generation == generation
                 && live.exec_seq == exec_seq
                 && live.state != RootState::Draining
         })

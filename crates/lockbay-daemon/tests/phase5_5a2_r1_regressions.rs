@@ -516,8 +516,8 @@ sys.exit(0)
     })
     .await?;
     assert_eq!(merged["requests"], 1, "{merged}");
-    assert_eq!(merged["tokens"], 10, "{merged}");
-    assert_eq!(merged["costs"]["USD"], 2, "{merged}");
+    assert_eq!(merged["tokens"], "10", "{merged}");
+    assert_eq!(merged["costs"]["USD"], "2", "{merged}");
     assert_eq!(merged["missing_cost"], 0, "{merged}");
 
     for provider in ["claude", "codex", "gemini"] {
@@ -546,7 +546,7 @@ sys.exit(0)
         })
         .await?;
         assert_eq!(usage["requests"], 2, "{provider}: {usage}");
-        assert_eq!(usage["tokens"], 20, "{provider}: {usage}");
+        assert_eq!(usage["tokens"], "20", "{provider}: {usage}");
 
         let other = create_goal(&daemon, body).await?;
         let other_gid = other["goal_id"]
@@ -564,7 +564,7 @@ sys.exit(0)
         })
         .await?;
         assert_eq!(other_usage["requests"], 1, "{provider}: {other_usage}");
-        assert_eq!(other_usage["tokens"], 10, "{provider}: {other_usage}");
+        assert_eq!(other_usage["tokens"], "10", "{provider}: {other_usage}");
     }
     daemon.stop().await?;
     Ok(())

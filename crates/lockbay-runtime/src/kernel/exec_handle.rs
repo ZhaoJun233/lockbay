@@ -1,13 +1,15 @@
 use super::{
     child_monitor::StartedExec, child_proc::ExecClock, input_queue::InputQueue,
-    root_guard::RootConfig, spawning::SpawnReservation,
+    root_guard::RootConfig, runner::RunningExec, spawning::SpawnReservation,
 };
 use crate::artifacts::{ArtifactError as E, Result};
 use lockbay_core::ProcessId;
 use std::{
     path::{Path, PathBuf},
-    process::Child,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[path = "exec_handle_deliver.rs"]
@@ -30,15 +32,24 @@ pub(super) enum RootState {
 /// 单轮 OS 执行实例：每轮分配单调 exec_seq，隔离迟到监控回调。
 pub(super) struct RootExec {
     pub exec_seq: u64,
-    pub child: Child,
-    pub guard: crate::git_exec::tree::Guard,
+    pub handle: Box<dyn RunningExec>,
     pub cancel: Arc<AtomicBool>,
+}
+
+impl RootExec {
+    pub(super) fn kill_tree(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Err(error) = self.handle.terminate_and_wait() {
+            tracing::error!(%error, "root terminate failed");
+        }
+    }
 }
 
 pub(super) struct TurnRequest<'a> {
     pub cfg: &'a RootConfig,
     pub proc_id: &'a ProcessId,
     pub cwd: &'a Path,
+    pub generation: u32,
     pub exec_seq: u64,
     pub input: &'a str,
 }
@@ -71,7 +82,9 @@ pub(super) struct LiveRoot {
 
 pub(super) fn provider_turn_scoped(preset_id: &str, custom_cmd: Option<&str>) -> bool {
     let has_custom = custom_cmd.is_some_and(|cmd| !cmd.trim().is_empty());
-    !has_custom && matches!(preset_id, "claude" | "codex" | "gemini")
+    !has_custom
+        && super::drivers::driver_for(preset_id)
+            .is_ok_and(|driver| driver.meta().turn_scoped_native)
 }
 
 impl LiveRoot {
@@ -97,7 +110,8 @@ impl LiveRoot {
     /// 消息投递预检：叠加 shell 策略门禁，任何成功事件落盘前必须调用。
     pub(super) fn preflight_message(&self, text: &str) -> Result<()> {
         super::input_queue::validate_input(text)?;
-        if self.config.preset_id == "shell"
+        if super::drivers::driver_for(&self.config.preset_id)
+            .is_ok_and(|driver| driver.meta().command_policy)
             && !matches!(
                 self.config
                     .policy_gate
@@ -135,6 +149,7 @@ impl LiveRoot {
                     cfg: &self.config,
                     proc_id: &self.process_id,
                     cwd: &self.cwd,
+                    generation: self.generation,
                     exec_seq: next_seq,
                     input: text,
                 })?;
@@ -162,9 +177,7 @@ impl LiveRoot {
         self.clock.pause();
         self.stdin.take();
         if let Some(mut exec) = self.exec.take() {
-            exec.cancel
-                .store(true, std::sync::atomic::Ordering::Release);
-            crate::git_exec::tree::kill(&mut exec.child, &mut exec.guard);
+            exec.kill_tree();
         }
     }
 }

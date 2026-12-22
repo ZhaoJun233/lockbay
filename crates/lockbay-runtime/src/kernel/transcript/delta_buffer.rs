@@ -127,12 +127,6 @@ impl DeltaBuffer {
     pub(in crate::kernel) fn window_ms(&self) -> u64 {
         self.config.window_ms
     }
-
-    /// Deadline at which pending deltas must be flushed, if any are buffered.
-    pub(in crate::kernel) fn pending_deadline_ms(&self) -> Option<u64> {
-        self.pending_since_ms
-            .map(|since| since.saturating_add(self.config.window_ms))
-    }
 }
 
 impl DeltaBuffer {

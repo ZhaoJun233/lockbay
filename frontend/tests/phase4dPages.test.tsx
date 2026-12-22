@@ -140,6 +140,7 @@ it("B5 separates task and Goal ledgers, renders exact decimal strings, missing v
   expect(agent.textContent).toContain("缺报 4 笔");
   expect(agent.textContent).toContain("未上报");
   expect(agent.textContent).toContain("覆盖 1 · 未覆盖 1");
+  expect(agent.textContent).toContain("精确 7 · 估算 2 · 待结算 2");
   expect(agent.textContent).toContain("终态 Goal 未覆盖");
   expect(agent.textContent).toContain("限额 100.00 CNY");
   expect(agent.querySelector('[aria-label="CNY 限额进度"]')).toBeNull();

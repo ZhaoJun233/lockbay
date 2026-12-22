@@ -203,11 +203,14 @@ function routeProcessSuffix(path: string, opts: AppStubOpts): Response | null {
     return Response.json({
       process_id: id,
       goal_id: opts.goals[0]?.goal_id ?? "goal-1",
-      tokens: 1000,
+      tokens: "1000",
       costs: {},
       requests: 1,
       missing_tokens: 0,
       missing_cost: 0,
+      estimated_tokens_count: 0,
+      estimated_cost_count: 0,
+      pending: 0,
     });
   }
   if (path.includes("/tasks/") && path.endsWith("/log")) {

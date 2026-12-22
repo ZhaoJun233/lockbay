@@ -26,7 +26,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast;
-
 pub type KernelNotify = Arc<dyn Fn(KernelNotice) + Send + Sync>;
 
 #[rustfmt::skip]
@@ -37,6 +36,7 @@ pub(super) struct KernelInner {
     pub transcripts: Mutex<HashMap<GoalId, broadcast::Sender<TranscriptEventView>>>, pub transcript_io: Mutex<()>,
     pub boards: super::board_pool::Registry,
     pub notify: Mutex<Option<KernelNotify>>, pub coord: super::coordination::GoalCoordinator,
+    pub runner: Arc<dyn super::runner::ExecutionRunner>,
 }
 
 #[rustfmt::skip]
@@ -100,7 +100,6 @@ impl KernelInner {
         let _ = self.transcript_tx(&ev.goal_id).send(view.clone());
         Ok(view)
     }
-
     pub(super) fn prune_transcript_if_idle(&self, goal_id: &GoalId) {
         let mut guard = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
         if guard
@@ -136,6 +135,7 @@ impl AgentOsKernel {
                 boards: Default::default(),
                 notify: Mutex::new(notify),
                 coord: Default::default(),
+                runner: Arc::new(super::runner::OsProcessRunner),
             }),
         }
     }

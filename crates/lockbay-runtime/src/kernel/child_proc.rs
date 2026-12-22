@@ -1,13 +1,12 @@
 pub(super) use super::child_pool::ChildPool;
-use super::input_queue::{InputQueue, validate_input};
-use crate::{
-    artifacts::{ArtifactError as E, Result},
-    git_exec::tree,
+use super::{
+    input_queue::{InputQueue, validate_input},
+    runner::{ExitFacts, RunningExec},
 };
+use crate::artifacts::{ArtifactError as E, Result};
 use lockbay_core::{GoalId, ProcessId};
 use std::{
     path::PathBuf,
-    process::Child,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -66,8 +65,7 @@ pub(super) struct LiveChild {
     pub clock: ExecClock,
     pub max_exec_ms: Option<u64>,
     pub stdin: Option<InputQueue>,
-    pub child: Child,
-    pub guard: tree::Guard,
+    pub handle: Box<dyn RunningExec>,
 }
 
 impl LiveChild {
@@ -86,11 +84,17 @@ impl LiveChild {
         queue.send_line(text)
     }
 
-    pub(super) fn kill_tree(&mut self) {
+    pub(super) fn terminate(&mut self) -> Result<ExitFacts> {
         self.cancel.store(true, Ordering::Release);
         self.clock.pause();
         self.stdin.take();
-        tree::kill(&mut self.child, &mut self.guard);
+        self.handle.terminate_and_wait()
+    }
+
+    pub(super) fn kill_tree(&mut self) {
+        if let Err(error) = self.terminate() {
+            tracing::error!(%error, "child terminate failed");
+        }
     }
 }
 

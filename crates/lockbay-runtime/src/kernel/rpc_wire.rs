@@ -3,7 +3,7 @@ use super::{
     phase2b_wire::VerdictView,
     wire::{GoalView, ProcessView},
 };
-use lockbay_store::{TranscriptEvent, usage::Usage};
+use lockbay_store::{ProcessRecord, TranscriptEvent, usage::UsageAggregate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,32 +49,41 @@ pub struct ProcessReviewView {
     pub exit_summary: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProcessUsageView {
     pub process_id: String,
     pub goal_id: String,
-    pub tokens: Option<i64>,
-    pub costs: BTreeMap<String, i64>,
+    pub tokens: Option<String>,
+    pub costs: BTreeMap<String, String>,
     pub requests: i64,
     pub missing_tokens: i64,
     pub missing_cost: i64,
+    pub estimated_tokens_count: i64,
+    pub estimated_cost_count: i64,
+    pub pending: i64,
 }
 
 impl ProcessUsageView {
-    pub fn from_usage(process_id: String, goal_id: String, usage: Usage) -> Self {
-        let costs = usage
-            .costs
-            .into_iter()
-            .map(|(k, v)| (k, i64::try_from(v).unwrap_or(i64::MAX)))
-            .collect();
+    pub fn from_process(proc: &ProcessRecord, usage: UsageAggregate) -> Self {
+        Self::from_report(proc.process_id.to_string(), proc.goal_id.to_string(), usage)
+    }
+
+    pub fn from_report(process_id: String, goal_id: String, usage: UsageAggregate) -> Self {
         Self {
             process_id,
             goal_id,
-            tokens: usage.tokens.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
-            costs,
+            tokens: usage.tokens.map(|v| v.to_string()),
+            costs: usage
+                .costs
+                .into_iter()
+                .map(|(currency, minor)| (currency, minor.to_string()))
+                .collect(),
             requests: usage.requests,
             missing_tokens: usage.missing_tokens,
             missing_cost: usage.missing_cost,
+            estimated_tokens_count: usage.estimated_tokens_count,
+            estimated_cost_count: usage.estimated_cost_count,
+            pending: usage.pending,
         }
     }
 }

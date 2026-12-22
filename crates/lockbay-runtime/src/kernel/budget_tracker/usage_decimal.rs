@@ -1,5 +1,7 @@
+use lockbay_core::{UsageCharge, UsagePrecision, UsageReport};
+
 /// Nano-USD resolution: 1 USD = 1e9 units, 1 USD minor (cent) = 1e7 units.
-const NANO_PER_MINOR: i128 = 10_000_000;
+pub(super) const NANO_PER_MINOR: i128 = 10_000_000;
 const HALF_MINOR: i128 = 5_000_000;
 const MAX_DIGITS: usize = 30;
 
@@ -79,6 +81,35 @@ fn split_fraction(mantissa: &str) -> Option<(&str, &str)> {
         None if mantissa.is_empty() => None,
         None => Some((mantissa, "")),
     }
+}
+
+pub(super) fn cost_precision(report: &UsageReport<UsageCharge>) -> UsagePrecision {
+    match report {
+        UsageReport::Exact(_) => UsagePrecision::Exact,
+        UsageReport::Estimated(_) => UsagePrecision::Estimated,
+        UsageReport::Missing => UsagePrecision::Missing,
+    }
+}
+
+pub(super) fn cost_report(
+    currency: &str,
+    precision: UsagePrecision,
+    minor: i64,
+) -> UsageReport<UsageCharge> {
+    let charge = UsageCharge {
+        currency: currency.to_owned(),
+        minor,
+    };
+    match precision {
+        UsagePrecision::Exact => UsageReport::Exact(charge),
+        _ => UsageReport::Estimated(charge),
+    }
+}
+
+pub(super) fn same_currency(report: &UsageReport<UsageCharge>, currency: &str) -> bool {
+    report
+        .value()
+        .is_some_and(|charge| charge.currency == currency)
 }
 
 #[cfg(test)]

@@ -1,13 +1,40 @@
 import { useState } from "react";
 import {
+  exactUsageCounts,
   formatMinor,
+  type TaskUsageAmount,
   type UsageAmount,
   type UsageGoal,
   type UsageLimits,
 } from "../types/usageLedger";
 import { AgentBrandIcon } from "./AgentBrandIcon";
 
-export function Costs({ usage }: { readonly usage: UsageAmount }) {
+type DisplayAmount = UsageAmount | TaskUsageAmount;
+
+function isAgentAmount(usage: DisplayAmount): usage is UsageAmount {
+  return "estimated_tokens_count" in usage;
+}
+
+function PrecisionNote({ usage }: { readonly usage: UsageAmount }) {
+  const exact = exactUsageCounts(usage);
+  return (
+    <>
+      {usage.estimated_tokens_count > 0 && (
+        <p>
+          估算 Token {usage.estimated_tokens_count} · 精确 {exact.exact_tokens_count ?? "—"}
+        </p>
+      )}
+      {usage.estimated_cost_count > 0 && (
+        <p>
+          估算费用 {usage.estimated_cost_count} · 精确 {exact.exact_cost_count ?? "—"}
+        </p>
+      )}
+      {usage.pending > 0 && <p className="warning">待结算 {usage.pending} 笔</p>}
+    </>
+  );
+}
+
+export function Costs({ usage }: { readonly usage: Pick<UsageAmount, "costs"> }) {
   const entries = Object.entries(usage.costs);
   if (!entries.length) return "未上报";
   return entries.map(([currency, minor]) => (
@@ -47,10 +74,11 @@ export function AmountCells({
   usage,
   limits,
 }: {
-  readonly usage: UsageAmount;
+  readonly usage: DisplayAmount;
   readonly limits?: UsageLimits;
 }) {
   const cost = limits?.cost;
+  const agent = isAgentAmount(usage) ? usage : null;
   return (
     <>
       <td className="amount">
@@ -58,6 +86,7 @@ export function AmountCells({
         {limits?.tokens && <Limit maximum={limits.tokens} used={usage.tokens} />}
         {limits && !limits.tokens && <p>无限额</p>}
         {usage.missing_tokens > 0 && <p className="warning">缺报 {usage.missing_tokens} 笔</p>}
+        {agent && <PrecisionNote usage={agent} />}
       </td>
       <td className="amount">
         <Costs usage={usage} />

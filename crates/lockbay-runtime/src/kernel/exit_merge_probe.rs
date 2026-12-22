@@ -41,15 +41,15 @@ pub(crate) fn probe_root_exit(
             if exec.exec_seq != exec_seq {
                 return ExitProbe::stale();
             }
-            (exec.child.try_wait(), turn_scoped)
+            (exec.handle.try_wait(), turn_scoped)
         };
         match poll {
-            Ok(Some(status)) => {
+            Ok(Some(facts)) => {
                 return ExitProbe {
                     stale: false,
                     exited: true,
-                    exit_code: status.code(),
-                    exit_success: status.success(),
+                    exit_code: facts.exit_code,
+                    exit_success: facts.success,
                     turn_scoped,
                 };
             }
@@ -65,7 +65,8 @@ pub(crate) fn probe_root_exit(
                 }
                 thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => {
+            Err(error) => {
+                tracing::error!(%error, "root exit probe failed");
                 return ExitProbe {
                     stale: false,
                     exited: false,

@@ -1,5 +1,41 @@
+use super::delta_rules::ValueKind;
 use regex::Regex;
 use std::sync::LazyLock;
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+fn is_bearer_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '+' | '/' | '=' | '-')
+}
+
+pub(super) fn is_unquoted_terminator(kind: ValueKind, c: char) -> bool {
+    match kind {
+        ValueKind::Bearer => !is_bearer_char(c),
+        ValueKind::Token => !is_token_char(c),
+        ValueKind::Keyword => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';'
+                        | '"'
+                        | '\''
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '&'
+                        | '#'
+                )
+        }
+        ValueKind::Quoted { .. } | ValueKind::AuthScheme => false,
+    }
+}
 
 static JSON_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)("(?:access_token|refresh_token|api_key|api-key|apikey|password|passwd|ticket|ws_ticket|secret|token|authorization|client_secret)"\s*:\s*")[^"]*(")"#)
@@ -20,6 +56,10 @@ static PARAM_SECRET: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LBP_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\blbp_[A-Za-z0-9_-]+").unwrap_or_else(|_| unreachable!()));
+static API_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:sk|ghp|gho|ghu|ghs|ghr|github_pat)[-_][A-Za-z0-9._-]+")
+        .unwrap_or_else(|_| unreachable!())
+});
 static WIN_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"[A-Za-z]:[\\/][^\s"'<>,;)]*"#).unwrap_or_else(|_| unreachable!())
 });
@@ -102,11 +142,12 @@ pub(crate) fn redact_text(raw: &str) -> String {
     }
     let clean = sanitize_controls(raw);
     let json = JSON_SECRET.replace_all(&clean, "${1}[REDACTED]${2}");
-    let cfg = CONFIG_SECRET.replace_all(&json, "${1}[REDACTED]");
-    let bearer = BEARER.replace_all(&cfg, "${1}[REDACTED]");
-    let params = PARAM_SECRET.replace_all(&bearer, "${1}[REDACTED]");
+    let bearer = BEARER.replace_all(&json, "${1}[REDACTED]");
+    let cfg = CONFIG_SECRET.replace_all(&bearer, "${1}[REDACTED]");
+    let params = PARAM_SECRET.replace_all(&cfg, "${1}[REDACTED]");
     let lbp = LBP_TOKEN.replace_all(&params, "[REDACTED]");
-    let win = WIN_PATH.replace_all(&lbp, "[PATH]");
+    let api = API_TOKEN.replace_all(&lbp, "[REDACTED]");
+    let win = WIN_PATH.replace_all(&api, "[PATH]");
     let unc = UNC_PATH.replace_all(&win, "[PATH]");
     let home = HOME_PATH.replace_all(&unc, "[PATH]");
     POSIX_PATH.replace_all(&home, "${1}[PATH]").into_owned()

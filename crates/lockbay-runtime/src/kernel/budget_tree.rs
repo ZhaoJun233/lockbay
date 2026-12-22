@@ -177,14 +177,12 @@ impl AgentOsKernel {
         if matches!(applied, UsageApply::Duplicate(_)) {
             return Err(E::Conflict("Usage request or settlement conflict".into()));
         }
-        let proc_usage = board.process_usage(process_id).map_err(map_board_err)?;
+        let proc_usage = board
+            .process_usage_report(process_id)
+            .map_err(map_board_err)?;
         drop(board);
         self.enforce_budgets(repo_root)?;
-        Ok(ProcessUsageView::from_usage(
-            process_id.to_string(),
-            proc.goal_id.to_string(),
-            proc_usage,
-        ))
+        Ok(ProcessUsageView::from_process(&proc, proc_usage))
     }
 
     /// 检查单子进程执行时长配额与 Goal 级总预算（Token / 费用 / 累计运行时间），超限即时强杀回收。
@@ -208,7 +206,7 @@ impl AgentOsKernel {
         let board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
         let mut to_kill: Vec<(GoalId, &'static str)> = Vec::new();
         for gid in active_goals {
-            let usage = board.goal_usage(&gid).map_err(map_board_err)?;
+            let usage = board.goal_usage_report(&gid).map_err(map_board_err)?;
             if super::budget_tracker::goal_usage_exhausted(&self.inner, &db, &gid, &usage)? {
                 to_kill.push((gid, "Goal usage budget exhausted"));
                 continue;

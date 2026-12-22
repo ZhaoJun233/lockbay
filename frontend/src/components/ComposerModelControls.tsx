@@ -1,5 +1,6 @@
 import type { AgentOsGoal, AgentOsPreset } from "../types/agentOs";
 import type { ProcessUsage } from "../types/agentOsPayloads";
+import { formatTokens } from "../types/usageLedger";
 import { AgentBrandIcon } from "./AgentBrandIcon";
 import { BorderlessSelect } from "./BorderlessSelect";
 
@@ -14,14 +15,17 @@ export function BudgetRing(props: {
   readonly usage: ProcessUsage | null;
   readonly tokenLimit: number | null;
 }) {
-  const used = props.usage?.tokens ?? 0;
-  const pct = props.tokenLimit && props.tokenLimit > 0 ? Math.min(1, used / props.tokenLimit) : 0;
+  const usedRaw = props.usage?.tokens ?? "0";
+  const used = BigInt(usedRaw);
+  const limit = props.tokenLimit;
+  const pct =
+    limit && limit > 0 ? Math.min(1, Number((used * 10_000n) / BigInt(limit)) / 10_000) : 0;
   const radius = 6.5;
   const circ = 2 * Math.PI * radius;
   const dashOffset = circ * (1 - pct);
-  const title = props.tokenLimit
-    ? `Token 预算：${used.toLocaleString()} / ${props.tokenLimit.toLocaleString()}`
-    : `已用 Token：${used.toLocaleString()}（无硬上限）`;
+  const title = limit
+    ? `Token 预算：${formatTokens(usedRaw)} / ${limit.toLocaleString()}`
+    : `已用 Token：${formatTokens(usedRaw)}（无硬上限）`;
 
   return (
     <span

@@ -72,7 +72,7 @@ pub struct CreateGoalRequest {
 }
 
 fn default_preset() -> String {
-    "claude".into()
+    super::drivers::default_preset_id().to_owned()
 }
 fn default_permission() -> String {
     "auto".into()

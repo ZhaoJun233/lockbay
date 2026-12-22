@@ -6,10 +6,18 @@ use std::collections::BTreeMap;
 mod agent_os;
 mod agent_os_apply;
 mod agent_os_requests;
+mod meter_row;
+mod meter_write;
+mod report;
 mod requests;
+mod v2_apply;
+mod v2_checked;
+mod v2_read;
+mod v2_tx;
 mod wire;
 pub(crate) use agent_os::{SCHEMA as AGENT_OS_SCHEMA, insert_goal_limits};
 pub use agent_os_apply::{UsageApply, UsageRequest};
+pub use report::{UsageAggregate, UsageApplyOutcome, UsageRequestRecord};
 pub use requests::Receipt;
 
 pub(crate) const SCHEMA: &str = "

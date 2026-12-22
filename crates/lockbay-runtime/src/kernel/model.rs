@@ -10,12 +10,14 @@ pub fn default_cli_model(preset_id: &str) -> Option<&'static str> {
 }
 
 pub fn default_preset_model(preset_id: &str) -> (Option<String>, Option<String>) {
-    match preset_id {
-        "claude" => (Some("Claude Opus 4.6".into()), Some("high".into())),
-        "codex" => (Some("GPT-5.3-Codex".into()), Some("xhigh".into())),
-        "gemini" => (Some("Gemini 2.5 Pro".into()), Some("medium".into())),
-        _ => (None, None),
-    }
+    let Ok(driver) = super::drivers::driver_for(preset_id) else {
+        return (None, None);
+    };
+    let meta = driver.meta();
+    (
+        meta.display_model.map(str::to_owned),
+        meta.default_effort.map(str::to_owned),
+    )
 }
 
 /// 解析生效模型名：显式参数 > `custom_cmd` 内 `--model`/`-m` > 预设默认模型名。
@@ -120,33 +122,32 @@ pub(crate) fn split_command(raw: &str) -> Result<Vec<String>> {
 }
 
 pub(super) fn build_root_env(
-    token: &lockbay_core::RedactedSecret<String>,
     api_port: u16,
     cfg: &super::root_guard::RootConfig,
     proc_id: &lockbay_core::ProcessId,
-) -> std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> {
-    let mut env = super::token::child_process_env(token);
-    for (k, v) in [
-        ("LOCKBAY_API_URL", format!("http://127.0.0.1:{api_port}")),
-        ("LOCKBAY_CLIENT_HEADER", "agent-kernel".into()),
-        ("LOCKBAY_WORKSPACE_ID", cfg.workspace_id.clone()),
-        ("LOCKBAY_GOAL_ID", cfg.goal_id.to_string()),
-        ("LOCKBAY_PROCESS_ID", proc_id.to_string()),
+) -> Vec<(String, String)> {
+    let mut env = vec![
         (
-            "LOCKBAY_SKILLS_INDEX",
+            "LOCKBAY_API_URL".to_owned(),
+            format!("http://127.0.0.1:{api_port}"),
+        ),
+        ("LOCKBAY_CLIENT_HEADER".to_owned(), "agent-kernel".into()),
+        ("LOCKBAY_WORKSPACE_ID".to_owned(), cfg.workspace_id.clone()),
+        ("LOCKBAY_GOAL_ID".to_owned(), cfg.goal_id.to_string()),
+        ("LOCKBAY_PROCESS_ID".to_owned(), proc_id.to_string()),
+        (
+            "LOCKBAY_SKILLS_INDEX".to_owned(),
             cfg.skills_index_path.display().to_string(),
         ),
-    ] {
-        env.insert(k.into(), v.into());
-    }
+    ];
     if let Some(m) = &cfg.model_name {
-        env.insert("LOCKBAY_MODEL_NAME".into(), m.into());
+        env.push(("LOCKBAY_MODEL_NAME".to_owned(), m.clone()));
     }
     if let Some(e) = &cfg.reasoning_effort {
-        env.insert("LOCKBAY_REASONING_EFFORT".into(), e.into());
+        env.push(("LOCKBAY_REASONING_EFFORT".to_owned(), e.clone()));
     }
-    if !super::provider::inject_same_package_path(&mut env) {
-        env.insert("LOCKBAY_KERNEL_CLI".into(), "disabled".into());
+    if !super::provider::is_same_package_cli_available() {
+        env.push(("LOCKBAY_KERNEL_CLI".to_owned(), "disabled".into()));
     }
     env
 }

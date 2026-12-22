@@ -4,15 +4,15 @@ use crate::{
     manual::Terminals,
     tasks::{logs::db_path, map_board_err},
 };
-use lockbay_store::{
-    Blackboard, GoalRecord,
-    usage::{Limits, Usage},
-};
+use lockbay_store::Blackboard;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::Path};
+use std::path::Path;
+
+mod model;
 mod totals;
-use totals::{Aggregate, Amount, LimitsView, Totals};
+use model::{AgentLedger, Aggregate, Group, TaskLedger};
+use totals::AgentAmount;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -28,156 +28,7 @@ pub struct UsageSummary {
     offset: u32,
     limit: u16,
 }
-#[derive(Default, Serialize, JsonSchema)]
-struct AgentLedger {
-    totals: Amount,
-    goals: Vec<Goal>,
-    goals_count: usize,
-    by_provider_model: Vec<Group>,
-    exhausted_count: usize,
-    /// Process clock sum for measured goals in this daemon, across all pages.
-    process_exec_ms: Option<String>,
-    execution_scope: &'static str,
-    execution_measured_goals: usize,
-    execution_unmeasured_goals: usize,
-}
-#[derive(Default, Serialize, JsonSchema)]
-struct TaskLedger {
-    totals: Amount,
-    tasks: Vec<Task>,
-    tasks_count: usize,
-    online_count: usize,
-    paused_count: usize,
-    exhausted_count: usize,
-    lease_ms: u64,
-}
-#[derive(Serialize, JsonSchema)]
-struct Task {
-    task_id: String,
-    usage: Amount,
-    usage_limits: LimitsView,
-    online: bool,
-    paused: bool,
-    exhausted: bool,
-}
-#[derive(Serialize, JsonSchema)]
-struct Goal {
-    goal_id: String,
-    title: String,
-    state: &'static str,
-    processes: Vec<Process>,
-    usage: Amount,
-    usage_limits: LimitsView,
-    exhausted: bool,
-    exhausted_reason: Option<&'static str>,
-    process_exec_ms: Option<String>,
-}
-#[derive(Serialize, JsonSchema)]
-struct Process {
-    process_id: String,
-    kind: &'static str,
-    preset_id: String,
-    model_name: Option<String>,
-    reasoning_effort: Option<String>,
-    usage: Amount,
-}
-#[derive(Serialize, JsonSchema)]
-struct Group {
-    preset_id: String,
-    model_name: String,
-    usage: Amount,
-}
-fn key(preset: &str, model: Option<&str>) -> (String, String) {
-    if matches!(preset, "claude" | "codex" | "gemini")
-        && let Some(name) = model.filter(|s| !s.trim().is_empty())
-    {
-        (preset.into(), name.into())
-    } else {
-        ("unknown".into(), "unknown".into())
-    }
-}
-impl Aggregate {
-    fn goal(&mut self, db: &Blackboard, g: GoalRecord, elapsed: Option<u64>) -> Result<Goal> {
-        let mut usage = db
-            .goal_usage_by_process(&g.goal_id)
-            .map_err(map_board_err)?;
-        let mut total = Totals::default();
-        let mut processes = Vec::new();
-        for p in db.list_processes(&g.goal_id).map_err(map_board_err)? {
-            let id = p.process_id.to_string();
-            let u = usage.remove(&id);
-            let group = self
-                .groups
-                .entry(key(&p.preset_id, p.model_name.as_deref()))
-                .or_default();
-            if let Some(v) = &u {
-                total.add(v);
-                group.add(v);
-                self.totals.add(v);
-            }
-            processes.push(Process {
-                process_id: id,
-                kind: p.kind.as_str(),
-                preset_id: p.preset_id,
-                model_name: p.model_name,
-                reasoning_effort: p.reasoning_effort,
-                usage: u.as_ref().map(Amount::from).unwrap_or_default(),
-            });
-        }
-        if !usage.is_empty() {
-            return Err(ArtifactError::Conflict("Unmatched process usage".into()));
-        }
-        if let Some(ms) = elapsed {
-            *self.elapsed.get_or_insert(0) += u128::from(ms);
-        }
-        let exhausted = total.exhausted(&g.usage_limits);
-        Ok(Goal {
-            goal_id: g.goal_id.to_string(),
-            title: g.title,
-            state: g.state.as_str(),
-            processes,
-            usage: total.view(),
-            usage_limits: (&g.usage_limits).into(),
-            exhausted,
-            exhausted_reason: exhausted.then_some("Goal usage budget exhausted"),
-            process_exec_ms: elapsed.map(|n| n.to_string()),
-        })
-    }
-}
-fn tasks(
-    db: &Blackboard,
-    online: &HashSet<String>,
-    page: std::ops::Range<usize>,
-) -> Result<TaskLedger> {
-    let mut ledger = TaskLedger {
-        lease_ms: 5000,
-        ..Default::default()
-    };
-    let mut total = Totals::default();
-    for (index, t) in db.list().map_err(map_board_err)?.into_iter().enumerate() {
-        let usage = db.usage(&t.task_id).map_err(map_board_err)?;
-        total.add(&usage);
-        let online = online.contains(&t.task_id);
-        let exhausted = usage.exhausted();
-        let paused = !exhausted && (usage.pending() || usage.limits.enabled() && !online);
-        ledger.tasks_count += 1;
-        ledger.online_count += usize::from(online);
-        ledger.exhausted_count += usize::from(exhausted);
-        ledger.paused_count += usize::from(paused);
-        if page.contains(&index) {
-            ledger.tasks.push(Task {
-                task_id: t.task_id,
-                usage: (&usage).into(),
-                usage_limits: (&usage.limits).into(),
-                online,
-                paused,
-                exhausted,
-            });
-        }
-    }
-    ledger.totals = total.view();
-    Ok(ledger)
-}
+
 impl AgentOsKernel {
     pub fn usage_summary(
         &self,
@@ -232,17 +83,85 @@ impl AgentOsKernel {
         }
         ledger.execution_unmeasured_goals = ledger.goals_count - ledger.execution_measured_goals;
         ledger.process_exec_ms = agg.elapsed.map(|v| v.to_string());
-        ledger.totals = agg.totals.view();
+        ledger.totals = AgentAmount::from(&agg.totals);
         ledger.by_provider_model = agg
             .groups
             .into_iter()
             .map(|((preset_id, model_name), total)| Group {
                 preset_id,
                 model_name,
-                usage: total.view(),
+                usage: AgentAmount::from(&total),
             })
             .collect();
-        summary.task_ledger = tasks(&db, &online, page)?;
+        summary.task_ledger = model::tasks(&db, &online, page)?;
         Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::usage_summary::totals::TaskAmount;
+    use lockbay_store::usage::{Charge, Limits, Usage, UsageAggregate};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn usage_summary_keeps_decimal_strings_and_task_ledger_protocol()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut costs = BTreeMap::new();
+        costs.insert("USD".to_owned(), 14_000_000_000_000_000_000i128);
+        let aggregate = UsageAggregate {
+            limits: Limits::default(),
+            tokens: Some(18_000_000_000_000_000_000i128),
+            costs,
+            requests: 2,
+            estimated_tokens_count: 1,
+            estimated_cost_count: 0,
+            missing_tokens: 0,
+            missing_cost: 0,
+            pending: 0,
+        };
+        let mut legacy_costs = BTreeMap::new();
+        legacy_costs.insert("EUR".to_owned(), 13i128);
+        let legacy = Usage {
+            limits: Limits {
+                tokens: Some(50),
+                cost: Some(Charge {
+                    currency: "EUR".into(),
+                    minor: 100,
+                }),
+            },
+            tokens: Some(42),
+            costs: legacy_costs,
+            requests: 1,
+            missing_tokens: 0,
+            missing_cost: 0,
+        };
+        let summary = UsageSummary {
+            agent_os: AgentLedger {
+                totals: AgentAmount::from(&aggregate),
+                ..Default::default()
+            },
+            task_ledger: TaskLedger {
+                totals: TaskAmount::from(&legacy),
+                ..Default::default()
+            },
+            offset: 0,
+            limit: 50,
+        };
+        let json = serde_json::to_value(&summary)?;
+        let total = &json["agent_os"]["totals"];
+        assert_eq!(total["tokens"], "18000000000000000000");
+        assert_eq!(total["costs"]["USD"], "14000000000000000000");
+        assert_eq!(total["estimated_tokens_count"], 1);
+        assert_eq!(total["pending"], 0);
+        assert_eq!(total.as_object().map(|map| map.len()), Some(8));
+        let task = &json["task_ledger"]["totals"];
+        assert_eq!(task["tokens"], "42");
+        assert_eq!(task["costs"], serde_json::json!({"EUR": "13"}));
+        assert_eq!(task.as_object().map(|map| map.len()), Some(5));
+        assert!(task.get("estimated_tokens_count").is_none());
+        assert!(task.get("pending").is_none());
+        Ok(())
     }
 }

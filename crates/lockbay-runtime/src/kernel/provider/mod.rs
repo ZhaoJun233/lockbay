@@ -17,10 +17,9 @@ pub(crate) use capability::{
     CapabilityDecision, CapabilityQuery, LaunchKind, OsFamily, evaluate_capability,
 };
 pub(crate) use env_path::{
-    apply_extra_env, inject_same_package_path, is_same_package_cli_available, validate_extra_env,
+    apply_extra_env, inject_same_package_path, is_same_package_cli_available, same_package_dir,
+    validate_extra_env,
 };
 pub(crate) use launch::{
-    LaunchRequest, default_cli_model, normalized_effort, probe_version, resolve_launch_command,
-    supported_efforts, validate_model_name,
+    default_cli_model, normalized_effort, probe_version, supported_efforts, validate_model_name,
 };
-pub(crate) use win_cmd::LaunchSpec;

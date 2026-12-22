@@ -770,11 +770,11 @@ sys.exit(0)
         let Ok(val) = resp.json() else {
             return Ok(None);
         };
-        Ok((val["costs"]["USD"] == 1 && val["requests"] == 1).then_some(val))
+        Ok((val["costs"]["USD"] == "1" && val["requests"] == 1).then_some(val))
     })
     .await?;
-    assert_eq!(usage["tokens"], 20, "{usage}");
-    assert_eq!(usage["costs"]["USD"], 1, "{usage}");
+    assert_eq!(usage["tokens"], "20", "{usage}");
+    assert_eq!(usage["costs"]["USD"], "1", "{usage}");
     assert_eq!(
         usage["requests"], 1,
         "replayed result must not double-settle"
@@ -1871,5 +1871,484 @@ async fn provider_diagnostics_endpoint_is_independent_and_legacy_schema_is_froze
         .await?;
     assert_eq!(second.json()?, first);
     daemon.stop().await?;
+    Ok(())
+}
+
+async fn process_usage_for(daemon: &Daemon, pid: &str) -> Result<Value, Box<dyn Error>> {
+    let resp = daemon
+        .req(
+            "GET",
+            &format!("/api/workspaces/{}/processes/{pid}/usage", daemon.ws_id),
+            None,
+            &[],
+        )
+        .await?;
+    if resp.status != 200 {
+        return Err(format!("usage {}: {}", resp.status, resp.text).into());
+    }
+    resp.json()
+}
+
+#[tokio::test]
+async fn missing_first_turn_records_gap_and_blocks_root_relaunch() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let python = find_python()?;
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    init_repo(&repo)?;
+    let marker = tmp.path().join("count");
+    let src = write_script(
+        tmp.path(),
+        "missing_first.py",
+        r#"import pathlib,sys
+p=pathlib.Path(sys.argv[1])
+sys.stdin.readline()
+with p.open('a') as out: out.write('start\n')
+if len(p.read_text().splitlines())==1: sys.exit(1)
+"#,
+    )?;
+    let cmd = format!(
+        "{python} -u \"{}\" \"{}\"",
+        posix_path(&src),
+        posix_path(&marker)
+    );
+    let daemon = Daemon::start(&repo, &data).await?;
+    let goal = create_goal(
+        &daemon,
+        json!({
+            "title": "Missing first turn",
+            "prompt": "go",
+            "preset_id": "claude",
+            "custom_cmd": cmd,
+            "permission_mode": "auto",
+            "isolation_mode": "shared_read_write",
+            "usage_limits": {"tokens": 50}
+        }),
+    )
+    .await?;
+    let pid = goal["root_process_id"]
+        .as_str()
+        .ok_or("missing pid")?
+        .to_owned();
+    for _ in 0..50 {
+        if fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .count()
+            >= 2
+        {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let launches = fs::read_to_string(&marker)?.lines().count();
+    let usage = process_usage_for(&daemon, &pid).await?;
+    assert_eq!(usage["missing_tokens"], 1, "{usage}");
+    assert_eq!(
+        launches, 1,
+        "new root received prompt despite missing limited tokens"
+    );
+    daemon.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_second_turn_settles_gap_and_blocks_handoff() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let python = find_python()?;
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    init_repo(&repo)?;
+    let marker = tmp.path().join("count");
+    let src = write_script(
+        tmp.path(),
+        "missing_second.py",
+        r#"import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]);sys.stdin.readline()
+with p.open('a') as out: out.write('start\n')
+n=len(p.read_text().splitlines())
+if n==1: print(json.dumps({'type':'result','usage':{'total_tokens':9},'cost_minor':2}),flush=True)
+elif n==2: sys.exit(1)
+"#,
+    )?;
+    let cmd = format!(
+        "{python} -u \"{}\" \"{}\"",
+        posix_path(&src),
+        posix_path(&marker)
+    );
+    let daemon = Daemon::start(&repo, &data).await?;
+    let goal = create_goal(
+        &daemon,
+        json!({
+            "title": "Missing second turn",
+            "prompt": "go",
+            "preset_id": "claude",
+            "custom_cmd": cmd,
+            "permission_mode": "auto",
+            "isolation_mode": "shared_read_write",
+            "usage_limits": {"tokens": 50}
+        }),
+    )
+    .await?;
+    let gid = goal["goal_id"].as_str().ok_or("missing gid")?.to_owned();
+    let pid = goal["root_process_id"]
+        .as_str()
+        .ok_or("missing pid")?
+        .to_owned();
+    let _ = wait_process_state(&daemon, &gid, &pid, "WAITING_INPUT").await?;
+    let (status, text) = send_message(&daemon, &gid, "second").await?;
+    assert_eq!(status, 200, "{text}");
+    for _ in 0..50 {
+        if fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .count()
+            >= 3
+        {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let launches = fs::read_to_string(&marker)?.lines().count();
+    let usage = process_usage_for(&daemon, &pid).await?;
+    assert_eq!(
+        (
+            usage["requests"].as_i64(),
+            usage["missing_tokens"].as_i64(),
+            launches
+        ),
+        (Some(2), Some(1), 2)
+    );
+    daemon.stop().await?;
+    Ok(())
+}
+
+async fn goal_processes(daemon: &Daemon, goal_id: &str) -> Result<Vec<Value>, Box<dyn Error>> {
+    let resp = daemon
+        .req(
+            "GET",
+            &format!("/api/workspaces/{}/goals/{goal_id}/processes", daemon.ws_id),
+            None,
+            &[],
+        )
+        .await?;
+    if resp.status != 200 {
+        return Err(format!("processes {}: {}", resp.status, resp.text).into());
+    }
+    resp.json()?
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "processes not array".into())
+}
+
+#[tokio::test]
+async fn later_turn_after_crash_records_gap_and_never_relaunches() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let python = find_python()?;
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    init_repo(&repo)?;
+    let marker = tmp.path().join("count");
+    let src = write_script(
+        tmp.path(),
+        "later_turn_after_crash.py",
+        r#"import json,pathlib,sys,time
+p=pathlib.Path(sys.argv[1]); line=sys.stdin.readline()
+if not line: sys.exit(2)
+with p.open('a') as out: out.write('start\n')
+n=len(p.read_text().splitlines())
+if n==1:
+ print(json.dumps({'type':'usage','tokens':3,'cost_minor':1}),flush=True)
+ sys.exit(1)
+elif n==2: print(json.dumps({'type':'result','usage':{'total_tokens':9},'cost_minor':2}),flush=True)
+elif n==3: sys.exit(1)
+else: time.sleep(8)
+"#,
+    )?;
+    let cmd = format!(
+        "{python} -u \"{}\" \"{}\"",
+        posix_path(&src),
+        posix_path(&marker)
+    );
+    let daemon = Daemon::start(&repo, &data).await?;
+    let goal = create_goal(
+        &daemon,
+        json!({
+            "title": "Missing after crash",
+            "prompt": "go",
+            "preset_id": "claude",
+            "custom_cmd": cmd,
+            "permission_mode": "auto",
+            "isolation_mode": "shared_read_write",
+            "usage_limits": {"tokens": 50}
+        }),
+    )
+    .await?;
+    let gid = goal["goal_id"].as_str().ok_or("missing gid")?.to_owned();
+    let first = goal["root_process_id"]
+        .as_str()
+        .ok_or("missing pid")?
+        .to_owned();
+    let mut pid = String::new();
+    for _ in 0..120 {
+        let procs = goal_processes(&daemon, &gid).await?;
+        if let Some(next) = procs
+            .iter()
+            .find(|p| p["process_id"] != first && p["state"] == "WAITING_INPUT")
+        {
+            pid = next["process_id"]
+                .as_str()
+                .ok_or("missing retry pid")?
+                .to_owned();
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!pid.is_empty(), "retry never became idle");
+    let before = process_usage_for(&daemon, &pid).await?;
+    assert_eq!(before["tokens"], "9", "{before}");
+    let (status, text) = send_message(&daemon, &gid, "new user turn").await?;
+    assert_eq!(status, 200, "{text}");
+    for _ in 0..60 {
+        if fs::read_to_string(&marker)?.lines().count() >= 4 {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let launches = fs::read_to_string(&marker)?.lines().count();
+    let usage = process_usage_for(&daemon, &pid).await?;
+    assert_eq!(
+        (
+            usage["requests"].as_i64(),
+            usage["missing_tokens"].as_i64(),
+            launches
+        ),
+        (Some(2), Some(1), 3),
+        "{usage}"
+    );
+    assert_eq!(goal_processes(&daemon, &gid).await?.len(), 2);
+    daemon.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn metering_persist_failure_fails_goal_without_relaunch() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let python = find_python()?;
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    init_repo(&repo)?;
+    let marker = tmp.path().join("count");
+    let src = write_script(
+        tmp.path(),
+        "meter_write_fail.py",
+        r#"import pathlib,sys,time,sqlite3
+p=pathlib.Path(sys.argv[1]); line=sys.stdin.readline()
+if not line: sys.exit(2)
+if not p.exists():
+ repo=pathlib.Path(sys.argv[2]); db=next(repo/s/'blackboard.db' for s in ('.harness','.lockbay') if (repo/s/'blackboard.db').is_file())
+ c=sqlite3.connect(db);c.execute("CREATE TRIGGER r2_write_failure BEFORE INSERT ON process_meter_requests BEGIN SELECT RAISE(FAIL,'r2 write failure'); END;");c.commit();c.close()
+ p.write_text('insert failure armed\n');sys.exit(1)
+with p.open('a') as out: out.write('next\n')
+time.sleep(8)
+"#,
+    )?;
+    let cmd = format!(
+        "{python} -u \"{}\" \"{}\" \"{}\"",
+        posix_path(&src),
+        posix_path(&marker),
+        posix_path(&repo)
+    );
+    let daemon = Daemon::start(&repo, &data).await?;
+    let goal = create_goal(
+        &daemon,
+        json!({
+            "title": "Missing DB error",
+            "prompt": "go",
+            "preset_id": "claude",
+            "custom_cmd": cmd,
+            "permission_mode": "auto",
+            "isolation_mode": "shared_read_write",
+            "usage_limits": {"tokens": 50}
+        }),
+    )
+    .await?;
+    let gid = goal["goal_id"].as_str().ok_or("missing gid")?.to_owned();
+    let failed = wait_goal_state(&daemon, &gid, "FAILED").await?;
+    assert_eq!(failed["resume_reason"], "usage_metering_failed", "{failed}");
+    assert_eq!(failed["can_resume"], false, "{failed}");
+    sleep(Duration::from_millis(300)).await;
+    let marker_text = fs::read_to_string(&marker)?;
+    assert!(marker_text.starts_with("insert failure armed"));
+    assert_eq!(marker_text.lines().count(), 1, "{marker_text:?}");
+    assert_eq!(goal_processes(&daemon, &gid).await?.len(), 1);
+    daemon.stop().await?;
+    Ok(())
+}
+
+async fn wait_provider_session(
+    python: &str,
+    repo: &Path,
+    goal_id: &str,
+) -> Result<(), Box<dyn Error>> {
+    let db = [".harness/blackboard.db", ".lockbay/blackboard.db"]
+        .into_iter()
+        .map(|rel| repo.join(rel))
+        .find(|path| path.is_file())
+        .ok_or("board database missing")?;
+    let db_str = db.to_string_lossy().into_owned();
+    let sql = format!(
+        "SELECT COALESCE(provider_session_id,'') FROM agent_session_meta WHERE goal_id='{goal_id}'"
+    );
+    let code = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1], timeout=10)\nr=c.execute(sys.argv[2]).fetchone()\nprint('' if r is None or r[0] is None else r[0])";
+    for _ in 0..200 {
+        let out = Command::new(python)
+            .args(["-c", code, db_str.as_str(), sql.as_str()])
+            .output()?;
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "local-root" {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    Err("provider session did not appear".into())
+}
+
+#[tokio::test]
+async fn child_metering_persist_failure_fails_goal_without_relaunch() -> TestResult {
+    let _serial = SERIAL.lock().await;
+    let python = find_python()?;
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    init_repo(&repo)?;
+    let token_file = tmp.path().join("root_token.txt");
+    let root_script = write_script(
+        tmp.path(),
+        "child_fail_root.py",
+        r#"import json, os, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text(os.environ.get("LOCKBAY_PROC_TOKEN", ""), encoding="utf-8")
+sys.stdin.readline()
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "local-root"}), flush=True)
+import time
+base = pathlib.Path(__file__).parent
+with (base / 'starts').open('a') as out:
+    out.write('start\n')
+while not (base / 'end_root').exists():
+    time.sleep(.05)
+if len((base / 'starts').read_text().splitlines()) > 1:
+    time.sleep(8)
+print(json.dumps({'type': 'usage', 'tokens': 1, 'cost_minor': 1}), flush=True)
+sys.exit(1)
+"#,
+    )?;
+    let probe_script = write_script(
+        tmp.path(),
+        "child_fail_probe.py",
+        r#"import pathlib, sqlite3, sys
+sys.stdin.readline()
+base = pathlib.Path(__file__).parent
+path = next(base / 'repo' / s / 'blackboard.db' for s in ('.harness', '.lockbay') if (base / 'repo' / s / 'blackboard.db').is_file())
+c = sqlite3.connect(path)
+c.execute("CREATE TRIGGER child_fail BEFORE INSERT ON process_meter_requests BEGIN SELECT RAISE(FAIL,'child write failure'); END;")
+c.commit()
+c.close()
+(base / 'armed').write_text(str(path))
+"#,
+    )?;
+    let trusted = trusted_scripts_env(&[&root_script, &probe_script]);
+    let daemon = Daemon::start_with_env(
+        &repo,
+        &data,
+        &[("LOCKBAY_TRUSTED_CUSTOM_SCRIPTS", trusted.as_str())],
+    )
+    .await?;
+    let root_cmd = format!(
+        "{python} -u \"{}\" \"{}\"",
+        posix_path(&root_script),
+        posix_path(&token_file)
+    );
+    let goal = create_goal(
+        &daemon,
+        json!({
+            "title": "Root Session",
+            "usage_limits": {"tokens": 50},
+            "prompt": "hold",
+            "preset_id": "claude",
+            "custom_cmd": root_cmd,
+            "permission_mode": "auto",
+            "isolation_mode": "shared_read_write"
+        }),
+    )
+    .await?;
+    let gid = goal["goal_id"].as_str().ok_or("missing gid")?.to_owned();
+    let root_pid = goal["root_process_id"]
+        .as_str()
+        .ok_or("missing root pid")?
+        .to_owned();
+    wait_provider_session(&python, &repo, &gid).await?;
+    let token = fs::read_to_string(&token_file)?;
+    let headers = kernel_headers(&token);
+    let borrowed: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let probe_cmd = format!("{python} -u \"{}\"", posix_path(&probe_script));
+    let resp = raw_http(
+        "POST",
+        &format!("{}/api/kernel/processes/{root_pid}/probe", daemon.origin),
+        Some(
+            &json!({
+                "prompt": "probe",
+                "preset_id": "claude",
+                "custom_cmd": probe_cmd
+            })
+            .to_string(),
+        ),
+        &borrowed,
+    )
+    .await?;
+    assert_eq!(resp.status, 201, "{}", resp.text);
+    let child_pid = resp.json()?["process_id"]
+        .as_str()
+        .ok_or("missing child pid")?
+        .to_owned();
+    let child = wait_process_state(&daemon, &gid, &child_pid, "REAPED").await?;
+    assert!(
+        child["exit_summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("usage_metering_failed"),
+        "{child}"
+    );
+    let failed = goal_state(&daemon, &gid).await?;
+    assert_eq!(failed["state"], "FAILED", "{failed}");
+    let db = fs::read_to_string(tmp.path().join("armed"))?;
+    let drop_trigger = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('DROP TRIGGER child_fail'); c.commit()";
+    assert!(
+        Command::new(&python)
+            .args(["-c", drop_trigger, db.as_str()])
+            .status()?
+            .success()
+    );
+    fs::write(tmp.path().join("end_root"), "exit")?;
+    let starts = tmp.path().join("starts");
+    for _ in 0..60 {
+        if fs::read_to_string(&starts)?.lines().count() > 1 {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let n = fs::read_to_string(&starts)?.lines().count();
+    let final_goal = goal_state(&daemon, &gid).await?;
+    let processes = goal_processes(&daemon, &gid).await?;
+    daemon.stop().await?;
+    assert_eq!(n, 1, "root must not be relaunched");
+    assert_eq!(processes.len(), 2, "{processes:?}");
+    assert_eq!(final_goal["state"], "FAILED", "{final_goal}");
+    assert_eq!(
+        final_goal["resume_reason"], "usage_metering_failed",
+        "{final_goal}"
+    );
     Ok(())
 }

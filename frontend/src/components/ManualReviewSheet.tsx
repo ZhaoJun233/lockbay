@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { AgentOsGoal, AgentOsProcess, ReviewVerdict } from "../types/agentOs";
 import type { ProcessLog, ProcessReview, ProcessUsage } from "../types/agentOsPayloads";
+import { exactUsageCounts, formatMinor, formatTokens } from "../types/usageLedger";
 import { BorderlessSelect } from "./BorderlessSelect";
 import { VerdictViewCard } from "./ChatVerdictCard";
 import { RefreshIcon } from "./Icons";
@@ -28,10 +29,6 @@ const SHEET_TABS: ReadonlyArray<{ readonly id: ProcessSheetTab; readonly label: 
   { id: "usage", label: "用量与预算" },
 ];
 
-function formatMinorCost(currency: string, minor: number): string {
-  return `${currency} ${(minor / 100).toFixed(2)}`;
-}
-
 function UsageTabBody(props: {
   readonly usage: ProcessUsage | null;
   readonly goal: AgentOsGoal | null;
@@ -45,13 +42,14 @@ function UsageTabBody(props: {
     );
   }
   const costEntries = Object.entries(usage.costs);
+  const exact = exactUsageCounts(usage);
   return (
     <div data-process-usage-view="true" className="space-y-3 p-3.5 text-xs">
       <div className="grid grid-cols-2 gap-2.5">
         <div className="rounded-xl bg-[var(--bg-card)] p-3">
           <div className="text-3xs text-[var(--text-muted)]">累计 Token</div>
           <div className="mt-0.5 font-mono text-sm font-semibold text-[var(--text-primary)] tabular-nums">
-            {usage.tokens !== null ? usage.tokens.toLocaleString() : "未上报"}
+            {formatTokens(usage.tokens)}
           </div>
           {goal?.usage_limits.tokens && (
             <div className="mt-0.5 font-mono text-3xs text-[var(--text-muted)]">
@@ -66,6 +64,13 @@ function UsageTabBody(props: {
           </div>
           <div className="mt-0.5 font-mono text-3xs text-[var(--text-muted)]">
             缺 Token {usage.missing_tokens} · 缺费用 {usage.missing_cost}
+          </div>
+          <div className="mt-0.5 font-mono text-3xs text-[var(--text-muted)]">
+            精确 Token {exact.exact_tokens_count ?? "—"} · 估算 {usage.estimated_tokens_count}
+          </div>
+          <div className="mt-0.5 font-mono text-3xs text-[var(--text-muted)]">
+            精确费用 {exact.exact_cost_count ?? "—"} · 估算 {usage.estimated_cost_count} · 待结算{" "}
+            {usage.pending}
           </div>
         </div>
       </div>
@@ -82,7 +87,7 @@ function UsageTabBody(props: {
                 className="flex items-center justify-between font-mono text-2xs text-[var(--text-primary)] tabular-nums"
               >
                 <span>{currency}</span>
-                <span>{formatMinorCost(currency, minor)}</span>
+                <span>{formatMinor(currency, minor)}</span>
               </li>
             ))}
           </ul>

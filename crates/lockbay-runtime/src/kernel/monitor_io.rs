@@ -1,24 +1,76 @@
-pub(super) use super::transcript::monitor_emit::{
-    emit_items, finish_delta, flush_delta, tick_delta,
-};
+#[cfg(test)]
+pub(super) use super::exec_output::OutputPipeline;
+pub(super) use super::transcript::monitor_emit::{finish_delta, tick_delta};
 use super::{
-    budget_tracker::{
-        UsageStatus, flush_pending_usage, goal_exhausted_with_pending, ingest_stdout_usage,
-    },
-    budget_tree::cascade_kill_goal,
-    input_queue::StartupGate,
-    process_log::{ProcessLogBinding, ProcessLogStore},
-    redaction::{self, DeltaRedactor, StreamRedactor},
-    service::KernelInner,
-    transcript::{DeltaBuffer, DeltaConfig, FlushReason, TranscriptFormat},
+    budget_tracker::flush_pending_usage, input_queue::StartupGate, process_log::ProcessLogStore,
+    service::KernelInner, transcript::ParsedItem,
 };
 use crate::manual::Terminals;
-use lockbay_core::{GoalId, ProcessId};
+use lockbay_core::{GoalId, ProcessId, TranscriptKind};
+use serde_json::{Value, json};
 use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
 };
+
+type CaptureLockMap = HashMap<(PathBuf, GoalId), Arc<Mutex<()>>>;
+static CAPTURE_LOCKS: LazyLock<Mutex<CaptureLockMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) struct CaptureAuthority {
+    pub(super) db: PathBuf,
+    pub(super) goal_id: GoalId,
+    pub(super) process_id: ProcessId,
+    pub(super) generation: u32,
+    pub(super) exec_seq: u64,
+    pub(super) live: Arc<Mutex<super::exec_handle::LiveRoot>>,
+}
+
+thread_local! {
+    static CAPTURE_AUTHORITY: RefCell<Option<CaptureAuthority>> = const { RefCell::new(None) };
+}
+
+pub(super) struct RootCaptureRequest<'a> {
+    pub db: &'a Path,
+    pub goal_id: &'a GoalId,
+    pub process_id: &'a ProcessId,
+    pub generation: u32,
+    pub exec_seq: u64,
+}
+
+pub(super) fn clear_root_capture_authority() {
+    CAPTURE_AUTHORITY.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+pub(super) fn arm_root_capture(
+    request: RootCaptureRequest<'_>,
+    live: Arc<Mutex<super::exec_handle::LiveRoot>>,
+) {
+    CAPTURE_AUTHORITY.with(|slot| {
+        *slot.borrow_mut() = Some(CaptureAuthority {
+            db: request.db.to_path_buf(),
+            goal_id: request.goal_id.clone(),
+            process_id: request.process_id.clone(),
+            generation: request.generation,
+            exec_seq: request.exec_seq,
+            live,
+        });
+    });
+}
+
+pub(super) fn take_capture_authority() -> Option<CaptureAuthority> {
+    CAPTURE_AUTHORITY.with(|slot| slot.borrow_mut().take())
+}
+
+pub(super) fn capture_lock(db: &Path, goal_id: &GoalId) -> Arc<Mutex<()>> {
+    let key = (db.to_path_buf(), goal_id.clone());
+    let mut locks = CAPTURE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
 
 pub(super) enum LineControl {
     Continue,
@@ -35,16 +87,69 @@ pub(super) struct OutputContext {
     pub context_threshold_pct: u8,
     pub workspace_id: String,
     pub process_log: Option<ProcessLogStore>,
-    pub root_exec: Option<(u64, StartupGate)>,
+    pub root_exec: Option<(u32, u64, StartupGate)>,
 }
 
 impl OutputContext {
     pub(super) fn is_current_root(&self, inner: &KernelInner) -> bool {
-        let Some((seq, gate)) = &self.root_exec else {
+        clear_root_capture_authority();
+        let Some((generation, seq, gate)) = &self.root_exec else {
+            return false;
+        };
+        if !gate.wait()
+            || !super::exec_handle::is_current_exec(
+                inner,
+                &self.goal_id,
+                &self.proc_id,
+                *generation,
+                *seq,
+            )
+        {
+            return false;
+        }
+        let live = inner
+            .roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.goal_id)
+            .cloned();
+        let Some(live) = live else {
+            return false;
+        };
+        let running = live.lock().is_ok_and(|state| {
+            state.process_id == self.proc_id
+                && state.generation == *generation
+                && state.exec_seq == *seq
+                && state.state == super::exec_handle::RootState::Running
+        });
+        if !running {
+            return false;
+        }
+        arm_root_capture(
+            RootCaptureRequest {
+                db: &self.db_path,
+                goal_id: &self.goal_id,
+                process_id: &self.proc_id,
+                generation: *generation,
+                exec_seq: *seq,
+            },
+            live,
+        );
+        true
+    }
+
+    fn root_exec_is_current(&self, inner: &KernelInner) -> bool {
+        let Some((generation, seq, gate)) = &self.root_exec else {
             return false;
         };
         gate.wait()
-            && super::exec_handle::is_current_exec(inner, &self.goal_id, &self.proc_id, *seq)
+            && super::exec_handle::is_current_exec(
+                inner,
+                &self.goal_id,
+                &self.proc_id,
+                *generation,
+                *seq,
+            )
     }
 
     pub(super) fn push_terminal(&self, safe_line: &str) {
@@ -52,28 +157,8 @@ impl OutputContext {
         if trimmed.is_empty() {
             return;
         }
-        self.append_process_log(trimmed);
         self.terminals
             .push_process_output(self.proc_id.as_safe_id(), format!("{trimmed}\r\n"));
-    }
-
-    fn append_process_log(&self, trimmed: &str) {
-        let Some(store) = &self.process_log else {
-            return;
-        };
-        let binding = ProcessLogBinding::parse(
-            &self.workspace_id,
-            self.goal_id.as_str(),
-            self.proc_id.as_str(),
-        );
-        match binding {
-            Ok(binding) => {
-                if let Err(err) = store.append(&binding, &self.db_path, &format!("{trimmed}\r\n")) {
-                    tracing::debug!(error = %err, "process log append skipped");
-                }
-            }
-            Err(err) => tracing::debug!(error = %err, "process log binding rejected"),
-        }
     }
 }
 
@@ -82,158 +167,181 @@ pub(super) fn flush_process_usage(inner: &Arc<KernelInner>, ctx: &OutputContext)
         tracing::error!(%error, "usage flush failed");
         return;
     }
-    if ctx.is_current_root(inner)
+    if ctx.root_exec_is_current(inner)
         && let Err(error) = super::session_meta::refresh_confirmed_seq(&ctx.db_path, &ctx.goal_id)
     {
         tracing::error!(%error, "confirmed_seq refresh failed");
     }
 }
 
-pub(super) struct OutputPipeline {
-    format: TranscriptFormat,
-    redactor: StreamRedactor,
-    pub(super) delta: DeltaRedactor,
-    terminal_delta: DeltaRedactor,
-    pub(super) transcript_delta: DeltaBuffer,
-    exec_id: String,
-    started: Instant,
+fn context_pct(value: &Value) -> Option<u8> {
+    let pct = value
+        .get("context_pct")
+        .or_else(|| value.get("context_usage_pct"))
+        .or_else(|| value.pointer("/usage/context_pct"))
+        .and_then(Value::as_u64)?;
+    u8::try_from(pct.min(100)).ok()
 }
 
-impl OutputPipeline {
-    pub(super) fn new(preset_id: &str) -> Self {
-        let exec_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
-        Self {
-            format: TranscriptFormat::from_preset(preset_id),
-            redactor: StreamRedactor::new(),
-            delta: DeltaRedactor::new(),
-            terminal_delta: DeltaRedactor::new(),
-            transcript_delta: DeltaBuffer::new(DeltaConfig::default()),
-            exec_id,
-            started: Instant::now(),
-        }
-    }
-
-    pub(super) fn now_ms(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
-    pub(super) fn exec_id(&self) -> &str {
-        &self.exec_id
-    }
-
-    pub(super) fn wait_timeout(&self) -> Duration {
-        let now = self.now_ms();
-        let window = self.transcript_delta.window_ms().max(1);
-        match self.transcript_delta.pending_deadline_ms() {
-            Some(deadline) => Duration::from_millis(deadline.saturating_sub(now).max(1)),
-            None => Duration::from_millis(window),
-        }
-    }
-
-    pub(super) fn push_line(&mut self, raw_line: &str) -> String {
-        redaction::project_stdout_lines(&self.redactor.push(raw_line))
-    }
-
-    pub(super) fn terminal_safe(&mut self, safe_line: &str) -> String {
-        let mut out = String::with_capacity(safe_line.len());
-        for segment in safe_line.split_inclusive('\n') {
-            let (line, newline) = match segment.strip_suffix('\n') {
-                Some(line) => (line, "\n"),
-                None => (segment, ""),
-            };
-            let trimmed = line.trim();
-            if trimmed.starts_with('{')
-                && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(trimmed)
-                && value.is_object()
-            {
-                // Only text-like leaves participate in cross-delta credential state.
-                self.terminal_delta.sanitize_json_text_keys(&mut value);
-                out.push_str(&value.to_string());
-                out.push_str(newline);
-                continue;
-            }
-            out.push_str(&redaction::redact_text(line));
-            out.push_str(newline);
-        }
-        out
-    }
-
-    pub(super) fn finish_with_raw(&mut self) -> (String, String) {
-        let raw = self.redactor.finish_raw();
-        let safe = redaction::project_stdout_lines(&redaction::redact_text(&raw));
-        (safe, raw)
-    }
-}
-
-/// Consume one already-redacted stdout chunk: usage, transcript parsing and threshold detection.
-pub(super) fn consume_safe_line(
-    inner: &Arc<KernelInner>,
-    ctx: &OutputContext,
-    pipeline: &mut OutputPipeline,
-    raw_line: &str,
-    safe_line: &str,
-) -> LineControl {
-    if ctx.is_current_root(inner) {
-        super::session_meta::capture_provider_session(&ctx.db_path, &ctx.goal_id, raw_line);
-    }
-    let ingested = match ingest_usage_lines(ctx, pipeline.exec_id(), raw_line) {
-        Ok(status) => status,
-        Err(error) => {
-            tracing::error!(%error, "usage ingest failed; stopping process");
-            return LineControl::Stop;
-        }
-    };
-    if ingested == UsageStatus::Applied {
-        let exhausted = match goal_exhausted_with_pending(&ctx.db_path, &ctx.goal_id, &ctx.proc_id)
-        {
-            Ok(exhausted) => exhausted,
-            Err(error) => {
-                tracing::error!(%error,"usage read failed; stopping process");
-                return LineControl::Stop;
-            }
+pub(super) fn display_item(kind: TranscriptKind, text: &str) -> ParsedItem {
+    if matches!(
+        kind,
+        TranscriptKind::Status
+            | TranscriptKind::ToolCall
+            | TranscriptKind::ToolResult
+            | TranscriptKind::Diff
+    ) && let Ok(value) = serde_json::from_str::<Value>(text)
+        && value.is_object()
+    {
+        return ParsedItem {
+            kind,
+            payload_json: text.to_owned(),
+            context_pct: context_pct(&value),
         };
-        if exhausted {
-            let _ = flush_delta(inner, ctx, pipeline, FlushReason::AbnormalExit);
-            if let Err(error) = cascade_kill_goal(
-                inner,
-                &ctx.repo_root,
-                &ctx.goal_id,
-                "Goal usage budget exhausted",
-            ) {
-                tracing::error!(%error, "budget cascade failed");
-            }
-            return LineControl::Stop;
-        }
     }
-    if safe_line.is_empty() {
-        return LineControl::Continue;
-    }
-    let mut hit_threshold = false;
-    let format = pipeline.format;
-    let now = pipeline.now_ms();
-    let items = pipeline.transcript_delta.push_line(format, safe_line, now);
-    emit_items(inner, ctx, pipeline, items, &mut hit_threshold);
-    if hit_threshold {
-        LineControl::Handoff
-    } else {
-        LineControl::Continue
+    ParsedItem {
+        kind,
+        payload_json: json!({ "text": text }).to_string(),
+        context_pct: None,
     }
 }
 
-fn ingest_usage_lines(
-    ctx: &OutputContext,
-    exec_id: &str,
-    raw_line: &str,
-) -> Result<UsageStatus, lockbay_store::BoardError> {
-    let mut status = UsageStatus::NoUsage;
-    for line in raw_line.lines() {
-        match ingest_stdout_usage(&ctx.db_path, &ctx.goal_id, &ctx.proc_id, exec_id, line)? {
-            UsageStatus::Applied => status = UsageStatus::Applied,
-            UsageStatus::Duplicate if status == UsageStatus::NoUsage => {
-                status = UsageStatus::Duplicate;
-            }
-            _ => {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::{
+        child_proc::ExecClock,
+        exec_handle::{LiveRoot, RootState},
+        paths::PathScope,
+        policy_gate::{PolicyContext, PolicyGate},
+        root_guard::RootConfig,
+        service::AgentOsKernel,
+    };
+    use lockbay_core::{CapMask, IsolationMode, PermissionMode, ProcessKind};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    use tempfile::tempdir;
+
+    fn config(repo: &std::path::Path, goal_id: &GoalId) -> RootConfig {
+        let gate = PolicyGate::new(PolicyContext {
+            kind: ProcessKind::Root,
+            cap_mask: CapMask::for_kind(ProcessKind::Root),
+            permission_mode: PermissionMode::Auto,
+            isolation_mode: IsolationMode::SharedReadWrite,
+            scope: PathScope::new(repo, vec![]).unwrap_or_else(|e| panic!("{e}")),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        RootConfig {
+            workspace_id: "ws-0123456789ab".into(),
+            repo_root: repo.to_path_buf(),
+            db_path: repo.join("board.db"),
+            goal_id: goal_id.clone(),
+            prompt: "p".into(),
+            preset_id: "claude".into(),
+            model_name: None,
+            reasoning_effort: None,
+            custom_cmd: None,
+            isolation_mode: IsolationMode::SharedReadWrite,
+            permission_mode: PermissionMode::Auto,
+            skills_index_path: repo.join("skills.json"),
+            max_turns: 4,
+            context_threshold_pct: 80,
+            terminals: Default::default(),
+            policy_gate: gate,
+            max_exec_ms: None,
         }
     }
-    Ok(status)
+
+    #[test]
+    fn session_capture_requires_active_running_root_only() {
+        let temp = tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let repo = temp.path();
+        let kernel = AgentOsKernel::new(repo.join("data"), 0, None);
+        let goal_id: GoalId = "goal-monitor01".parse().unwrap_or_else(|e| panic!("{e}"));
+        let proc_id: ProcessId = "proc-monitor01".parse().unwrap_or_else(|e| panic!("{e}"));
+        let live = LiveRoot {
+            process_id: proc_id.clone(),
+            generation: 2,
+            turns: 1,
+            config: config(repo, &goal_id),
+            cancel: Arc::new(AtomicBool::new(false)),
+            clock: ExecClock::start_running(),
+            stdin: None,
+            state: RootState::Running,
+            exec_seq: 7,
+            cwd: repo.to_path_buf(),
+            single_turn: false,
+            launcher: None,
+            on_running: None,
+            exec: None,
+        };
+        let live = Arc::new(Mutex::new(live));
+        kernel
+            .inner
+            .roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(goal_id.clone(), Arc::clone(&live));
+        let gate = StartupGate::new();
+        gate.commit();
+        let ctx = OutputContext {
+            db_path: repo.join("board.db"),
+            goal_id: goal_id.clone(),
+            proc_id: proc_id.clone(),
+            repo_root: repo.to_path_buf(),
+            terminals: Default::default(),
+            context_threshold_pct: 80,
+            workspace_id: "ws-0123456789ab".into(),
+            process_log: None,
+            root_exec: Some((2, 7, gate)),
+        };
+        assert!(ctx.is_current_root(&kernel.inner));
+        {
+            let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+            live.state = RootState::IdleForTurn;
+        }
+        assert!(!ctx.is_current_root(&kernel.inner));
+        {
+            let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+            live.state = RootState::Draining;
+        }
+        assert!(!ctx.is_current_root(&kernel.inner));
+        {
+            let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+            live.state = RootState::Running;
+        }
+        let mut wrong_gen = ctx.root_exec.clone();
+        if let Some((generation, _, _)) = wrong_gen.as_mut() {
+            *generation = 1;
+        }
+        let mut alt = OutputContext {
+            db_path: ctx.db_path.clone(),
+            goal_id: goal_id.clone(),
+            proc_id: proc_id.clone(),
+            repo_root: repo.to_path_buf(),
+            terminals: Default::default(),
+            context_threshold_pct: 80,
+            workspace_id: "ws-0123456789ab".into(),
+            process_log: None,
+            root_exec: wrong_gen,
+        };
+        assert!(!alt.is_current_root(&kernel.inner));
+        let gate2 = StartupGate::new();
+        gate2.commit();
+        alt.root_exec = Some((2, 8, gate2));
+        assert!(!alt.is_current_root(&kernel.inner));
+        alt.root_exec = None;
+        assert!(!alt.is_current_root(&kernel.inner));
+        let child_ctx = OutputContext {
+            db_path: ctx.db_path.clone(),
+            goal_id,
+            proc_id: "proc-child01".parse().unwrap_or_else(|e| panic!("{e}")),
+            repo_root: repo.to_path_buf(),
+            terminals: Default::default(),
+            context_threshold_pct: 80,
+            workspace_id: "ws-0123456789ab".into(),
+            process_log: None,
+            root_exec: None,
+        };
+        assert!(!child_ctx.is_current_root(&kernel.inner));
+    }
 }
