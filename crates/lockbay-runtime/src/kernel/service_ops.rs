@@ -1,9 +1,6 @@
 use super::{
-    budget_children::retain_reaped_worktree,
-    budget_tracker::flush_usage_state,
     rpc_wire::{
-        KernelNotice, ProcessLogView, ProcessReviewView, ProcessUsageView, ReapRequest,
-        TranscriptEventView,
+        ProcessLogView, ProcessReviewView, ProcessUsageView, ReapRequest, TranscriptEventView,
     },
     service::AgentOsKernel,
     token::ProcessTokenRegistry,
@@ -16,8 +13,7 @@ use crate::{
     skills::{SkillDocument, SkillIndex, SkillRegistry},
     tasks::{logs::db_path, map_board_err},
 };
-use lockbay_core::{GoalId, ProcessId, ProcessState};
-use lockbay_store::ProcessStatePatch;
+use lockbay_core::{GoalId, ProcessId};
 use std::{path::Path, sync::Arc};
 use tokio::sync::broadcast;
 
@@ -113,100 +109,7 @@ impl AgentOsKernel {
         process_id: &ProcessId,
         req: ReapRequest,
     ) -> Result<ProcessView> {
-        let db = db_path(repo_root)?;
-        let mut board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
-        let existing = board
-            .get_process(process_id)
-            .map_err(map_board_err)?
-            .ok_or_else(|| E::Missing(format!("Process not found: {process_id}")))?;
-        if let Some(child_arc) = self.inner.children.remove(process_id) {
-            let mut c = child_arc.lock().unwrap_or_else(|e| e.into_inner());
-            self.inner
-                .budgets
-                .add_retired_ms(&existing.goal_id, c.clock.elapsed_ms());
-            c.kill_tree();
-        }
-        let live_opt = {
-            let candidate = self
-                .inner
-                .roots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&existing.goal_id)
-                .cloned();
-            match candidate {
-                Some(arc) if arc.lock().ok().is_some_and(|l| l.process_id == *process_id) => {
-                    let mut roots = self.inner.roots.lock().unwrap_or_else(|e| e.into_inner());
-                    match roots.get(&existing.goal_id) {
-                        Some(cur) if Arc::ptr_eq(cur, &arc) => roots.remove(&existing.goal_id),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
-        };
-        if let Some(arc) = live_opt {
-            let mut r = arc.lock().unwrap_or_else(|e| e.into_inner());
-            self.inner
-                .budgets
-                .add_retired_ms(&existing.goal_id, r.clock.elapsed_ms());
-            r.kill_tree();
-            let terminals = r.config.terminals.clone();
-            drop(r);
-            terminals.mark_process_channel_ended(process_id.as_safe_id());
-        }
-        self.inner.tokens.revoke_process(process_id);
-        self.inner.coord.forget_process(process_id);
-        flush_usage_state(&db, &existing.goal_id, process_id)?;
-        board.cancel_open_asks(process_id).map_err(map_board_err)?;
-        self.inner.children.notify_changed();
-
-        if existing.state == ProcessState::Reaped {
-            return Ok(ProcessView::from(existing));
-        }
-        if existing.state.is_live() {
-            let terminal = if req.failed {
-                ProcessState::Failed
-            } else {
-                ProcessState::Completed
-            };
-            let _ = board.update_process_state(
-                process_id,
-                &ProcessStatePatch {
-                    next_state: terminal,
-                    worktree_path: None,
-                    snapshot_commit: None,
-                    exit_summary: req
-                        .exit_summary
-                        .map(|s| super::redaction::redact_text(&s))
-                        .or_else(|| Some("Reaped via kernel".into())),
-                },
-            );
-        }
-        let reaped = board
-            .update_process_state(
-                process_id,
-                &ProcessStatePatch {
-                    next_state: ProcessState::Reaped,
-                    worktree_path: None,
-                    snapshot_commit: None,
-                    exit_summary: None,
-                },
-            )
-            .map_err(map_board_err)?;
-        let ws = board
-            .get_goal(&existing.goal_id)
-            .ok()
-            .flatten()
-            .map(|g| g.workspace_id)
-            .unwrap_or_default();
-        retain_reaped_worktree(&board, &ws, process_id, existing.state, "reaped_via_kernel")?;
-        let view = ProcessView::from(reaped);
-        self.inner.emit(KernelNotice::ProcessReaped {
-            workspace_id: ws,
-            payload: view.clone(),
-        });
-        Ok(view)
+        super::control_events::reap_process(self, repo_root, process_id, req)
     }
 
     pub fn shutdown(&self) {
@@ -251,6 +154,7 @@ impl AgentOsKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lockbay_core::ProcessState;
     use lockbay_store::Blackboard;
 
     #[test]

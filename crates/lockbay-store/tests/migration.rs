@@ -27,10 +27,10 @@ fn concurrent_first_open_and_unversioned_full_database() -> Test {
         Ok(())
     })?;
     let db = Connection::open(&path)?;
-    assert_eq!(version(&db)?, 3);
+    assert_eq!(version(&db)?, 4);
     db.execute_batch("pragma user_version=0; insert into tasks(task_id,title,prompt,created_at,updated_at) values('legacy','x','y','now','now')")?;
     assert!(Blackboard::new(&path)?.get("legacy")?.is_some());
-    assert_eq!(version(&db)?, 3);
+    assert_eq!(version(&db)?, 4);
     Ok(())
 }
 #[test]
@@ -77,7 +77,7 @@ fn wal_busy_retries_are_bounded() -> Test {
     );
     db.execute_batch("rollback")?;
     drop(Blackboard::new(&path)?);
-    assert_eq!(version(&db)?, 3);
+    assert_eq!(version(&db)?, 4);
     Ok(())
 }
 
@@ -422,7 +422,7 @@ fn fresh_v2_schema_enforces_precision_and_settled_invariants() -> Test {
     let mut board = Blackboard::new(&path)?;
     seed_goal_process(&mut board, "goal-v1", "proc-v1")?;
     let conn = Connection::open(&path)?;
-    assert_eq!(version(&conn)?, 3);
+    assert_eq!(version(&conn)?, 4);
     let columns = meter_columns(&path)?;
     assert_eq!(
         columns,
@@ -495,7 +495,7 @@ fn legacy_tasks_missing_four_columns_upgrades_to_v2() -> Test {
         )?;
     }
     let board = Blackboard::new(&path)?;
-    assert_eq!(version(&Connection::open(&path)?)?, 3);
+    assert_eq!(version(&Connection::open(&path)?)?, 4);
     assert_eq!(
         board.get("legacy")?.map(|task| task.task_id),
         Some("legacy".into())
@@ -539,7 +539,7 @@ fn v1_to_v2_backfills_precision_pending_and_preserves_readings() -> Test {
     )?;
     let board = Blackboard::new(&path)?;
     let conn = Connection::open(&path)?;
-    assert_eq!(version(&conn)?, 3);
+    assert_eq!(version(&conn)?, 4);
     for (request_id, tokens_precision, cost_precision, settled) in [
         ("exact-both", "exact", "exact", 1_i64),
         ("tokens-only", "exact", "missing", 1),
@@ -582,7 +582,7 @@ fn v1_to_v2_backfills_precision_pending_and_preserves_readings() -> Test {
 }
 
 #[test]
-fn future_v4_version_is_rejected_without_wal_or_rewrite() -> Test {
+fn future_v5_version_is_rejected_without_wal_or_rewrite() -> Test {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("future.db");
     drop(Blackboard::new(&path)?);
@@ -591,7 +591,7 @@ fn future_v4_version_is_rejected_without_wal_or_rewrite() -> Test {
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
         assert_eq!(mode, "delete");
-        conn.pragma_update(None, "user_version", 4)?;
+        conn.pragma_update(None, "user_version", 5)?;
     }
     let before = std::fs::read(&path)?;
     assert!(Blackboard::read_snapshot(&path).is_err());
@@ -612,7 +612,7 @@ fn future_v4_version_is_rejected_without_wal_or_rewrite() -> Test {
     let conn = Connection::open(&path)?;
     let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
     assert_eq!(mode, "delete");
-    assert_eq!(version(&conn)?, 4);
+    assert_eq!(version(&conn)?, 5);
     Ok(())
 }
 
@@ -681,7 +681,7 @@ fn v1_collision_preserves_unrelated_tables_during_upgrade() -> Test {
     }
     let board = Blackboard::new(&path)?;
     let conn = Connection::open(&path)?;
-    assert_eq!(version(&conn)?, 3);
+    assert_eq!(version(&conn)?, 4);
     let preserved: String =
         conn.query_row("SELECT label FROM process_meter_requests_v1;", [], |r| {
             r.get(0)
@@ -1215,7 +1215,9 @@ fn downgrade_v3_to_v2(path: &std::path::Path) -> Test {
          CREATE INDEX idx_processes_goal ON processes(goal_id, depth, created_at); \
          CREATE INDEX idx_processes_parent ON processes(parent_id); \
          DROP TABLE worktree_records; \
-         DROP TABLE process_execs;",
+         DROP TABLE process_execs; \
+         DROP TABLE workspace_events; \
+         DROP TABLE workspace_event_heads;",
     )?;
     conn.pragma_update(None, "user_version", 2)?;
     Ok(())
@@ -1328,7 +1330,7 @@ fn v2_to_v3_upgrade_preserves_all_data_and_meter_table() -> Test {
     }
     let board = Blackboard::new(&path)?;
     let conn = Connection::open(&path)?;
-    assert_eq!(version(&conn)?, 3);
+    assert_eq!(version(&conn)?, 4);
     let active: i64 = conn.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('processes') WHERE name='active_exec_seq';",
         [],
@@ -1796,5 +1798,309 @@ fn opened_v3_connection_rejects_missing_v3_tables() -> Test {
             )
             .is_err()
     );
+    Ok(())
+}
+
+fn downgrade_v4_to_v3(path: &std::path::Path) -> Test {
+    let conn = Connection::open(path)?;
+    conn.execute_batch("DROP TABLE workspace_events; DROP TABLE workspace_event_heads;")?;
+    conn.pragma_update(None, "user_version", 3)?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+    assert_eq!(mode, "delete");
+    Ok(())
+}
+
+fn make_cold_v3_db(path: &std::path::Path) -> Test {
+    let mut board = Blackboard::new(path)?;
+    seed_goal_process(&mut board, "goal-v1", "proc-v1")?;
+    drop(board);
+    downgrade_v4_to_v3(path)?;
+    Ok(())
+}
+
+fn tamper_v4_table(
+    path: &std::path::Path,
+    table: &str,
+    tamper: impl FnOnce(&str) -> String,
+) -> Test {
+    let conn = Connection::open(path)?;
+    let ddl: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND lower(name)=lower(?1);",
+        [table],
+        |row| row.get(0),
+    )?;
+    let changed = tamper(&ddl);
+    assert_ne!(changed, ddl, "tamper must alter DDL for {table}");
+    conn.execute_batch(&format!("DROP TABLE {table};"))?;
+    conn.execute_batch(&changed)?;
+    Ok(())
+}
+
+#[test]
+fn fresh_v4_schema_strict_without_rowid_and_v3_upgrade_preserves_data() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v4.db");
+    let mut board = Blackboard::new(&path)?;
+    seed_goal_process(&mut board, "goal-v1", "proc-v1")?;
+    drop(board);
+    {
+        let conn = Connection::open(&path)?;
+        assert_eq!(version(&conn)?, 4);
+        let heads: (String, i64, i64) = conn.query_row(
+            "SELECT type, wr, strict FROM pragma_table_list('workspace_event_heads') \
+             WHERE schema = 'main';",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(heads, ("table".to_string(), 0, 1));
+        let events: (String, i64, i64) = conn.query_row(
+            "SELECT type, wr, strict FROM pragma_table_list('workspace_events') \
+             WHERE schema = 'main';",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(events, ("table".to_string(), 1, 1));
+    }
+    downgrade_v4_to_v3(&path)?;
+    {
+        let conn = Connection::open(&path)?;
+        assert_eq!(version(&conn)?, 3);
+        let v4_tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' \
+             AND lower(name) IN ('workspace_event_heads','workspace_events');",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(v4_tables, 0);
+        let snapshot = Blackboard::read_snapshot(&path)?;
+        assert_eq!(snapshot.list_goals(Some("ws-1"))?.len(), 1);
+    }
+    let board = Blackboard::new(&path)?;
+    {
+        let conn = Connection::open(&path)?;
+        assert_eq!(version(&conn)?, 4);
+        let v4_tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' \
+             AND lower(name) IN ('workspace_event_heads','workspace_events');",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(v4_tables, 2);
+    }
+    assert_eq!(board.list_goals(Some("ws-1"))?.len(), 1);
+    let head = board.ensure_workspace_event_head("ws-1")?;
+    assert_eq!((head.high_seq, head.pruned_through), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn cold_v3_snapshots_project_v4_tables_without_rewrite() -> Test {
+    use lockbay_core::{NewWorkspaceEvent, WorkspaceEventKind};
+    use lockbay_store::{EventPrunePolicy, WorkspaceEventPage};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cold-v3.db");
+    make_cold_v3_db(&path)?;
+    let before = std::fs::read(&path)?;
+    let names_before: Vec<String> = std::fs::read_dir(dir.path())?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, std::io::Error>>()?;
+    assert_eq!(names_before, vec!["cold-v3.db"]);
+    {
+        let mut snapshot = Blackboard::read_snapshot(&path)?;
+        assert_eq!(snapshot.list_goals(Some("ws-1"))?.len(), 1);
+        let data = snapshot.read_workspace_agent_os_snapshot("ws-1")?;
+        assert_eq!(data.head.high_seq, 0);
+        assert_eq!(data.goals.len(), 1);
+        assert!(matches!(
+            snapshot.read_workspace_events_page("ws-1", None, None, 10)?,
+            WorkspaceEventPage::ResyncRequired { .. }
+        ));
+        assert!(
+            snapshot
+                .append_workspace_event(&NewWorkspaceEvent {
+                    workspace_id: "ws-1".into(),
+                    kind: WorkspaceEventKind::GoalUpdated,
+                    payload_version: 1,
+                    payload_json: "{}".into(),
+                    created_at_ms: 1,
+                })
+                .is_err()
+        );
+        assert!(snapshot.ensure_workspace_event_head("ws-1").is_err());
+        assert!(
+            snapshot
+                .prune_workspace_events("ws-1", &EventPrunePolicy::default(), 1)
+                .is_err()
+        );
+    }
+    let names_after: Vec<String> = std::fs::read_dir(dir.path())?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, std::io::Error>>()?;
+    assert_eq!(names_after, names_before);
+    assert_eq!(std::fs::read(&path)?, before);
+    assert_eq!(version(&Connection::open(&path)?)?, 3);
+    Ok(())
+}
+
+#[test]
+fn v4_schema_rejects_tamper_relaxation_views_and_column_drift() -> Test {
+    type Tamper = fn(&str) -> String;
+    let events_tampers: Vec<(&str, Tamper)> = vec![
+        ("we_without_rowid", |d| d.replace(", WITHOUT ROWID", "")),
+        ("we_strict", |d| {
+            d.replace("STRICT, WITHOUT ROWID", "WITHOUT ROWID")
+        }),
+        ("we_seq_relax", |d| d.replace("seq >= 1", "seq >= 0")),
+        ("we_kind_relax", |d| {
+            d.replace("'review_completed'", "'review_completed','bogus'")
+        }),
+        ("we_kind_case", |d| {
+            d.replace("'goal_updated'", "'GOAL_UPDATED'")
+        }),
+        ("we_version_relax", |d| {
+            d.replace("payload_version >= 1", "payload_version >= 0")
+        }),
+        ("we_created_relax", |d| {
+            d.replace("created_at_ms >= 0", "created_at_ms >= -1")
+        }),
+        ("we_pk_changed", |d| {
+            d.replace(
+                "PRIMARY KEY(workspace_id, seq)",
+                "PRIMARY KEY(workspace_id)",
+            )
+        }),
+        ("we_payload_null", |d| {
+            d.replace("payload_json    TEXT NOT NULL", "payload_json    TEXT")
+        }),
+    ];
+    for (name, tamper) in events_tampers {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        tamper_v4_table(&path, "workspace_events", tamper)?;
+        assert!(Blackboard::read_snapshot(&path).is_err(), "{name} reader");
+        assert!(Blackboard::new(&path).is_err(), "{name} writer");
+    }
+    let heads_tampers: Vec<(&str, Tamper)> = vec![
+        ("wh_strict", |d| d.replace(") STRICT", ")")),
+        ("wh_high_relax", |d| {
+            d.replace("high_seq >= 0", "high_seq >= -1")
+        }),
+        ("wh_prune_relax", |d| {
+            d.replace(
+                "pruned_through >= 0 AND pruned_through <= high_seq",
+                "pruned_through >= 0",
+            )
+        }),
+        ("wh_epoch_null", |d| {
+            d.replace("epoch          TEXT NOT NULL", "epoch          TEXT")
+        }),
+        ("wh_pk_removed", |d| {
+            d.replace("workspace_id   TEXT PRIMARY KEY", "workspace_id   TEXT")
+        }),
+    ];
+    for (name, tamper) in heads_tampers {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        tamper_v4_table(&path, "workspace_event_heads", tamper)?;
+        assert!(Blackboard::read_snapshot(&path).is_err(), "{name} reader");
+        assert!(Blackboard::new(&path).is_err(), "{name} writer");
+    }
+    let shaped = [
+        (
+            "we_view",
+            "ALTER TABLE workspace_events RENAME TO we_src; \
+             CREATE VIEW workspace_events AS SELECT * FROM we_src;",
+        ),
+        (
+            "wh_view",
+            "ALTER TABLE workspace_event_heads RENAME TO wh_src; \
+             CREATE VIEW workspace_event_heads AS SELECT * FROM wh_src;",
+        ),
+        (
+            "we_column",
+            "ALTER TABLE workspace_events RENAME COLUMN payload_json TO payload;",
+        ),
+        (
+            "wh_column",
+            "ALTER TABLE workspace_event_heads RENAME COLUMN epoch TO epoch_id;",
+        ),
+    ];
+    for (name, sql) in shaped {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        Connection::open(&path)?.execute_batch(sql)?;
+        assert!(Blackboard::read_snapshot(&path).is_err(), "{name} reader");
+        assert!(Blackboard::new(&path).is_err(), "{name} writer");
+    }
+    Ok(())
+}
+
+#[test]
+fn v4_equivalent_ddl_case_grouping_and_comments_are_accepted() -> Test {
+    type Tamper = fn(&str) -> String;
+    let events_variants: Vec<(&str, Tamper)> = vec![
+        ("we_upper_table", |d| {
+            d.replace(
+                "CREATE TABLE workspace_events",
+                "CREATE TABLE WORKSPACE_EVENTS",
+            )
+        }),
+        ("we_upper_columns", |d| {
+            d.replace("seq", "SEQ")
+                .replace("payload_json", "PAYLOAD_JSON")
+        }),
+        ("we_nested_check", |d| {
+            d.replace("CHECK(seq >= 1)", "CHECK((((seq >= 1))))")
+                .replace("CHECK(created_at_ms >= 0)", "CHECK(((created_at_ms >= 0)))")
+        }),
+        ("we_keywords_comments", |d| {
+            d.replace("CHECK(", "cHeCk( /* allowed */ ")
+                .replace(" NOT NULL", " not null")
+                .replace("STRICT, WITHOUT ROWID", "strict, without rowid")
+        }),
+    ];
+    for (name, tamper) in events_variants {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        tamper_v4_table(&path, "workspace_events", tamper)?;
+        assert!(Blackboard::read_snapshot(&path).is_ok(), "{name} reader");
+        assert!(Blackboard::new(&path).is_ok(), "{name} writer");
+    }
+    let heads_variants: Vec<(&str, Tamper)> = vec![
+        ("wh_upper_table", |d| {
+            d.replace(
+                "CREATE TABLE workspace_event_heads",
+                "CREATE TABLE WORKSPACE_EVENT_HEADS",
+            )
+        }),
+        ("wh_upper_columns", |d| {
+            d.replace("epoch", "EPOCH").replace("high_seq", "HIGH_SEQ")
+        }),
+        ("wh_nested_check", |d| {
+            d.replace("CHECK(high_seq >= 0)", "CHECK(((high_seq >= 0)))")
+                .replace(
+                    "CHECK(pruned_through >= 0 AND pruned_through <= high_seq)",
+                    "CHECK(((pruned_through >= 0 AND pruned_through <= high_seq)))",
+                )
+        }),
+        ("wh_keywords_comments", |d| {
+            d.replace("CHECK(", "cHeCk( /* allowed */ ")
+                .replace(" NOT NULL", " not null")
+                .replace(") STRICT", ") strict")
+        }),
+    ];
+    for (name, tamper) in heads_variants {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        tamper_v4_table(&path, "workspace_event_heads", tamper)?;
+        assert!(Blackboard::read_snapshot(&path).is_ok(), "{name} reader");
+        assert!(Blackboard::new(&path).is_ok(), "{name} writer");
+    }
     Ok(())
 }

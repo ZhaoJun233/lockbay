@@ -15,6 +15,7 @@ import {
   type TranscriptEvent,
   TranscriptEventSchema,
 } from "../types/agentOs";
+import { type AgentOsSnapshot, AgentOsSnapshotSchema } from "../types/agentOsControl";
 import {
   type CreateGoalPayload,
   type ProcessLog,
@@ -121,6 +122,9 @@ export function createAgentOsApi(baseUrl = DEFAULT_API_BASE_URL) {
 
     listWorkspaceSkills: (wsId: string): Promise<SkillIndex> =>
       get(wsPath(wsId, "/skills"), SkillIndexSchema),
+
+    getWorkspaceSnapshot: (wsId: string): Promise<AgentOsSnapshot> =>
+      get(wsPath(wsId, "/agent-os/snapshot"), AgentOsSnapshotSchema),
 
     listTranscriptAfter: (
       wsId: string,

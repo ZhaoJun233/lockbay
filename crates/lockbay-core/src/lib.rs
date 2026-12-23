@@ -7,6 +7,7 @@ pub mod agent_os;
 mod ansi;
 mod design;
 pub mod driver;
+pub mod events;
 mod identity;
 mod path;
 mod personal;
@@ -28,6 +29,10 @@ pub use agent_os::{
 pub use ansi::strip_ansi;
 pub use design::{is_valid_design_note, is_valid_design_screenshot};
 pub use driver::{DriverEvent, DriverNoticeLevel, EndReason, ExecKey};
+pub use events::{
+    MAX_WORKSPACE_EVENT_PAYLOAD_BYTES, NewWorkspaceEvent, ResyncReason, WorkspaceEventHead,
+    WorkspaceEventKind, WorkspaceEventRecord,
+};
 pub use identity::{InvalidId, SafeId, WorkspaceId};
 pub use path::{
     ConfinedRelPath, PathError, content_etag, git_sensitive_name, private_env, sensitive_name,

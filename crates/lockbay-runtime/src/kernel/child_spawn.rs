@@ -179,15 +179,15 @@ pub(super) fn spawn_child_locked(
     }).map_err(|err| rollback_error(E::Invalid(err.to_string()), cleanup_worktree(created_wt.as_ref())))?;
     inner.coord.register_process(&proc_id, &claims.goal_id);
     let mut board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
-    board.create_process(&NewProcess {
+    super::control_events::create_process(inner, &mut board, &claims.workspace_id, &NewProcess {
         process_id: proc_id.clone(), goal_id: claims.goal_id.clone(), parent_id: Some(claims.process_id.clone()),
         kind: input.kind, isolation_mode, context_mode: input.context_mode, cap_mask, depth: next_depth, generation: 1,
         preset_id: spec.preset_id.clone(), model_name: spec.model_name.clone(),
         reasoning_effort: spec.reasoning_effort.clone(), worktree_path: worktree_path.clone(),
-    }).map_err(map_board_err)?;
-    let running = board.update_process_state(&proc_id, &ProcessStatePatch {
+    })?;
+    let running = super::control_events::update_process_state(inner, &mut board, &claims.workspace_id, &proc_id, &ProcessStatePatch {
         next_state: ProcessState::Running, worktree_path: None, snapshot_commit: input.snapshot_commit, exit_summary: None,
-    }).map_err(map_board_err)?;
+    })?;
     drop(board);
     let skills_index = ensure_skills_index(inner, repo_root, claims.goal_id.as_str());
     if let Err(err) = terminals.open_process_channel(proc_id.as_safe_id()) { return Err(rollback(err)); }

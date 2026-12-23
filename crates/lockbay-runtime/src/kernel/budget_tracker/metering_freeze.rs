@@ -1,9 +1,6 @@
-use crate::{
-    kernel::{
-        child_monitor::ChildMeta, gc_worktree::cleanup_goal_worktrees, handoff::reap_in_db,
-        rpc_wire::KernelNotice, service::KernelInner, session_meta::goal_view_with_meta_db,
-    },
-    tasks::map_board_err,
+use crate::kernel::{
+    child_monitor::ChildMeta, gc_worktree::cleanup_goal_worktrees, handoff::reap_in_db,
+    rpc_wire::KernelNotice, service::KernelInner, session_meta::goal_view_with_meta_db,
 };
 use lockbay_core::{ProcessId, ProcessState};
 use std::sync::Arc;
@@ -24,7 +21,7 @@ pub(super) fn freeze_goal_after_child_metering_failure(inner: &Arc<KernelInner>,
     inner.tokens.revoke_goal(&meta.goal_id);
     let result = inner.with_board(&meta.db_path, |board| {
         if let Some(pid) = &root_pid {
-            board.cancel_open_asks(pid).map_err(map_board_err)?;
+            super::super::control_events::cancel_open_asks(inner, board, &meta.workspace_id, pid)?;
             reap_in_db(
                 inner,
                 board,
@@ -33,9 +30,13 @@ pub(super) fn freeze_goal_after_child_metering_failure(inner: &Arc<KernelInner>,
                 (ProcessState::Failed, "usage_metering_failed".into()),
             )?;
         }
-        board
-            .fail_goal_with_session_meta(&meta.goal_id, "usage_metering_failed", false)
-            .map_err(map_board_err)
+        super::super::control_events::fail_goal_with_session_meta(
+            inner,
+            board,
+            &meta.goal_id,
+            "usage_metering_failed",
+            false,
+        )
     });
     match result {
         Ok(goal) => {

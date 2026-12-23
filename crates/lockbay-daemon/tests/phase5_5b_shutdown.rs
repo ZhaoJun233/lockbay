@@ -206,7 +206,7 @@ async fn shutdown_active_cancels_goals_blocks_mutations_and_is_idempotent() -> T
     let script = tmp.path().join("hold.py");
     fs::write(
         &script,
-        "import sys, time\nhb = sys.argv[1]\nwhile True:\n    with open(hb, 'w', encoding='utf-8') as fh:\n        fh.write(str(time.time()))\n    time.sleep(0.05)\n",
+        "import sys, time\nhb = sys.argv[1]\nwhile True:\n    with open(hb, 'a', encoding='utf-8') as fh:\n        fh.write(str(time.time()))\n    time.sleep(0.05)\n",
     )?;
     let custom = format!(
         "{python} -u \"{}\" \"{}\"",

@@ -22,27 +22,28 @@ pub(super) fn finish_child(
         if !rec.state.is_live() {
             return Ok(None);
         }
-        board
-            .cancel_open_asks(&meta.proc_id)
-            .map_err(map_board_err)?;
-        board
-            .update_process_state(
-                &meta.proc_id,
-                &ProcessStatePatch {
-                    next_state,
-                    worktree_path: None,
-                    snapshot_commit,
-                    exit_summary: Some(summary),
-                },
-            )
-            .map_err(map_board_err)?;
-        board
-            .update_process_state(
-                &meta.proc_id,
-                &super::handoff::state_only(ProcessState::Reaped),
-            )
-            .map(Some)
-            .map_err(map_board_err)
+        super::control_events::cancel_open_asks(inner, board, &meta.workspace_id, &meta.proc_id)?;
+        let patch = ProcessStatePatch {
+            next_state,
+            worktree_path: None,
+            snapshot_commit,
+            exit_summary: Some(summary),
+        };
+        super::control_events::update_process_state(
+            inner,
+            board,
+            &meta.workspace_id,
+            &meta.proc_id,
+            &patch,
+        )?;
+        super::control_events::reap_process_state(
+            inner,
+            board,
+            &meta.workspace_id,
+            &meta.proc_id,
+            &super::handoff::state_only(ProcessState::Reaped),
+        )
+        .map(Some)
     });
     match result {
         Ok(Some(reaped)) => {

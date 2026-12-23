@@ -9,7 +9,7 @@ use crate::{
     artifacts::{ArtifactError as E, Result},
     tasks::{logs::db_path, map_board_err},
 };
-use lockbay_core::{GoalId, GoalState, IsolationMode, PermissionMode, ProcessKind};
+use lockbay_core::{GoalId, IsolationMode, PermissionMode, ProcessKind};
 use lockbay_store::GoalRecord;
 
 impl AgentOsKernel {
@@ -103,9 +103,13 @@ impl AgentOsKernel {
                 "Goal {goal_id} usage budget exhausted or settlement pending"
             )));
         }
-        let updated = board
-            .update_goal_permission_config(goal_id, mode, effort.as_deref())
-            .map_err(map_board_err)?;
+        let updated = super::control_events::update_goal_permission_config(
+            &self.inner,
+            &mut board,
+            goal_id,
+            (mode, effort.as_deref()),
+            live_pid.as_ref().map(|pid| pid.to_string()),
+        )?;
         drop(board);
         let changed = old_mode != mode || old_effort != target_effort;
         let rebuilt = if changed && live_arc.is_some() {
@@ -175,11 +179,14 @@ impl AgentOsKernel {
         cfg: &super::root_guard::RootConfig,
     ) -> Result<()> {
         let mut board = crate::kernel::board_pool::checkout(&cfg.db_path).map_err(map_board_err)?;
-        let failed: GoalRecord = board
-            .update_goal_state(goal_id, GoalState::Failed)
-            .map_err(map_board_err)?;
+        let failed: GoalRecord = super::control_events::fail_goal_with_session_meta(
+            &self.inner,
+            &mut board,
+            goal_id,
+            "permission_failed",
+            false,
+        )?;
         drop(board);
-        super::session_meta::mark_failure(&cfg.db_path, goal_id, "permission_failed", false)?;
         let view = match crate::kernel::board_pool::checkout(&cfg.db_path) {
             Ok(board) => super::session_meta::goal_view_with_meta(&board, failed, None)?,
             Err(_) => GoalView::from_record(failed, None),

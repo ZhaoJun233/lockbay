@@ -97,9 +97,7 @@ pub(super) fn settle_root_panic(
     cfg.terminals
         .mark_process_channel_ended(proc_id.as_safe_id());
     inner.with_board(&cfg.db_path, |board| {
-        board
-            .cancel_open_asks(proc_id)
-            .map_err(crate::tasks::map_board_err)?;
+        super::control_events::cancel_open_asks(inner, board, &cfg.workspace_id, proc_id)?;
         reap_in_db(
             inner,
             board,

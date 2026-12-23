@@ -1,7 +1,7 @@
 use super::{exec_handle::RootState, root_guard::RootConfig, wire::GoalView};
 use crate::artifacts::Result as KernelResult;
 use crate::tasks::map_board_err;
-use lockbay_core::{GoalId, GoalState, ProcessId};
+use lockbay_core::{GoalId, ProcessId};
 use lockbay_store::{Blackboard, BoardError, GoalRecord, agent_sessions::NewAgentSessionMeta};
 use std::{
     collections::HashMap,
@@ -11,6 +11,7 @@ use std::{
 
 static LAST_SESSIONS: LazyLock<Mutex<HashMap<(PathBuf, String), String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
 fn default_meta(
     goal_id: &GoalId,
     process_id: Option<String>,
@@ -67,6 +68,7 @@ pub(super) fn ensure_creation_meta(
 }
 
 /// 记录终态失败原因与可恢复资格，局部更新以保留来源、幂等键、Provider 会话与历史配置。
+#[cfg(test)]
 pub(super) fn mark_failure(
     db: &Path,
     goal_id: &GoalId,
@@ -88,16 +90,6 @@ pub(super) fn mark_failure(
             .map_err(map_board_err)?;
     }
     Ok(())
-}
-
-/// 创建/恢复启动失败时回滚 Goal 为 FAILED 并标记不可恢复的启动失败。
-pub(super) fn fail_goal_rollback(db: &Path, goal_id: &GoalId) -> KernelResult<()> {
-    let mut board = crate::kernel::board_pool::checkout(db).map_err(map_board_err)?;
-    board
-        .update_goal_state(goal_id, GoalState::Failed)
-        .map_err(map_board_err)?;
-    drop(board);
-    mark_failure(db, goal_id, "spawn_failed", false)
 }
 
 /// 读取已捕获的 Provider 原生会话 ID（仅内部映射使用，绝不暴露给前端）。

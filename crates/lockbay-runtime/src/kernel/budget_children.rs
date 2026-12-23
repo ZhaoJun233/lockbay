@@ -73,12 +73,19 @@ pub(super) fn kill_over_budget_children(
 pub(super) fn mark_victim_failed(
     inner: &Arc<KernelInner>,
     db: &Path,
+    ws_id: &str,
     pid: &ProcessId,
     summary: &str,
 ) -> Result<bool> {
     inner.with_board(db, |board| {
-        board.cancel_open_asks(pid).map_err(map_board_err)?;
-        super::reap::mark_failed_in_db(board, pid, (ProcessState::Failed, summary.to_owned()))
+        super::control_events::cancel_open_asks(inner, board, ws_id, pid)?;
+        super::reap::mark_failed_in_db(
+            inner,
+            board,
+            ws_id,
+            pid,
+            (ProcessState::Failed, summary.to_owned()),
+        )
     })
 }
 
@@ -90,7 +97,7 @@ fn reap_victim(
     summary: &str,
 ) -> Result<()> {
     inner.with_board(db, |board| {
-        board.cancel_open_asks(pid).map_err(map_board_err)?;
+        super::control_events::cancel_open_asks(inner, board, ws, pid)?;
         reap_in_db(
             inner,
             board,

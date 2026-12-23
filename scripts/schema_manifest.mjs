@@ -84,7 +84,12 @@ export const AGENT_MAPPING = {
     CreateGoalPayload: "create_goal",
     UpdatePermissionPayload: "update_permission",
     ResumeGoalPayload: "resume_goal",
+    // AgentOsWsEventSchema 保留为运行期 KernelNotice 结构映射（旧 /ws/events 不再承载它；
+    // 旧轨线格式由 CONTROL_MAPPING.protocol.WsEventSchema -> ws_event 独立校验）。
     AgentOsWsEventSchema: "kernel_notice",
+  },
+  agentOsControl: {
+    AgentOsSnapshotSchema: "agent_os_snapshot",
   },
   worktreesAudit: {
     WorktreeLedgerSchema: "worktree_ledger",
@@ -97,6 +102,16 @@ export const AGENT_MAPPING = {
   },
   usageLedger: {
     UsageSummarySchema: "usage_summary",
+  },
+};
+
+// 控制面与旧 /ws/events 线协议的专用校验映射（由 schema_control.mjs 做语义级 AST 核对）。
+export const CONTROL_MAPPING = {
+  agentOsControl: {
+    WorkspaceControlWsFrameSchema: "workspace_control_ws_frame",
+  },
+  protocol: {
+    WsEventSchema: "ws_event",
   },
 };
 
@@ -127,10 +142,12 @@ export const EXEMPT_KEYS = {
 
 export function registeredKeys() {
   const agentKeys = Object.values(AGENT_MAPPING).flatMap((roots) => Object.values(roots));
+  const controlKeys = Object.values(CONTROL_MAPPING).flatMap((roots) => Object.values(roots));
   return [
     ...LEGACY_KEYS,
     ...REQUEST_KEYS,
     ...agentKeys,
+    ...controlKeys,
     ...FRONT_CONTRACT_KEYS,
     ...FRONT_REQUEST_KEYS,
     ...Object.keys(EXEMPT_KEYS),

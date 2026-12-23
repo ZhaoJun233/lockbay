@@ -29,9 +29,13 @@ pub(super) fn terminate_exhausted_goal(
     {
         return Err(E::Conflict(format!("workspace mismatch: {goal_id}")));
     }
-    let failed = board
-        .fail_goal_with_session_meta(goal_id, "transient_process_crash", true)
-        .map_err(map_board_err)?;
+    let failed = super::control_events::fail_goal_with_session_meta(
+        inner,
+        &mut board,
+        goal_id,
+        "transient_process_crash",
+        true,
+    )?;
     let view = super::session_meta::goal_view_with_meta(&board, failed, None)?;
     drop(board);
     inner.children.cancel_goal_children(inner, goal_id)?;

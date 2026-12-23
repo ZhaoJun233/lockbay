@@ -74,7 +74,10 @@ vi.mock("../src/services/apiClient", async (load) => ({
     }),
   }),
 }));
-vi.mock("../src/services/wsClient", () => ({ createEventsSocket: mocks.socket }));
+vi.mock("../src/services/wsClient", () => ({
+  createEventsSocket: mocks.socket,
+  createWorkspaceControlSocket: () => ({ dispose: () => {}, getCursor: () => null }),
+}));
 
 let latestState: LockbayStateResult;
 function Probe() {

@@ -1,6 +1,9 @@
 mod common;
 
-use common::{Daemon, TestResult, init_repo, raw_http, recv_event, ws_connect};
+use common::{
+    Daemon, TestResult, connect_control, control_snapshot, init_repo, raw_http, recv_control_event,
+    ws_connect,
+};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
@@ -453,14 +456,6 @@ async fn full_dual_track_stream_handoff_kernel_rpc_mcp_and_cancel_loop() -> Test
     );
     let daemon = Daemon::start(&repo, &data).await?;
 
-    // Connect /ws/events before goal creation
-    let ev_ticket = daemon.ws_ticket().await?;
-    let mut events_ws = ws_connect(
-        &daemon.ws_url(&format!("/ws/events?ticket={ev_ticket}")),
-        ORIGIN,
-    )
-    .await?;
-
     // Step 1: Create Goal (Worktree isolated, auto, max_turns=4, context_threshold=80)
     let created = daemon
         .req(
@@ -492,8 +487,11 @@ async fn full_dual_track_stream_handoff_kernel_rpc_mcp_and_cancel_loop() -> Test
         .ok_or("missing root_process_id")?
         .to_owned();
 
-    // Verify additive /ws/events goal_updated
-    let ev = recv_event(&mut events_ws, "goal_updated").await?;
+    // 控制面事件流从快照 epoch 重新回放，seq 从 1 递增。
+    let snap = control_snapshot(&daemon, &daemon.ws_id).await?;
+    let epoch = snap["epoch"].as_str().ok_or("missing epoch")?;
+    let mut events_ws = connect_control(&daemon, &daemon.ws_id, epoch, "0").await?;
+    let ev = recv_control_event(&mut events_ws, "goal_updated").await?;
     assert_eq!(ev["payload"]["goal_id"], goal_id);
 
     // Step 2: Dual-track WS: /ws/transcript + /ws/terminal concurrently
@@ -675,7 +673,7 @@ async fn full_dual_track_stream_handoff_kernel_rpc_mcp_and_cancel_loop() -> Test
     assert_eq!(cancelled.status, 200);
     assert_eq!(cancelled.json()?["state"], "CANCELLED");
 
-    let reaped_ev = recv_event(&mut events_ws, "process_reaped").await?;
+    let reaped_ev = recv_control_event(&mut events_ws, "process_reaped").await?;
     assert_eq!(reaped_ev["payload"]["state"], "REAPED");
 
     let procs = daemon

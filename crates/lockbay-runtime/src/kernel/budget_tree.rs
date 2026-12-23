@@ -72,9 +72,13 @@ pub(super) fn cascade_kill_goal(
             .clone();
         flush_usage_state(&db, goal_id, &pid)?;
     }
-    let failed = board
-        .fail_goal_with_session_meta(goal_id, "budget_exhausted", false)
-        .map_err(map_board_err)?;
+    let failed = super::control_events::fail_goal_with_session_meta(
+        inner,
+        &mut board,
+        goal_id,
+        "budget_exhausted",
+        false,
+    )?;
     drop(board);
     inner.tokens.revoke_goal(goal_id);
     let mut ws_id = String::new();
@@ -119,7 +123,7 @@ pub(super) fn cascade_kill_goal(
     }
     let mut deferred_reaps: Vec<(String, ProcessId)> = Vec::new();
     for (ws, pid) in deactivate {
-        if mark_victim_failed(inner, &db, &pid, &summary)? {
+        if mark_victim_failed(inner, &db, &ws, &pid, &summary)? {
             deferred_reaps.push((ws, pid));
         }
     }

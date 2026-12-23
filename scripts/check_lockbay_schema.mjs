@@ -1,4 +1,5 @@
 import { checkAgent } from "./schema_agent.mjs";
+import { checkControlContracts, checkLegacyWsEvent } from "./schema_control.mjs";
 import { checkFrontContracts } from "./schema_front.mjs";
 import { AGENT_MAPPING, EXEMPT_KEYS, FRONT_CONTRACT_KEYS, FRONT_REQUEST_KEYS, LEGACY_KEYS, REQUEST_KEYS, registeredKeys } from "./schema_manifest.mjs";
 import { assertSupportedSchemas } from "./schema_wire.mjs";
@@ -113,4 +114,6 @@ assert.deepEqual([...new Set(requests.map(([key]) => key))].sort(), REQUEST_KEYS
 console.log(`[OK] ${requests.length} request and nested DTO field sets match the frontend.`);
 
 checkAgent(schemas, ts);
+checkControlContracts(schemas, ts);
+checkLegacyWsEvent(schemas, ts);
 checkFrontContracts(schemas, ts);

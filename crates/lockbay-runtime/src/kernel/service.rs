@@ -40,6 +40,8 @@ pub(super) struct KernelInner {
     pub reconcile_gate: Arc<super::runner::WorkspaceReconcileGate>,
     pub workspace_leases: Mutex<HashMap<String, u64>>,
     pub active_exec_keys: Mutex<std::collections::HashSet<super::runner::ExecIdentityKey>>,
+    pub wakeups: broadcast::Sender<super::control_events::WorkspaceEventWakeup>,
+    pub metrics: super::control_events::EventStreamMetrics,
 }
 
 #[rustfmt::skip]
@@ -84,6 +86,8 @@ impl AgentOsKernel {
                 reconcile_gate: Arc::new(super::runner::WorkspaceReconcileGate::new()),
                 workspace_leases: Mutex::new(HashMap::new()),
                 active_exec_keys: Mutex::new(Default::default()),
+                wakeups: broadcast::channel(1024).0,
+                metrics: super::control_events::EventStreamMetrics::default(),
             }),
         }
     }
@@ -93,7 +97,7 @@ impl AgentOsKernel {
         self.create_goal_seeded(CreateGoalCall { workspace_id, repo_root, terminals, req, seed: None })
     }
 
-    /// 建行前先完成技能索引（失败零残留）；恢复种子在建行后、启动前预写，供续接启动读取 Provider 会话。
+    /// 建行前先完成技能索引（失败零残留）；恢复种子与首帧同事务写入，供续接启动读取 Provider 会话。
     #[rustfmt::skip]
     pub(super) fn create_goal_seeded(&self, call: CreateGoalCall<'_>) -> Result<GoalView> {
         let CreateGoalCall { workspace_id, repo_root, terminals, req, seed } = call;
@@ -119,31 +123,22 @@ impl AgentOsKernel {
         let title = req.title;
         let prompt = req.prompt.clone();
         let max_exec_ms = req.max_exec_ms;
-        let (goal, pre_err) = self.inner.with_board(&db, |board| {
-            let goal = board.create_goal(&NewGoal {
+        let proc_id = super::root_guard::allocate_root_id()?;
+        let meta = NewAgentSessionMeta {
+            goal_id: goal_id.clone(), process_id: Some(proc_id.to_string()),
+            source_goal_id: seed.as_ref().map(|s| s.source_goal_id.clone()),
+            confirmed_seq: seed.as_ref().map_or(0, |s| s.confirmed_seq),
+            provider_session_id: seed.and_then(|s| s.provider_session_id), failure_reason: None,
+            idempotency_key: None, resumable: true, max_turns: Some(max_turns_cfg),
+            context_threshold_pct: Some(threshold_cfg), max_exec_ms,
+        };
+        let goal = self.inner.with_board(&db, |board| {
+            super::control_events::create_goal(&self.inner, board, &NewGoal {
                 goal_id: goal_id.clone(), workspace_id: workspace_id.to_owned(), title,
                 prompt: prompt.clone(), permission_mode, isolation_mode, model_name: model_name.clone(),
                 reasoning_effort: reasoning_effort.clone(), reference_dirs: ref_strings, usage_limits: limits,
-            }).map_err(map_board_err)?;
-            let pre_err = match seed {
-                Some(seed) => board.upsert_agent_session_meta(&NewAgentSessionMeta {
-                    goal_id: goal_id.clone(), process_id: None, source_goal_id: Some(seed.source_goal_id),
-                    provider_session_id: seed.provider_session_id, failure_reason: None, confirmed_seq: seed.confirmed_seq,
-                    idempotency_key: None, resumable: true, max_turns: Some(max_turns_cfg),
-                    context_threshold_pct: Some(threshold_cfg), max_exec_ms,
-                }).err(),
-                None => None,
-            };
-            Ok((goal, pre_err))
-        })?;
-        if let Some(err) = pre_err {
-            let _ = std::fs::remove_dir_all(&runtime_dir);
-            let original = map_board_err(err);
-            return Err(rollback_error(
-                original,
-                super::session_meta::fail_goal_rollback(&db, &goal_id),
-            ));
-        }
+            }, Some(&meta))
+        }).inspect_err(|_| { let _ = std::fs::remove_dir_all(&runtime_dir); })?;
         let cfg = RootConfig {
             workspace_id: workspace_id.to_owned(), repo_root: repo_root.to_path_buf(), db_path: db.clone(),
             goal_id: goal_id.clone(), prompt: prompt.clone(), preset_id: req.preset_id, model_name,
@@ -151,14 +146,14 @@ impl AgentOsKernel {
             max_turns: max_turns_cfg, context_threshold_pct: threshold_cfg,
             terminals, policy_gate, max_exec_ms,
         };
-        let spawned = spawn_root(&self.inner, cfg, 1, &prompt, None);
+        let spawned = spawn_root(&self.inner, cfg, (1, proc_id), &prompt, None);
         let (_live, root_proc) = match spawned {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&runtime_dir);
                 return Err(rollback_error(
                     err,
-                    super::session_meta::fail_goal_rollback(&db, &goal_id),
+                    super::control_events::fail_goal_rollback(&self.inner, &db, &goal_id),
                 ));
             }
         };

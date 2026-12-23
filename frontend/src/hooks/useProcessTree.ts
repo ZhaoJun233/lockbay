@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createAgentOsApi } from "../services/agentOsApi";
 import type { AgentOsProcess, ProcessAsk, ReviewVerdict } from "../types/agentOs";
-import type { AgentOsWsEvent } from "../types/agentOsPayloads";
+import type { WorkspaceEventFrame } from "../types/agentOsControl";
 import { subscribeAgentOsEvent } from "./agentOsEventBus";
 
 export interface UseProcessTreeOptions {
@@ -17,7 +17,7 @@ function upsertById<T>(list: readonly T[], next: T, getId: (item: T) => string):
 }
 
 function routeProcessEvent(
-  event: AgentOsWsEvent,
+  event: WorkspaceEventFrame,
   goalId: string,
   setters: {
     readonly onProcess: (proc: AgentOsProcess) => void;
@@ -25,12 +25,13 @@ function routeProcessEvent(
     readonly onVerdict: (verdict: ReviewVerdict) => void;
   },
 ): void {
+  if (event.kind === "goal_updated") return;
   if (event.payload.goal_id !== goalId) return;
-  if (event.type === "process_updated" || event.type === "process_reaped") {
+  if (event.kind === "process_updated" || event.kind === "process_reaped") {
     setters.onProcess(event.payload);
-  } else if (event.type === "process_ask_required") {
+  } else if (event.kind === "process_ask_required") {
     setters.onAsk(event.payload);
-  } else if (event.type === "review_completed") {
+  } else if (event.kind === "review_completed") {
     setters.onVerdict(event.payload);
   }
 }
@@ -83,7 +84,17 @@ export function useProcessTree(options: UseProcessTreeOptions) {
 
   useEffect(() => {
     if (!workspaceId || !goalId) return;
-    return subscribeAgentOsEvent((event) => {
+    return subscribeAgentOsEvent((notification) => {
+      if (notification.type === "snapshot") {
+        const snapshot = notification.snapshot;
+        if (snapshot.workspace_id !== workspaceId) return;
+        loadSeqRef.current += 1;
+        setProcesses(snapshot.processes.filter((proc) => proc.goal_id === goalId));
+        setAsks(snapshot.open_asks.filter((ask) => ask.goal_id === goalId));
+        setVerdicts(snapshot.verdicts.filter((verdict) => verdict.goal_id === goalId));
+        return;
+      }
+      const event = notification.event;
       if (event.workspace_id !== workspaceId) return;
       routeProcessEvent(event, goalId, {
         onProcess: (proc) => setProcesses((prev) => upsertById(prev, proc, (p) => p.process_id)),

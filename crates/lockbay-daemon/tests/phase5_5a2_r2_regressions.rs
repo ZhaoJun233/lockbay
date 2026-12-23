@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    Daemon, TestResult, init_repo, raw_http, recv_event, trusted_scripts_env, ws_connect,
+    Daemon, TestResult, connect_control, control_snapshot, init_repo, raw_http, recv_control_event,
+    trusted_scripts_env,
 };
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +15,6 @@ use std::{
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
 
-const ORIGIN: &str = "http://127.0.0.1:5173";
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn find_python() -> Result<String, Box<dyn Error>> {
@@ -688,12 +688,10 @@ print(json.dumps({"type": "result", "subtype": "success", "usage": {"input_token
     .await?;
     let source_gid = source["goal_id"].as_str().ok_or("missing gid")?.to_owned();
     let _ = wait_goal_state(&daemon, &source_gid, "FAILED").await?;
-    let ticket = daemon.ws_ticket().await?;
-    let mut ws = ws_connect(
-        &daemon.ws_url(&format!("/ws/events?ticket={ticket}")),
-        ORIGIN,
-    )
-    .await?;
+    let snap = control_snapshot(&daemon, &daemon.ws_id).await?;
+    let epoch = snap["epoch"].as_str().ok_or("missing epoch")?;
+    let watermark = snap["watermark"].as_str().ok_or("missing watermark")?;
+    let mut ws = connect_control(&daemon, &daemon.ws_id, epoch, watermark).await?;
     let good_cmd = format!("{python} -u \"{}\"", posix_path(&good));
     let resumed = daemon
         .req(
@@ -735,7 +733,7 @@ print(json.dumps({"type": "result", "subtype": "success", "usage": {"input_token
     assert_eq!(http_view["resume_reason"], Value::Null);
     let ev = timeout(Duration::from_secs(15), async {
         loop {
-            let ev = recv_event(&mut ws, "goal_updated").await?;
+            let ev = recv_control_event(&mut ws, "goal_updated").await?;
             if ev["payload"]["goal_id"] == new_gid {
                 return Ok::<Value, Box<dyn Error>>(ev);
             }

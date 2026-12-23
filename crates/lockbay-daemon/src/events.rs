@@ -11,6 +11,7 @@ use axum::{
     response::Response,
 };
 use lockbay_runtime::Snapshot;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -55,7 +56,8 @@ pub(super) async fn upgrade(
     Ok(ws.on_upgrade(move |socket| stream(socket, rx, done)))
 }
 
-#[derive(Clone, Serialize)]
+/// 旧 `/ws/events` 仅保留旧轨/目录事件；Agent OS 控制面事件改走 `/ws/events/{ws_id}`。
+#[derive(Clone, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Event {
     ApprovalRequired {
@@ -68,11 +70,12 @@ pub(super) enum Event {
     },
     TaskUpdated {
         workspace_id: String,
+        #[schemars(with = "lockbay_runtime::tasks::TaskSpec")]
         payload: serde_json::Value,
     },
     TaskDeleted {
         workspace_id: String,
-        payload: lockbay_runtime::tasks::TaskDeletedPayload,
+        payload: TaskDeletedPayload,
     },
     WorkspaceChanged {
         workspace_id: String,
@@ -85,26 +88,11 @@ pub(super) enum Event {
         workspace_id: String,
         payload: lockbay_runtime::AgentSlot,
     },
-    GoalUpdated {
-        workspace_id: String,
-        payload: lockbay_runtime::kernel::GoalView,
-    },
-    ProcessUpdated {
-        workspace_id: String,
-        payload: lockbay_runtime::kernel::ProcessView,
-    },
-    ProcessReaped {
-        workspace_id: String,
-        payload: lockbay_runtime::kernel::ProcessView,
-    },
-    ProcessAskRequired {
-        workspace_id: String,
-        payload: lockbay_runtime::kernel::ProcessAskView,
-    },
-    ReviewCompleted {
-        workspace_id: String,
-        payload: lockbay_runtime::kernel::VerdictView,
-    },
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+pub(super) struct TaskDeletedPayload {
+    pub(super) task_id: String,
 }
 
 async fn stream(
@@ -116,7 +104,21 @@ async fn stream(
         tokio::select! {
             _ = async { let _ = done.wait_for(|v| *v).await; } => break,
             update = events.recv() => {
-                let payload = match update { Ok(payload) => payload, Err(broadcast::error::RecvError::Lagged(_)) => continue, Err(_) => break };
+                let payload = match update {
+                    Ok(payload) => payload,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // 旧轨不再静默丢帧：显式 4001 断线触发前端 refreshAll 全量刷新。
+                        let close = CloseFrame { code: 4001, reason: "lagged".into() };
+                        if let Ok(Err(err)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            socket.send(Message::Close(Some(close))),
+                        ).await {
+                            tracing::warn!(%err, "legacy ws close after lag failed");
+                        }
+                        break;
+                    }
+                    Err(_) => break,
+                };
                 let Ok(text) = serde_json::to_string(&payload) else { break };
                 if !matches!(tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Text(text.into()))).await, Ok(Ok(()))) { break; }
             }
@@ -126,5 +128,92 @@ async fn stream(
                 _ => (),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lockbay_core::{ResyncReason, WorkspaceEventKind};
+
+    #[test]
+    fn control_event_enum_strings_match_frontend_contract() {
+        let kinds: Vec<&str> = [
+            WorkspaceEventKind::GoalUpdated,
+            WorkspaceEventKind::ProcessUpdated,
+            WorkspaceEventKind::ProcessReaped,
+            WorkspaceEventKind::ProcessAskRequired,
+            WorkspaceEventKind::ReviewCompleted,
+        ]
+        .into_iter()
+        .map(WorkspaceEventKind::as_str)
+        .collect();
+        assert_eq!(
+            kinds,
+            [
+                "goal_updated",
+                "process_updated",
+                "process_reaped",
+                "process_ask_required",
+                "review_completed"
+            ]
+        );
+        let reasons: Vec<&str> = [
+            ResyncReason::MissingCursor,
+            ResyncReason::EpochMismatch,
+            ResyncReason::Pruned,
+            ResyncReason::AheadOfHead,
+            ResyncReason::GapDetected,
+            ResyncReason::Lagged,
+        ]
+        .into_iter()
+        .map(ResyncReason::as_str)
+        .collect();
+        assert_eq!(
+            reasons,
+            [
+                "missing_cursor",
+                "epoch_mismatch",
+                "pruned",
+                "ahead_of_head",
+                "gap_detected",
+                "lagged"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_ws_events_lagged_closes_with_4001() -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{Router, extract::WebSocketUpgrade, routing::get};
+        use futures_util::StreamExt;
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
+        let app = Router::new().route(
+            "/ws/events",
+            get(|ws: WebSocketUpgrade| async {
+                ws.on_upgrade(|socket| async move {
+                    let (tx, rx) = tokio::sync::broadcast::channel(1);
+                    let (_stop, done) = tokio::sync::watch::channel(false);
+                    // Overflow before polling, independent of the OS socket buffer size.
+                    for id in ["a", "b"] {
+                        let event = super::Event::TaskDeleted {
+                            workspace_id: "ws".into(),
+                            payload: super::TaskDeletedPayload { task_id: id.into() },
+                        };
+                        assert!(tx.send(event).is_ok());
+                    }
+                    super::stream(socket, rx, done).await;
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut ws, _) = connect_async(format!("ws://{addr}/ws/events")).await?;
+        let first = tokio::time::timeout(super::Duration::from_secs(5), ws.next()).await?;
+        server.abort();
+        let Message::Close(Some(frame)) = first.ok_or("expected close frame")?? else {
+            return Err("expected lagged close".into());
+        };
+        assert_eq!(u16::from(frame.code), 4001);
+        Ok(())
     }
 }

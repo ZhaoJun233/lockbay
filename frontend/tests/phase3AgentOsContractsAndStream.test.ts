@@ -209,7 +209,7 @@ describe("Phase 3A Agent OS contracts, transcriptWs, and global shortcuts", () =
     expect(AgentOsGoalSchema.safeParse({ ...SAMPLE_GOAL, resume_reason: undefined }).success).toBe(
       false,
     );
-    expect(WsEventSchema.safeParse(wsEvent).success).toBe(true);
+    expect(WsEventSchema.safeParse(wsEvent).success).toBe(false);
 
     expect(PermissionModeSchema.safeParse("yolo").success).toBe(false);
     expect(AgentOsGoalSchema.safeParse({ ...SAMPLE_GOAL, state: "UNKNOWN" }).success).toBe(false);

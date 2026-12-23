@@ -45,10 +45,10 @@ pub struct NewAgentSessionMeta {
 }
 
 #[rustfmt::skip]
-const COLS: &str = "goal_id,process_id,source_goal_id,provider_session_id,failure_reason,confirmed_seq,idempotency_key,resumable,max_turns,context_threshold_pct,max_exec_ms,created_at,updated_at";
+pub(crate) const COLS: &str = "goal_id,process_id,source_goal_id,provider_session_id,failure_reason,confirmed_seq,idempotency_key,resumable,max_turns,context_threshold_pct,max_exec_ms,created_at,updated_at";
 
 #[rustfmt::skip]
-fn map_row(row: &Row<'_>) -> rusqlite::Result<Result<AgentSessionMeta, StoreError>> {
+pub(crate) fn map_row(row: &Row<'_>) -> rusqlite::Result<Result<AgentSessionMeta, StoreError>> {
     let goal_raw: String = row.get(0)?;
     let source_raw: Option<String> = row.get(2)?;
     let confirmed: i64 = row.get(5)?;
@@ -102,15 +102,20 @@ impl Blackboard {
         }
     }
     pub fn upsert_agent_session_meta(&mut self, meta: &NewAgentSessionMeta) -> Result<AgentSessionMeta, BoardError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(StoreError::from)?;
+        let stored = Self::upsert_meta_tx(&tx, meta)?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(stored)
+    }
+    pub(crate) fn upsert_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &NewAgentSessionMeta) -> Result<AgentSessionMeta, BoardError> {
         if meta.confirmed_seq < 0 { return Err(BoardError::Validation("confirmed_seq must be >= 0".into())); }
         if meta.max_turns.is_some_and(|v| v < 1) { return Err(BoardError::Validation("max_turns must be >= 1".into())); }
         if meta.context_threshold_pct.is_some_and(|v| !(10..=100).contains(&v)) {
             return Err(BoardError::Validation("context_threshold_pct must be 10..=100".into()));
         }
         let idem = normalize_key(meta.idempotency_key.as_deref())?;
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(StoreError::from)?;
-        require_goal(&tx, &meta.goal_id)?;
-        if let Some(source) = &meta.source_goal_id { require_goal(&tx, source)?; }
+        require_goal(tx, &meta.goal_id)?;
+        if let Some(source) = &meta.source_goal_id { require_goal(tx, source)?; }
         if let Some(key) = idem.as_deref() {
             let other: Option<String> = tx.query_row(
                 "SELECT goal_id FROM agent_session_meta WHERE idempotency_key = ?1 AND goal_id != ?2;",
@@ -118,7 +123,7 @@ impl Blackboard {
             ).optional().map_err(StoreError::from)?;
             if other.is_some() { return Err(BoardError::Conflict("idempotency_key already belongs to another goal".into())); }
         }
-        let now = now_utc(&tx)?;
+        let now = now_utc(tx)?;
         tx.execute(
             "INSERT INTO agent_session_meta (goal_id,process_id,source_goal_id,provider_session_id,failure_reason,confirmed_seq,idempotency_key,resumable,max_turns,context_threshold_pct,max_exec_ms,created_at,updated_at) \
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
@@ -132,7 +137,6 @@ impl Blackboard {
         ).map_err(StoreError::from)?;
         let sql = format!("SELECT {COLS} FROM agent_session_meta WHERE goal_id = ?1;");
         let stored = tx.query_row(&sql, [meta.goal_id.as_str()], map_row).map_err(StoreError::from)??;
-        tx.commit().map_err(StoreError::from)?;
         Ok(stored)
     }
 }

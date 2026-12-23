@@ -115,6 +115,9 @@ pub(super) fn print() -> Result<(), Box<dyn Error>> {
     put_ser::<kernel::MergeWorkerResponse>(&mut map, &generator, "merge_worker_response")?;
     put_ser::<kernel::GcReport>(&mut map, &generator, "gc_report")?;
     put_ser::<kernel::KernelNotice>(&mut map, &generator, "kernel_notice")?;
+    put_ser::<kernel::WorkspaceControlWsFrame>(&mut map, &generator, "workspace_control_ws_frame")?;
+    put_ser::<kernel::AgentOsSnapshotView>(&mut map, &generator, "agent_os_snapshot")?;
+    put_ser::<crate::events::Event>(&mut map, &generator, "ws_event")?;
     put_ser::<kernel::ShutdownActiveResponse>(&mut map, &generator, "shutdown_active")?;
     put_ser::<crate::shutdown::OwnershipChallengeResponse>(
         &mut map,

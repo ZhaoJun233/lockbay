@@ -18,13 +18,25 @@ fn update_root_state(
     proc_id: &ProcessId,
     state: ProcessState,
 ) {
-    if let Ok(mut board) = crate::kernel::board_pool::checkout(&cfg.db_path)
-        && let Ok(record) = board.update_process_state(proc_id, &state_only(state))
-    {
-        inner.emit(KernelNotice::ProcessUpdated {
+    let mut board = match crate::kernel::board_pool::checkout(&cfg.db_path) {
+        Ok(board) => board,
+        Err(error) => {
+            tracing::error!(%error, "root state board checkout failed");
+            return;
+        }
+    };
+    match super::super::control_events::update_process_state(
+        inner,
+        &mut board,
+        &cfg.workspace_id,
+        proc_id,
+        &state_only(state),
+    ) {
+        Ok(record) => inner.emit(KernelNotice::ProcessUpdated {
             workspace_id: cfg.workspace_id.clone(),
             payload: ProcessView::from(record),
-        });
+        }),
+        Err(error) => tracing::error!(%error, "root state update failed"),
     }
 }
 

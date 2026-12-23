@@ -186,14 +186,18 @@ pub(super) fn perform_handoff_locked(
     })
     .to_string();
     let snapshot = super::redaction::project_payload_json(TranscriptKind::Handoff, &snapshot_raw);
-    let handoff = board
-        .record_goal_handoff(&NewGoalHandoff {
+    let next_root = super::root_guard::allocate_root_id()?;
+    let handoff = super::control_events::record_goal_handoff(
+        inner,
+        &mut board,
+        &next_root,
+        &NewGoalHandoff {
             handoff_id: format!("ho-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             goal_id: goal_id.clone(),
             reason: reason.into(),
             snapshot_json: snapshot.clone(),
-        })
-        .map_err(map_board_err)?;
+        },
+    )?;
     let updated_goal = board
         .get_goal(goal_id)
         .map_err(map_board_err)?
@@ -204,7 +208,7 @@ pub(super) fn perform_handoff_locked(
     let (_new_arc, new_proc) = spawn_root(
         inner,
         cfg.clone(),
-        handoff.to_generation,
+        (handoff.to_generation, next_root),
         &handoff_prompt,
         preserved_wt.as_deref().map(Path::new),
     )?;

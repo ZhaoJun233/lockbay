@@ -142,9 +142,7 @@ impl ChildPool {
             flush_usage_state(&db_path, goal_id, &pid)?;
             let mut board = crate::kernel::board_pool::checkout(&db_path)
                 .map_err(crate::tasks::map_board_err)?;
-            board
-                .cancel_open_asks(&pid)
-                .map_err(crate::tasks::map_board_err)?;
+            super::control_events::cancel_open_asks(inner, &mut board, &ws_id, &pid)?;
             reap_in_db(
                 inner,
                 &mut board,

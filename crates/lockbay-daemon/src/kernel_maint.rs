@@ -1,7 +1,14 @@
 use crate::api::App;
 use lockbay_core::SafeId;
-use lockbay_runtime::{kernel::DEFAULT_WORKTREE_TTL_SECS, manual::Terminals};
-use std::{env, path::PathBuf, time::Duration};
+use lockbay_runtime::{
+    kernel::{DEFAULT_WORKTREE_TTL_SECS, EventPrunePolicy},
+    manual::Terminals,
+};
+use std::{
+    env,
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::task::JoinHandle;
 
 fn env_duration_ms(var: &str, default_ms: u64, min_ms: u64, max_ms: u64) -> Duration {
@@ -100,7 +107,7 @@ pub(super) fn spawn_monitors(app: App) -> (JoinHandle<()>, JoinHandle<()>) {
             let Some(workspaces) = open_workspace_roots(&gc_app).await else {
                 break;
             };
-            for (_, root, terminals) in workspaces {
+            for (ws_id, root, terminals) in workspaces {
                 let Ok(wt_guard) =
                     tokio::time::timeout(Duration::from_millis(500), terminals.lock_worktrees())
                         .await
@@ -108,11 +115,17 @@ pub(super) fn spawn_monitors(app: App) -> (JoinHandle<()>, JoinHandle<()>) {
                     continue;
                 };
                 let kernel = gc_app.kernel.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _guard = wt_guard;
-                    let _ = kernel.gc_worktrees(&root, worktree_ttl);
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = kernel.gc_worktrees(&root, worktree_ttl) {
+                        tracing::error!(workspace_id = %ws_id, error = %err, "worktree GC failed");
+                    }
+                    drop(wt_guard);
+                    prune_events(&kernel, &root, &ws_id);
                 })
-                .await;
+                .await
+                {
+                    tracing::error!(error = %err, "workspace maintenance task failed");
+                }
             }
             if gc_app
                 .access(|registry| {
@@ -128,4 +141,44 @@ pub(super) fn spawn_monitors(app: App) -> (JoinHandle<()>, JoinHandle<()>) {
     });
 
     (budget_handle, gc_handle)
+}
+
+/// 周期按默认保留策略批剪枝工作区事件流；剪枝量与错误均显式记录。
+fn prune_events(
+    kernel: &lockbay_runtime::kernel::AgentOsKernel,
+    repo_root: &std::path::Path,
+    ws_id: &str,
+) {
+    let now_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
+        Err(err) => {
+            tracing::error!(workspace_id = %ws_id, error = %err, "event prune clock failed");
+            return;
+        }
+    };
+    match kernel.prune_workspace_events(repo_root, ws_id, &EventPrunePolicy::default(), now_ms) {
+        Ok(report) if report.pruned_rows > 0 => tracing::info!(
+            workspace_id = %ws_id,
+            pruned_rows = report.pruned_rows,
+            pruned_bytes = report.pruned_bytes,
+            rows = report.remaining_rows,
+            bytes = report.remaining_bytes,
+            oldest_ms = ?report.oldest_created_at_ms,
+            pruned_through = report.pruned_through,
+            high_seq = report.high_seq,
+            "workspace events pruned"
+        ),
+        Ok(report) => tracing::debug!(
+            workspace_id = %ws_id,
+            rows = report.remaining_rows,
+            bytes = report.remaining_bytes,
+            oldest_ms = ?report.oldest_created_at_ms,
+            "workspace event retention"
+        ),
+        Err(err) => tracing::error!(
+            workspace_id = %ws_id,
+            error = %err,
+            "workspace event prune failed"
+        ),
+    }
 }

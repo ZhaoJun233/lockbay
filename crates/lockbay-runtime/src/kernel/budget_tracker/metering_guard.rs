@@ -1,19 +1,16 @@
 use super::usage_session::{flush_pending_usage, usage_metering_failed};
-use crate::{
-    kernel::{
-        child_monitor::ChildMeta,
-        child_settlement::finish_child,
-        exec_events::finish_pipeline,
-        exec_output::OutputPipeline,
-        gc_worktree::cleanup_goal_worktrees,
-        handoff::reap_in_db,
-        monitor_io::{OutputContext, flush_process_usage},
-        root_guard::RootConfig,
-        rpc_wire::KernelNotice,
-        service::KernelInner,
-        session_meta::goal_view_with_meta_db,
-    },
-    tasks::map_board_err,
+use crate::kernel::{
+    child_monitor::ChildMeta,
+    child_settlement::finish_child,
+    exec_events::finish_pipeline,
+    exec_output::OutputPipeline,
+    gc_worktree::cleanup_goal_worktrees,
+    handoff::reap_in_db,
+    monitor_io::{OutputContext, flush_process_usage},
+    root_guard::RootConfig,
+    rpc_wire::KernelNotice,
+    service::KernelInner,
+    session_meta::goal_view_with_meta_db,
 };
 use lockbay_core::{EndReason, ProcessId, ProcessState};
 use std::sync::{Arc, atomic::Ordering};
@@ -142,7 +139,7 @@ pub(crate) fn fail_root_metering(inner: &Arc<KernelInner>, cfg: &RootConfig, pro
     cfg.terminals
         .mark_process_channel_ended(proc_id.as_safe_id());
     let result = inner.with_board(&cfg.db_path, |board| {
-        board.cancel_open_asks(proc_id).map_err(map_board_err)?;
+        super::super::control_events::cancel_open_asks(inner, board, &cfg.workspace_id, proc_id)?;
         reap_in_db(
             inner,
             board,
@@ -150,10 +147,13 @@ pub(crate) fn fail_root_metering(inner: &Arc<KernelInner>, cfg: &RootConfig, pro
             proc_id,
             (ProcessState::Failed, "usage_metering_failed".into()),
         )?;
-        let goal = board
-            .fail_goal_with_session_meta(&cfg.goal_id, "usage_metering_failed", false)
-            .map_err(map_board_err)?;
-        Ok(goal)
+        super::super::control_events::fail_goal_with_session_meta(
+            inner,
+            board,
+            &cfg.goal_id,
+            "usage_metering_failed",
+            false,
+        )
     });
     match result {
         Ok(goal) => {

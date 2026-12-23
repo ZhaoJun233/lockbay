@@ -1,6 +1,5 @@
 use crate::{
     api::{App, workspace_id},
-    events::Event,
     security::ApiError,
 };
 use axum::{
@@ -12,31 +11,24 @@ use axum::{
 use lockbay_core::{GoalId, SafeId};
 use lockbay_runtime::{
     kernel::{
-        AgentOsKernel, AgentOsPresetView, CreateGoalRequest, GoalMessageRequest, GoalView,
-        KernelNotice, UpdatePermissionRequest,
+        AgentOsKernel, AgentOsPresetView, AgentOsSnapshotView, CreateGoalRequest,
+        GoalMessageRequest, GoalView, UpdatePermissionRequest,
     },
     manual::Terminals,
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::broadcast;
 
-#[rustfmt::skip]
-pub(super) fn make_kernel(data_dir: PathBuf, api_port: u16, events: broadcast::Sender<Event>) -> Arc<AgentOsKernel> {
-    let notify = Arc::new(move |notice: KernelNotice| {
-        let ev = match notice {
-            KernelNotice::GoalUpdated { workspace_id, payload } => Event::GoalUpdated { workspace_id, payload },
-            KernelNotice::ProcessUpdated { workspace_id, payload } => Event::ProcessUpdated { workspace_id, payload },
-            KernelNotice::ProcessReaped { workspace_id, payload } => Event::ProcessReaped { workspace_id, payload },
-            KernelNotice::ProcessAskRequired { workspace_id, payload } => Event::ProcessAskRequired { workspace_id, payload },
-            KernelNotice::ReviewCompleted { workspace_id, payload } => Event::ReviewCompleted { workspace_id, payload },
-        };
-        let _ = events.send(ev);
-    });
-    Arc::new(AgentOsKernel::new(data_dir, api_port, Some(notify)))
+/// Agent OS 通知不再广播至旧 `/ws/events`；控制面事件统一由 SQLite 事件流与会话唤醒投递。
+pub(super) fn make_kernel(data_dir: PathBuf, api_port: u16) -> Arc<AgentOsKernel> {
+    Arc::new(AgentOsKernel::new(data_dir, api_port, None))
 }
 pub(super) fn desktop_routes() -> Router<App> {
     Router::new()
         .route("/api/agent-os/presets", get(list_presets))
+        .route(
+            "/api/workspaces/{ws_id}/agent-os/snapshot",
+            get(agent_os_snapshot),
+        )
         .route(
             "/api/workspaces/{ws_id}/goals",
             get(list_goals).post(create_goal),
@@ -114,6 +106,24 @@ async fn create_goal(
     .await
     .map_err(|_| ApiError::internal())??;
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn agent_os_snapshot(
+    State(app): State<App>,
+    Path(raw_ws): Path<String>,
+) -> Result<Json<AgentOsSnapshotView>, ApiError> {
+    let ws = workspace_id(raw_ws)?;
+    let (root, _) = workspace_root_and_terminals(&app, ws.clone()).await?;
+    let ws_str = ws.to_string();
+    let kernel = app.kernel.clone();
+    let guard_app = app.clone();
+    let view = tokio::task::spawn_blocking(move || -> Result<AgentOsSnapshotView, ApiError> {
+        guard_app.ensure_workspace_ready(&ws_str, &root)?;
+        Ok(kernel.read_workspace_agent_os_snapshot(&root, &ws_str)?)
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    Ok(Json(view))
 }
 
 async fn list_goals(

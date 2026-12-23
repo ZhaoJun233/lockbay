@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, createApiClient } from "../services/apiClient";
 import { clearRuntimeAuthCredentials, isInstanceMismatchError } from "../services/apiErrors";
 import { createEventsSocket, type WsConnectionState } from "../services/wsClient";
-import { isAgentOsWsEvent } from "../types/agentOsPayloads";
 import type {
   AgentSlotState,
   ApprovalRequest,
@@ -16,7 +15,6 @@ import type {
   BackgroundApprovalSummary,
   WorkspaceSlice,
 } from "../types/workspaces";
-import { emitAgentOsEvent } from "./agentOsEventBus";
 import { requestShutdownActive } from "./shutdownCoordinator";
 import { createWorkspaceSyncRegistry } from "./snapshotSync";
 import {
@@ -29,6 +27,7 @@ import { type BootPhase, useHealthBootstrap } from "./useHealthBootstrap";
 import { useLockbaySync } from "./useLockbaySync";
 import { collectWorkspacesNeedingHydrate, useMultiWorkspaceState } from "./useMultiWorkspaceState";
 import { isSlotBusy } from "./useWorkbenchLayout";
+import { useWorkspaceControlSocket } from "./useWorkspaceControlSocket";
 import type { FocusProjection, FocusUpdate } from "./workspaceFocusOrder";
 
 export type { BootPhase };
@@ -105,13 +104,12 @@ export function useLockbayState(focusOrder?: FocusProjection): LockbayStateResul
         handleOwnershipConflict();
         return;
       }
-      setBannerError(
-        err instanceof ApiError ? err.message : err instanceof Error ? err.message : "发生未知错误",
-      );
+      setBannerError(err instanceof Error ? err.message : "发生未知错误");
     },
     [handleOwnershipConflict],
   );
   const dismissError = useCallback((): void => setBannerError(null), []);
+  const bootReady = bootstrap.bootPhase === "ready";
 
   const sync = useLockbaySync({
     api,
@@ -160,10 +158,6 @@ export function useLockbayState(focusOrder?: FocusProjection): LockbayStateResul
   const applyEvent = useCallback(
     (event: WsEvent): void => {
       if (!registry.authority.acceptsEvent(event)) return;
-      if (isAgentOsWsEvent(event)) {
-        emitAgentOsEvent(event);
-        return;
-      }
       registry.recordEvent(event);
       if (event.type === "workspaces_changed") {
         void applyWorkspacesUpdate(event.payload);
@@ -176,24 +170,34 @@ export function useLockbayState(focusOrder?: FocusProjection): LockbayStateResul
     [applyScopedEvent, applyWorkspacesUpdate, focusOrder, registry, triggerAgentResync],
   );
 
+  useWorkspaceControlSocket({
+    baseUrl: api.baseUrl,
+    enabled: bootReady,
+    workspaceId: multi.store.activeWorkspaceId,
+    onProtocolError: reportError,
+    onOwnershipConflict: handleOwnershipConflict,
+  });
+
   useEffect(() => {
-    if (bootstrap.bootPhase !== "ready") return;
+    if (!bootReady) return;
     void refreshAll();
     const handle = createEventsSocket({
       baseUrl: api.baseUrl,
       onEvent: applyEvent,
       onStatusChange: setWsStatus,
       onReconnect: () => void refreshAll(),
+      onLagged: () => void refreshAll(),
+      onDecodeError: reportError,
       onOwnershipConflict: handleOwnershipConflict,
     });
     return () => handle.dispose();
-  }, [api.baseUrl, applyEvent, bootstrap.bootPhase, handleOwnershipConflict, refreshAll]);
+  }, [api.baseUrl, applyEvent, bootReady, handleOwnershipConflict, refreshAll, reportError]);
 
   const effectiveActiveWorkspaces = computeEffectiveActiveWorkspaces(
     bootstrap.bootPhase,
     multi.activeWorkspacesSummary,
   );
-  const diagnostics = useDaemonDiagnostics(api.baseUrl, bootstrap.bootPhase === "ready");
+  const diagnostics = useDaemonDiagnostics(api.baseUrl, bootReady);
   const totalActiveWork = effectiveActiveWorkspaces.length > 0 || diagnostics.active;
   const offline =
     bootstrap.bootPhase === "daemon_failed" || bootstrap.bootPhase === "port_conflict";

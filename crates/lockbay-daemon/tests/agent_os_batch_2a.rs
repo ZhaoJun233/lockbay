@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    Daemon, TestResult, git, init_repo, raw_http, recv_event, trusted_scripts_env, ws_connect,
+    Daemon, TestResult, connect_control, control_snapshot, git, init_repo, raw_http,
+    recv_control_event, trusted_scripts_env, ws_connect,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -671,13 +672,6 @@ async fn bidirectional_ask_parent_root_reply_and_desktop_escalation_loop() -> Te
     )
     .await?;
 
-    let ev_ticket = daemon.ws_ticket().await?;
-    let mut events_ws = ws_connect(
-        &daemon.ws_url(&format!("/ws/events?ticket={ev_ticket}")),
-        ORIGIN,
-    )
-    .await?;
-
     let created = daemon
         .req(
             "POST",
@@ -708,6 +702,11 @@ async fn bidirectional_ask_parent_root_reply_and_desktop_escalation_loop() -> Te
         .and_then(Value::as_str)
         .ok_or("missing root tok")?
         .to_owned();
+
+    let snap = control_snapshot(&daemon, &daemon.ws_id).await?;
+    let epoch = snap["epoch"].as_str().ok_or("missing epoch")?;
+    let watermark = snap["watermark"].as_str().ok_or("missing watermark")?;
+    let mut events_ws = connect_control(&daemon, &daemon.ws_id, epoch, watermark).await?;
 
     let tr_ticket = daemon.ws_ticket().await?;
     let mut tr_ws = ws_connect(
@@ -751,7 +750,7 @@ async fn bidirectional_ask_parent_root_reply_and_desktop_escalation_loop() -> Te
     assert_eq!(ask1["status"], "OPEN");
     assert_eq!(ask1["escalated_to_user"], false);
 
-    let ask_ev = recv_event(&mut events_ws, "process_ask_required").await?;
+    let ask_ev = recv_control_event(&mut events_ws, "process_ask_required").await?;
     assert_eq!(ask_ev["payload"]["ask_id"], ask1_id);
 
     // Verify P1 transitioned to WAITING_INPUT

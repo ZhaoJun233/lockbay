@@ -14,6 +14,7 @@ vi.mock("../src/services/wsClient", async (original) => ({
     socket.reconnect = () => options.onReconnect?.();
     return { dispose() {} };
   },
+  createWorkspaceControlSocket: () => ({ dispose() {}, getCursor: () => null }),
 }));
 vi.mock("../src/hooks/useAgentTerminal", () => ({
   useAgentTerminal: () => ({

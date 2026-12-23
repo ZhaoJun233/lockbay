@@ -1,6 +1,6 @@
 use crate::{
     api::{App, workspace_id},
-    events::Event,
+    events::{Event, TaskDeletedPayload},
     security::ApiError,
     task_request::{decode_create, decode_retry},
 };
@@ -14,7 +14,7 @@ use axum::{
 };
 use lockbay_core::SafeId;
 use lockbay_runtime::WorkspaceAccess;
-use lockbay_runtime::tasks::{TaskBoard, TaskDeletedPayload};
+use lockbay_runtime::tasks::TaskBoard;
 
 pub(super) fn routes() -> Router<App> {
     Router::new()

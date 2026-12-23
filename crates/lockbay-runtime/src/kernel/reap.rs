@@ -19,7 +19,9 @@ use std::{path::Path, sync::Arc};
 
 /// 仅把存活进程落为非存活终态（不提前标记 Reaped），便于先核验/清理后再确认回收。
 pub(super) fn mark_failed_in_db(
+    inner: &Arc<KernelInner>,
     board: &mut Blackboard,
+    ws_id: &str,
     proc_id: &ProcessId,
     terminal: (ProcessState, String),
 ) -> Result<bool> {
@@ -27,17 +29,13 @@ pub(super) fn mark_failed_in_db(
     if let Some(proc_rec) = board.get_process(proc_id).map_err(map_board_err)?
         && proc_rec.state.is_live()
     {
-        board
-            .update_process_state(
-                proc_id,
-                &ProcessStatePatch {
-                    next_state,
-                    worktree_path: None,
-                    snapshot_commit: None,
-                    exit_summary: Some(redact_text(&summary)),
-                },
-            )
-            .map_err(map_board_err)?;
+        let patch = ProcessStatePatch {
+            next_state,
+            worktree_path: None,
+            snapshot_commit: None,
+            exit_summary: Some(redact_text(&summary)),
+        };
+        super::control_events::update_process_state(inner, board, ws_id, proc_id, &patch)?;
         return Ok(true);
     }
     Ok(false)
@@ -49,9 +47,13 @@ pub(super) fn mark_reaped_in_db(
     ws_id: &str,
     proc_id: &ProcessId,
 ) -> Result<()> {
-    let reaped = board
-        .update_process_state(proc_id, &state_only(ProcessState::Reaped))
-        .map_err(map_board_err)?;
+    let reaped = super::control_events::reap_process_state(
+        inner,
+        board,
+        ws_id,
+        proc_id,
+        &state_only(ProcessState::Reaped),
+    )?;
     if reaped.state != ProcessState::Reaped {
         return Err(E::Conflict(format!("process not reaped: {proc_id}")));
     }
@@ -69,7 +71,7 @@ pub(super) fn reap_in_db(
     proc_id: &ProcessId,
     terminal: (ProcessState, String),
 ) -> Result<()> {
-    if mark_failed_in_db(board, proc_id, terminal)? {
+    if mark_failed_in_db(inner, board, ws_id, proc_id, terminal)? {
         mark_reaped_in_db(inner, board, ws_id, proc_id)?;
     }
     Ok(())

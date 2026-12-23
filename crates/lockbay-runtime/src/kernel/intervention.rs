@@ -98,9 +98,13 @@ impl AgentOsKernel {
         } else {
             ProcessState::Running
         };
-        let updated = board
-            .update_process_state(proc_id, &state_only(next_state))
-            .map_err(map_board_err)?;
+        let updated = super::control_events::update_process_state(
+            &self.inner,
+            &mut board,
+            &ws,
+            proc_id,
+            &state_only(next_state),
+        )?;
         drop(board);
         self.toggle_clock(&existing.goal_id, proc_id, pause);
         let event = if pause {

@@ -97,7 +97,7 @@ impl App {
 pub(super) fn router(registry: Registry, cfg: ServeConfig) -> (Router, App) {
     let origins = security::allowed_origins(cfg.allow_dev_origin);
     let events = broadcast::channel(1024).0;
-    let kernel = crate::goals::make_kernel(cfg.data_dir, cfg.api_port, events.clone());
+    let kernel = crate::goals::make_kernel(cfg.data_dir, cfg.api_port);
     let state = App {
         personal: Arc::new(cfg.personal),
         opening: Arc::default(),
@@ -135,6 +135,7 @@ pub(super) fn router(registry: Registry, cfg: ServeConfig) -> (Router, App) {
         .route("/api/policy/check", post(crate::hook::check))
         .route("/api/health", get(health))
         .route("/ws/events", get(crate::events::upgrade))
+        .route("/ws/events/{ws_id}", get(crate::control_ws::upgrade))
         .route(
             "/ws/terminal/{ws_id}/{agent_id}",
             get(crate::terminal::upgrade),

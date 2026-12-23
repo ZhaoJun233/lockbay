@@ -1,4 +1,5 @@
 mod activity;
+mod ask_deliver;
 mod audit_page;
 mod board_pool;
 pub use audit_page::{AuditPage, AuditQuery, AuditReadError};
@@ -16,6 +17,7 @@ mod child_settlement;
 mod child_setup;
 mod child_spawn;
 mod command_inspect;
+pub mod control_events;
 mod coordination;
 pub mod drivers;
 mod exec_events;
@@ -55,6 +57,7 @@ mod resume;
 mod review_bundle;
 mod reviewer;
 mod root_guard;
+mod root_hooks;
 mod root_monitor;
 pub mod rpc_wire;
 pub mod runner;
@@ -70,6 +73,7 @@ pub mod token;
 pub mod transcript;
 mod transcript_api;
 mod usage_summary;
+mod verdict_util;
 pub use usage_summary::{UsageQuery, UsageSummary};
 mod simulation;
 pub use simulation::{Simulation, SimulationRequest};
@@ -79,6 +83,11 @@ pub(crate) mod worktree_archive;
 mod worktree_ledger;
 pub use worktree_ledger::WorktreeLedger;
 
+pub use control_events::{
+    AgentOsSnapshotView, EventPrunePolicy, EventPruneReport, EventStreamMetricsSnapshot,
+    ResyncRequiredFrameView, WorkspaceControlPage, WorkspaceControlWsFrame,
+    WorkspaceEventFrameView, WorkspaceEventWakeup, WorkspaceEventsQuery,
+};
 pub use fork::{MAX_CONCURRENT_CHILDREN_PER_GOAL, MAX_PROCESS_DEPTH};
 pub use gc::DEFAULT_WORKTREE_TTL_SECS;
 pub use lockbay_store::transcript_page::{TranscriptPage, TranscriptPageQuery};
@@ -91,8 +100,8 @@ pub use phase2_wire::{
     ForkWorkerRequest, ProcessAskView, ProcessMessageRequest, ReplyAskRequest, SpawnProbeRequest,
 };
 pub use phase2b_wire::{
-    GcReport, MergeWorkerRequest, MergeWorkerResponse, ReviewFindingDto, SpawnReviewRequest,
-    SubmitVerdictRequest, VerdictView,
+    GcReport, MergeWorkerRequest, MergeWorkerResponse, ReviewFindingDto, ReviewVerdictView,
+    SpawnReviewRequest, SubmitVerdictRequest, VerdictView,
 };
 pub use policy_gate::{GateDecision, PolicyContext, PolicyGate, PolicyGateError};
 pub use process_log::{ProcessLogBinding, ProcessLogLimits, ProcessLogStore};

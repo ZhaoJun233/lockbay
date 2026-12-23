@@ -63,7 +63,7 @@ pub struct SubmitVerdictRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct VerdictView {
+pub struct ReviewVerdictView {
     pub verdict_id: String,
     pub goal_id: String,
     pub reviewer_process_id: String,
@@ -75,7 +75,7 @@ pub struct VerdictView {
     pub created_at: String,
 }
 
-impl From<ProcessVerdictRecord> for VerdictView {
+impl From<ProcessVerdictRecord> for ReviewVerdictView {
     fn from(rec: ProcessVerdictRecord) -> Self {
         Self {
             verdict_id: rec.verdict_id,
@@ -99,6 +99,9 @@ impl From<ProcessVerdictRecord> for VerdictView {
         }
     }
 }
+
+/// 既有调用方使用的别名，与 `ReviewVerdictView` 同型。
+pub type VerdictView = ReviewVerdictView;
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

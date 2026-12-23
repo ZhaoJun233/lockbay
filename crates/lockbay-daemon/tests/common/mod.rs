@@ -250,6 +250,55 @@ pub(crate) async fn recv_event(ws: &mut WsStream, kind: &str) -> Result<Value, B
     .await?
 }
 
+pub(crate) async fn control_snapshot(
+    daemon: &Daemon,
+    ws_id: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let res = daemon
+        .req(
+            "GET",
+            &format!("/api/workspaces/{ws_id}/agent-os/snapshot"),
+            None,
+            &[],
+        )
+        .await?;
+    if res.status != 200 {
+        return Err(format!("snapshot failed: {} {}", res.status, res.text).into());
+    }
+    res.json()
+}
+
+pub(crate) async fn connect_control(
+    daemon: &Daemon,
+    ws_id: &str,
+    epoch: &str,
+    after_seq: &str,
+) -> Result<WsStream, Box<dyn Error>> {
+    let ticket = daemon.ws_ticket().await?;
+    let url = daemon.ws_url(&format!(
+        "/ws/events/{ws_id}?ticket={ticket}&epoch={epoch}&after_seq={after_seq}"
+    ));
+    Ok(ws_connect(&url, "http://127.0.0.1:5173").await?)
+}
+
+pub(crate) async fn recv_control_event(
+    ws: &mut WsStream,
+    kind: &str,
+) -> Result<Value, Box<dyn Error>> {
+    timeout(Duration::from_secs(10), async {
+        while let Some(item) = ws.next().await {
+            if let Message::Text(text) = item? {
+                let val: Value = serde_json::from_str(text.as_str())?;
+                if val["type"].as_str() == Some("event") && val["kind"].as_str() == Some(kind) {
+                    return Ok(val);
+                }
+            }
+        }
+        Err(format!("control stream closed before event `{kind}`").into())
+    })
+    .await?
+}
+
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
     let out = std::process::Command::new("git")
         .args(args)

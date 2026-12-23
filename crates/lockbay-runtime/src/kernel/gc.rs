@@ -129,9 +129,12 @@ impl AgentOsKernel {
                 for proc_rec in procs {
                     if proc_rec.state.is_live() && !live.contains(&proc_rec.process_id) {
                         self.inner.tokens.revoke_process(&proc_rec.process_id);
-                        board
-                            .cancel_open_asks(&proc_rec.process_id)
-                            .map_err(map_board_err)?;
+                        super::control_events::cancel_open_asks(
+                            &self.inner,
+                            &mut board,
+                            &goal.workspace_id,
+                            &proc_rec.process_id,
+                        )?;
                         reap_in_db(
                             &self.inner,
                             &mut board,
@@ -166,13 +169,13 @@ impl AgentOsKernel {
                         .map_err(|_| E::Conflict("root registry poisoned".into()))?
                         .contains_key(&goal.goal_id);
                     if !has_live_root {
-                        let failed = board
-                            .fail_goal_with_session_meta(
-                                &goal.goal_id,
-                                "daemon_restart_interrupted",
-                                true,
-                            )
-                            .map_err(map_board_err)?;
+                        let failed = super::control_events::fail_goal_with_session_meta(
+                            &self.inner,
+                            &mut board,
+                            &goal.goal_id,
+                            "daemon_restart_interrupted",
+                            true,
+                        )?;
                         let view = super::session_meta::goal_view_with_meta(&board, failed, None)?;
                         self.inner.emit(KernelNotice::GoalUpdated {
                             workspace_id: goal.workspace_id.clone(),

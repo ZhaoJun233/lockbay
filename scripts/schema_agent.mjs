@@ -221,7 +221,7 @@ export function checkAgent(schemas, ts) {
     }
   }
   for (const [key, node] of declarations) {
-    if (typeof node === "string" || key.startsWith("protocol.") || inferAliases.has(key)) continue;
+    if (typeof node === "string" || key.startsWith("protocol.") || key.startsWith("agentOsControl.") || inferAliases.has(key)) continue;
     if (
       [
         "agentOs.StageModeSchema",

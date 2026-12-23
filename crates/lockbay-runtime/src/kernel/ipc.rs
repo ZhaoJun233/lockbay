@@ -3,7 +3,7 @@ use super::{
     phase2_wire::{AskParentRequest, ProcessAskView, ReplyAskRequest},
     redaction::redact_text,
     rpc_wire::KernelNotice,
-    service::{AgentOsKernel, KernelInner},
+    service::AgentOsKernel,
     token::ProcessClaims,
     wire::ProcessView,
 };
@@ -12,65 +12,9 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{CapMask, GoalId, ProcessState};
-use lockbay_store::{NewProcessAsk, ProcessAskRecord};
+use lockbay_store::NewProcessAsk;
 use serde_json::json;
-use std::{path::Path, sync::Arc};
-
-fn deliver_answer(
-    inner: &Arc<KernelInner>,
-    db: &Path,
-    ws_id: &str,
-    ask: &ProcessAskRecord,
-    answer: &str,
-) -> Result<ProcessAskView> {
-    let trimmed = answer.trim();
-    if trimmed.is_empty() {
-        return Err(E::Invalid("answer must be non-empty".into()));
-    }
-    let lock = inner.coord.goal_lock(&ask.goal_id);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if !inner
-        .coord
-        .process_valid(&ask.from_process_id, &ask.goal_id)
-    {
-        return Err(E::Forbidden(
-            "Process permission epoch is stale; answer rejected".into(),
-        ));
-    }
-    let safe_answer = redact_text(trimmed);
-    let mut board = crate::kernel::board_pool::checkout(db).map_err(map_board_err)?;
-    let answered = board
-        .reply_ask(&ask.ask_id, &safe_answer)
-        .map_err(map_board_err)?;
-    if let Some(rec) = board
-        .get_process(&ask.from_process_id)
-        .map_err(map_board_err)?
-        && matches!(rec.state, ProcessState::WaitingInput | ProcessState::Paused)
-    {
-        let resumed = board
-            .update_process_state(&ask.from_process_id, &state_only(ProcessState::Running))
-            .map_err(map_board_err)?;
-        inner.emit(KernelNotice::ProcessUpdated {
-            workspace_id: ws_id.to_owned(),
-            payload: ProcessView::from(resumed),
-        });
-    }
-    drop(board);
-
-    record_status_event(
-        inner,
-        db,
-        &ask.goal_id,
-        &ask.from_process_id,
-        json!({ "event": "ask_answered", "ask_id": ask.ask_id, "from_process_id": ask.from_process_id.as_str(), "answer": safe_answer }),
-    );
-    if let Some(child_arc) = inner.children.get(&ask.from_process_id) {
-        let mut child = child_arc.lock().unwrap_or_else(|e| e.into_inner());
-        child.clock.resume();
-        let _ = child.send_line(&format!("[ANSWER ask_id={}] {safe_answer}", ask.ask_id));
-    }
-    Ok(ProcessAskView::from(answered))
-}
+use std::path::Path;
 
 impl AgentOsKernel {
     pub fn ask_parent(
@@ -99,21 +43,33 @@ impl AgentOsKernel {
             )));
         }
         let ask_id = format!("ask-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let mut ask = board
-            .create_ask(&NewProcessAsk {
+        let mut ask = super::control_events::create_ask(
+            &self.inner,
+            &mut board,
+            &claims.workspace_id,
+            &NewProcessAsk {
                 ask_id: ask_id.clone(),
                 goal_id: claims.goal_id.clone(),
                 from_process_id: claims.process_id.clone(),
                 to_process_id: proc_rec.parent_id,
                 question: redact_text(question),
-            })
-            .map_err(map_board_err)?;
+            },
+        )?;
         if req.escalate_to_user {
-            ask = board.escalate_ask(&ask_id).map_err(map_board_err)?;
+            ask = super::control_events::escalate_ask(
+                &self.inner,
+                &mut board,
+                &claims.workspace_id,
+                &ask_id,
+            )?;
         }
-        let waiting = board
-            .update_process_state(&claims.process_id, &state_only(ProcessState::WaitingInput))
-            .map_err(map_board_err)?;
+        let waiting = super::control_events::update_process_state(
+            &self.inner,
+            &mut board,
+            &claims.workspace_id,
+            &claims.process_id,
+            &state_only(ProcessState::WaitingInput),
+        )?;
         drop(board);
 
         if let Some(child_arc) = self.inner.children.get(&claims.process_id) {
@@ -184,7 +140,12 @@ impl AgentOsKernel {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if req.escalate_to_user && answer_opt.is_none() {
-            let escalated = board.escalate_ask(&req.ask_id).map_err(map_board_err)?;
+            let escalated = super::control_events::escalate_ask(
+                &self.inner,
+                &mut board,
+                &claims.workspace_id,
+                &req.ask_id,
+            )?;
             drop(board);
             let view = ProcessAskView::from(escalated);
             record_status_event(
@@ -204,7 +165,7 @@ impl AgentOsKernel {
         let answer = answer_opt.ok_or_else(|| {
             E::Invalid("reply requires non-empty answer or escalate_to_user".into())
         })?;
-        deliver_answer(&self.inner, &db, &claims.workspace_id, &ask, answer)
+        super::ask_deliver::deliver_answer(&self.inner, &db, &claims.workspace_id, &ask, answer)
     }
 
     pub fn reply_ask_desktop(
@@ -228,7 +189,7 @@ impl AgentOsKernel {
             return Err(E::Forbidden("Ask does not belong to this workspace".into()));
         }
         drop(board);
-        deliver_answer(&self.inner, &db, workspace_id, &ask, answer)
+        super::ask_deliver::deliver_answer(&self.inner, &db, workspace_id, &ask, answer)
     }
 
     pub fn list_asks(

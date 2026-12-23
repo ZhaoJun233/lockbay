@@ -2,6 +2,7 @@ mod api;
 mod artifacts;
 mod asks;
 mod auth;
+mod control_ws;
 mod discovery;
 mod edit_request;
 mod events;

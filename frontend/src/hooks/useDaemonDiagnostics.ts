@@ -29,13 +29,15 @@ export function useDaemonDiagnostics(baseUrl: string, ready: boolean) {
     void refresh();
     const timer = window.setInterval(refresh, 15000);
     window.addEventListener("focus", refresh);
-    const unsubscribe = subscribeAgentOsEvent((event) => {
-      if (
-        event.type === "goal_updated" ||
-        event.type === "process_updated" ||
-        event.type === "process_reaped"
-      )
+    const unsubscribe = subscribeAgentOsEvent((notification) => {
+      if (notification.type === "snapshot") {
         void refresh();
+        return;
+      }
+      const { kind } = notification.event;
+      if (kind === "goal_updated" || kind === "process_updated" || kind === "process_reaped") {
+        void refresh();
+      }
     });
     return () => {
       seq.current++;

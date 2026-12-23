@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { AgentOsWsEventSchema } from "./agentOsPayloads";
 import {
   type WorkspaceInfo,
   WorkspaceInfoSchema,
@@ -202,7 +201,7 @@ const LegacyWsEventSchema = z
   .readonly();
 type LegacyWsEvent = z.infer<typeof LegacyWsEventSchema>;
 
-export const WsEventSchema = z.union([LegacyWsEventSchema, AgentOsWsEventSchema]);
+export const WsEventSchema = LegacyWsEventSchema;
 export type WsEvent = z.infer<typeof WsEventSchema>;
 export type ScopedWsEvent = Exclude<LegacyWsEvent, { readonly type: "workspaces_changed" }>;
 

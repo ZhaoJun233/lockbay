@@ -78,7 +78,7 @@ fn initialize(path: &Path, create: bool) -> Result<Connection, BoardError> {
     db.execute_batch("PRAGMA synchronous=NORMAL")
         .map_err(StoreError::from)?;
     match version {
-        0..=2 => {
+        0..=3 => {
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
@@ -101,6 +101,11 @@ fn initialize(path: &Path, create: bool) -> Result<Connection, BoardError> {
                 tx.pragma_update(None, "user_version", 3)
                     .map_err(StoreError::from)?;
             }
+            if version_of(&tx)? == 3 {
+                crate::migration_v4::upgrade_to_v4(&tx)?;
+                tx.pragma_update(None, "user_version", 4)
+                    .map_err(StoreError::from)?;
+            }
             validate(&tx)?;
             tx.commit().map_err(StoreError::from)?;
         }
@@ -121,14 +126,15 @@ pub(crate) fn table_columns(
 }
 fn version_of(db: &Connection) -> Result<i32, StoreError> {
     let v: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=crate::migration_v3::CURRENT_USER_VERSION).contains(&v) {
+    if !(0..=crate::migration_v4::CURRENT_USER_VERSION).contains(&v) {
         return Err(io::Error::other(format!("unsupported blackboard user_version {v}")).into());
     }
     Ok(v)
 }
 pub(crate) fn check_reader(db: &Connection) -> Result<(), StoreError> {
     match version_of(db)? {
-        3 => validate(db),
+        4 => validate(db),
+        3 => validate_v3_reader(db),
         2 => validate_v2_reader(db),
         1 => crate::migration_validate_legacy::validate_v1_reader(db),
         _ => crate::migration_validate_legacy::validate_legacy_reader(db),
@@ -151,6 +157,14 @@ fn validate_common(db: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 fn validate(db: &Connection) -> Result<(), StoreError> {
+    validate_common(db)?;
+    crate::migration_validate::validate_columns(db, true)?;
+    crate::migration_validate_v2::validate_v2(db)?;
+    crate::migration_validate_v3::validate_v3(db)?;
+    crate::migration_validate_v4::validate_v4(db)?;
+    Ok(())
+}
+fn validate_v3_reader(db: &Connection) -> Result<(), StoreError> {
     validate_common(db)?;
     crate::migration_validate::validate_columns(db, true)?;
     crate::migration_validate_v2::validate_v2(db)?;

@@ -78,10 +78,13 @@ fn collect_goal_ids(inner: &KernelInner, target: &ShutdownTarget, board: Option<
     ids
 }
 #[rustfmt::skip]
-fn cancel_goal_asks(board: &mut Blackboard, goal_id: &GoalId) -> Result<(), String> {
+fn cancel_goal_asks(inner: &KernelInner, ws_id: &str, board: &mut Blackboard, goal_id: &GoalId) -> Result<(), String> {
     let procs = board.list_processes(goal_id).map_err(|e| format!("list processes failed for {goal_id}: {e}"))?;
     for rec in procs {
-        if rec.state.is_live() { board.cancel_open_asks(&rec.process_id).map_err(|e| format!("cancel ask failed for {}: {e}", rec.process_id))?; }
+        if rec.state.is_live() {
+            super::control_events::cancel_open_asks(inner, board, ws_id, &rec.process_id)
+                .map_err(|e| format!("cancel ask failed for {}: {e}", rec.process_id))?;
+        }
     }
     Ok(())
 }
@@ -125,7 +128,7 @@ fn shutdown_workspace(kernel: &AgentOsKernel, target: &ShutdownTarget, notify: &
     let mut report = WorkspaceShutdownReport { workspace_id: target.workspace_id.clone(), stopped_goals: 0, stopped_slots: 0, failed: Vec::new(), remaining: 0 };
     let mut board = match open_board(&target.repo_root) { Ok(board) => board, Err(err) => { add_failure(&mut report, "ledger", err); None } };
     for gid in collect_goal_ids(inner, target, board.as_deref(), &mut report) {
-        if let Some(board) = board.as_mut() && let Err(err) = cancel_goal_asks(board, &gid) {
+        if let Some(board) = board.as_mut() && let Err(err) = cancel_goal_asks(inner, &target.workspace_id, board, &gid) {
             add_failure(&mut report, gid.as_str(), format!("cancel asks failed: {err}"));
         }
         match kernel.cancel_goal(&target.repo_root, &gid) {

@@ -4,7 +4,6 @@ use super::{
     },
     handoff::reap_in_db,
     phase2b_wire::{SpawnReviewRequest, SubmitVerdictRequest, VerdictView},
-    redaction::redact_text,
     review_bundle::{
         build_review_bundle, read_review_bundle, remove_review_bundle, write_review_bundle,
     },
@@ -20,29 +19,11 @@ use crate::{
 };
 use lockbay_core::{
     CapMask, ContextMode, GoalId, ProcessId, ProcessKind, ProcessState, ReviewVerdict,
-    ReviewVerdictStatus, TranscriptKind,
+    TranscriptKind,
 };
 use lockbay_store::{NewProcessVerdict, NewTranscriptEvent};
 use serde_json::json;
 use std::path::Path;
-
-fn parse_verdict_status(raw: &str) -> Result<ReviewVerdictStatus> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "PASS" => Ok(ReviewVerdictStatus::Pass),
-        "NEEDS_FIX" => Ok(ReviewVerdictStatus::NeedsFix),
-        _ => Err(E::Invalid(format!(
-            "Unsupported verdict status '{raw}'; expected pass or needs_fix"
-        ))),
-    }
-}
-
-fn sanitize_verdict(verdict: &mut ReviewVerdict) {
-    verdict.summary = redact_text(&verdict.summary);
-    for finding in &mut verdict.findings {
-        finding.message = redact_text(&finding.message);
-        finding.location = finding.location.take().map(|l| redact_text(&l));
-    }
-}
 
 impl AgentOsKernel {
     pub fn spawn_review(
@@ -141,7 +122,7 @@ impl AgentOsKernel {
         if !claims.cap_mask.contains(CapMask::VERDICT) || claims.kind != ProcessKind::Reviewer {
             return Err(E::Forbidden("process lacks VERDICT capability".into()));
         }
-        let status = parse_verdict_status(&req.status)?;
+        let status = super::verdict_util::parse_verdict_status(&req.status)?;
         let mut verdict = ReviewVerdict {
             status,
             summary: req.summary.trim().to_owned(),
@@ -152,7 +133,7 @@ impl AgentOsKernel {
                 "Verdict requires non-empty summary and at least one finding for NEEDS_FIX".into(),
             ));
         }
-        sanitize_verdict(&mut verdict);
+        super::verdict_util::sanitize_verdict(&mut verdict);
         let bundle = read_review_bundle(repo_root, &claims.goal_id, &claims.process_id);
         let target_raw = req
             .target_process_id
@@ -171,16 +152,19 @@ impl AgentOsKernel {
         let verdict_id = format!("vrd-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let db = db_path(repo_root)?;
         let mut board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
-        let stored = board
-            .record_verdict(&NewProcessVerdict {
+        let stored = super::control_events::record_verdict(
+            &self.inner,
+            &mut board,
+            &claims.workspace_id,
+            &NewProcessVerdict {
                 verdict_id,
                 goal_id: claims.goal_id.clone(),
                 reviewer_process_id: claims.process_id.clone(),
                 target_process_id,
                 verdict,
                 snapshot_commit,
-            })
-            .map_err(map_board_err)?;
+            },
+        )?;
         let view = VerdictView::from(stored);
         let summary = format!("Verdict {}: {}", view.status, view.summary);
         // 签收裁决后立即触发 Reviewer Stage-1 + Stage-2 即时回收（强杀进程树、吊销令牌、清理审查包）。
@@ -192,7 +176,14 @@ impl AgentOsKernel {
             child.kill_tree();
         }
         self.inner.tokens.revoke_process(&claims.process_id);
-        let _ = board.cancel_open_asks(&claims.process_id);
+        if let Err(error) = super::control_events::cancel_open_asks(
+            &self.inner,
+            &mut board,
+            &claims.workspace_id,
+            &claims.process_id,
+        ) {
+            tracing::error!(%error, "review verdict ask cancel failed");
+        }
         let _ = reap_in_db(
             &self.inner,
             &mut board,

@@ -17,6 +17,7 @@ const termTracker = vi.hoisted(() => ({
 vi.mock("../src/services/wsClient", async (original) => ({
   ...(await original<typeof import("../src/services/wsClient")>()),
   createEventsSocket: () => ({ dispose() {} }),
+  createWorkspaceControlSocket: () => ({ dispose() {}, getCursor: () => null }),
 }));
 
 vi.mock("../src/services/transcriptWs", async (original) => ({

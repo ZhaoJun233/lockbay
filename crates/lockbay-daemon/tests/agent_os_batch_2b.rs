@@ -1,8 +1,8 @@
 mod common;
 
 use common::{
-    Daemon, TestResult, git, init_repo, process_exec_rows, raw_http, recv_event,
-    trusted_scripts_env, worktree_records, ws_connect,
+    Daemon, TestResult, connect_control, control_snapshot, git, init_repo, process_exec_rows,
+    raw_http, recv_control_event, trusted_scripts_env, worktree_records,
 };
 use lockbay_core::{CapMask, IsolationMode, PermissionMode, ProcessKind};
 use lockbay_runtime::kernel::{
@@ -18,8 +18,6 @@ use std::{
 };
 use tempfile::tempdir;
 use tokio::time::sleep;
-
-const ORIGIN: &str = "http://127.0.0.1:5173";
 
 fn find_python() -> Result<String, Box<dyn Error>> {
     for bin in ["python", "python3"] {
@@ -535,15 +533,6 @@ for _ in sys.stdin:
         ],
     )
     .await?;
-    let ticket = daemon.ws_ticket().await?;
-    let mut ev_ws = ws_connect(
-        &daemon.ws_url(&format!(
-            "/ws/events?parent_pid={}&ticket={ticket}",
-            std::process::id()
-        )),
-        ORIGIN,
-    )
-    .await?;
 
     let goal = daemon
         .req(
@@ -850,7 +839,11 @@ for _ in sys.stdin:
     .await?;
     assert_eq!(empty_findings.status, 400);
 
-    // Reviewer 1 提交结构化 NEEDS_FIX -> 广播 review_completed + 立即回收 Reviewer 1 + 吊销令牌 + 回传 Root。
+    // Reviewer 1 提交结构化 NEEDS_FIX -> 控制面 review_completed + 立即回收 Reviewer 1 + 吊销令牌 + 回传 Root。
+    let snap = control_snapshot(&daemon, &daemon.ws_id).await?;
+    let epoch = snap["epoch"].as_str().ok_or("missing epoch")?;
+    let watermark = snap["watermark"].as_str().ok_or("missing watermark")?;
+    let mut ev_ws = connect_control(&daemon, &daemon.ws_id, epoch, watermark).await?;
     let v1 = run_kernel_cli(
         &daemon.origin,
         &rev1_pid,
@@ -867,7 +860,7 @@ for _ in sys.stdin:
     )?;
     assert_eq!(v1["status"], "NEEDS_FIX");
     assert_eq!(v1["target_process_id"], w1_pid);
-    let ev = recv_event(&mut ev_ws, "review_completed").await?;
+    let ev = recv_control_event(&mut ev_ws, "review_completed").await?;
     assert_eq!(ev["payload"]["status"], "NEEDS_FIX");
     wait_proc_state(&daemon, &gid, &rev1_pid, "REAPED").await?;
 

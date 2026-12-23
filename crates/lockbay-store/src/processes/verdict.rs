@@ -1,84 +1,21 @@
-use super::{record, require_process};
-use crate::{
-    Blackboard, BoardError, StoreError,
-    goals::{now_utc, require_goal},
+use super::{
+    record::{self, NewProcessVerdict, ProcessVerdictRecord},
+    verdict_ops::{self, VERDICT_COLS},
 };
-use lockbay_core::{GoalId, ProcessId, ProcessKind};
-use record::{NewProcessVerdict, ProcessVerdictRecord};
-use rusqlite::{TransactionBehavior, params};
-
-const VERDICT_COLS: &str = "verdict_id,goal_id,reviewer_process_id,target_process_id,status,\
-summary,findings_json,snapshot_commit,created_at";
+use crate::{Blackboard, BoardError, StoreError, goals::require_goal};
+use lockbay_core::GoalId;
+use rusqlite::TransactionBehavior;
 
 impl Blackboard {
     pub fn record_verdict(
         &mut self,
         input: &NewProcessVerdict,
     ) -> Result<ProcessVerdictRecord, BoardError> {
-        if input.verdict_id.trim().is_empty() || !input.verdict.is_valid() {
-            return Err(BoardError::Validation(
-                "Verdict requires non-empty id, summary, and findings for NEEDS_FIX".into(),
-            ));
-        }
-        let findings_json =
-            serde_json::to_string(&input.verdict.findings).map_err(StoreError::from)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
-        let reviewer = require_process(&tx, &input.reviewer_process_id)?;
-        if reviewer.goal_id != input.goal_id || reviewer.kind != ProcessKind::Reviewer {
-            return Err(BoardError::Validation(
-                "Only a reviewer process in the same goal can submit a verdict".into(),
-            ));
-        }
-        if !reviewer.state.is_live() {
-            return Err(BoardError::Conflict(
-                "Reviewer process is no longer live".into(),
-            ));
-        }
-        let existing_count: i64 = tx
-            .query_row(
-                "SELECT COUNT(1) FROM process_verdicts WHERE reviewer_process_id = ?1;",
-                [input.reviewer_process_id.as_str()],
-                |row| row.get(0),
-            )
-            .map_err(StoreError::from)?;
-        if existing_count > 0 {
-            return Err(BoardError::Conflict(
-                "Reviewer process has already submitted a verdict".into(),
-            ));
-        }
-        if let Some(target_id) = &input.target_process_id {
-            let target = require_process(&tx, target_id)?;
-            if target.goal_id != input.goal_id {
-                return Err(BoardError::Validation(
-                    "Target process must belong to the same goal".into(),
-                ));
-            }
-        }
-        let now = now_utc(&tx)?;
-        tx.execute(
-            "INSERT INTO process_verdicts (verdict_id,goal_id,reviewer_process_id,\
-             target_process_id,status,summary,findings_json,snapshot_commit,created_at) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9);",
-            params![
-                input.verdict_id,
-                input.goal_id.as_str(),
-                input.reviewer_process_id.as_str(),
-                input.target_process_id.as_ref().map(ProcessId::as_str),
-                input.verdict.status.as_str(),
-                input.verdict.summary,
-                findings_json,
-                input.snapshot_commit,
-                now,
-            ],
-        )
-        .map_err(StoreError::from)?;
-        let sql = format!("SELECT {VERDICT_COLS} FROM process_verdicts WHERE verdict_id = ?1;");
-        let created = tx
-            .query_row(&sql, [&input.verdict_id], record::map_verdict_row)
-            .map_err(StoreError::from)??;
+        let created = verdict_ops::record_verdict_tx(&tx, input)?;
         tx.commit().map_err(StoreError::from)?;
         Ok(created)
     }
@@ -106,8 +43,8 @@ mod tests {
     use super::*;
     use crate::{NewGoal, NewProcess, ProcessStatePatch, usage::Limits};
     use lockbay_core::{
-        CapMask, ContextMode, IsolationMode, PermissionMode, ProcessState, ReviewVerdict,
-        ReviewVerdictStatus,
+        CapMask, ContextMode, IsolationMode, PermissionMode, ProcessId, ProcessKind, ProcessState,
+        ReviewVerdict, ReviewVerdictStatus,
     };
     use tempfile::tempdir;
 

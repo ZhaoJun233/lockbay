@@ -61,7 +61,11 @@ impl AgentOsKernel {
         }
         self.inner.tokens.revoke_process(proc_id);
         self.inner.coord.forget_process(proc_id);
-        let _ = board.cancel_open_asks(proc_id);
+        if let Err(error) =
+            super::control_events::cancel_open_asks(&self.inner, &mut board, &ws, proc_id)
+        {
+            tracing::error!(%error, "cancel process ask failed");
+        }
         reap_in_db(
             &self.inner,
             &mut board,

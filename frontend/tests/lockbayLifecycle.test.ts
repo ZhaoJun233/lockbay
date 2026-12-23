@@ -11,7 +11,10 @@ const mocks = vi.hoisted(() => ({
   tasks: vi.fn<() => Promise<never[]>>(),
   destroy: vi.fn(),
   stop: vi.fn(),
-  socket: vi.fn<(options: { onEvent: (event: WsEvent) => void }) => { dispose(): void }>(),
+  socket:
+    vi.fn<
+      (options: { onEvent: (event: WsEvent) => void; onLagged?: () => void }) => { dispose(): void }
+    >(),
 }));
 const workspace = {
   workspace_id: "ws-fixture",
@@ -57,7 +60,10 @@ vi.mock("../src/services/apiClient", async (load) => ({
     stopOrchestrator: mocks.stop,
   }),
 }));
-vi.mock("../src/services/wsClient", () => ({ createEventsSocket: mocks.socket }));
+vi.mock("../src/services/wsClient", () => ({
+  createEventsSocket: mocks.socket,
+  createWorkspaceControlSocket: () => ({ dispose: () => {}, getCursor: () => null }),
+}));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ destroy: mocks.destroy, onCloseRequested: async () => () => {} }),
 }));
@@ -135,6 +141,16 @@ it("does not replace an observed workspace change with a slow health snapshot", 
     await refresh;
   });
   expect(state.workspace?.head_commit).toBe("merged");
+});
+
+it("refreshAll runs when the legacy events socket signals a Lagged close", async () => {
+  const socket = mocks.socket.mock.lastCall?.[0];
+  expect(typeof socket?.onLagged).toBe("function");
+  const callsBefore = mocks.tasks.mock.calls.length;
+  await act(async () => {
+    socket?.onLagged?.();
+  });
+  await vi.waitFor(() => expect(mocks.tasks.mock.calls.length).toBeGreaterThan(callsBefore));
 });
 
 it("asks again after both stop and window destruction fail", async () => {

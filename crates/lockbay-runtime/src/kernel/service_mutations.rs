@@ -10,7 +10,7 @@ use crate::{
     artifacts::{ArtifactError as E, Result},
     tasks::{logs::db_path, map_board_err},
 };
-use lockbay_core::{GoalId, GoalState, ProcessState};
+use lockbay_core::{GoalId, ProcessState};
 use lockbay_store::WorktreeRecordState;
 
 use serde_json::json;
@@ -115,6 +115,17 @@ impl AgentOsKernel {
         let _cleanup_guard = cleanup
             .lock()
             .map_err(|_| E::Conflict("cleanup lock poisoned".into()))?;
+        let db = db_path(repo_root)?;
+        {
+            let board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
+            let goal = board
+                .get_goal(goal_id)
+                .map_err(map_board_err)?
+                .ok_or_else(|| E::Missing(goal_id.to_string()))?;
+            if goal.state.is_terminal() {
+                return Err(E::Conflict(format!("Goal {goal_id} is terminal")));
+            }
+        }
         self.inner
             .children
             .cancel_goal_children(&self.inner, goal_id)?;
@@ -136,21 +147,19 @@ impl AgentOsKernel {
         }
         self.inner.tokens.revoke_goal(goal_id);
 
-        let db = db_path(repo_root)?;
         let mut board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
+        let mut ws = String::new();
         if let Some(proc_id)=&killed_pid {
         let goal=board.get_goal(goal_id).map_err(map_board_err)?.ok_or_else(||E::Missing(goal_id.to_string()))?;
-        super::handoff::reap_in_db(&self.inner,&mut board,&goal.workspace_id,proc_id,(ProcessState::Cancelled,"Cancelled by user".into()))?;
+        ws = goal.workspace_id.clone();
+        super::handoff::reap_in_db(&self.inner,&mut board,&ws,proc_id,(ProcessState::Cancelled,"Cancelled by user".into()))?;
         }
-        let updated = board
-            .update_goal_state(goal_id, GoalState::Cancelled)
-            .map_err(map_board_err)?;
-        let ws = updated.workspace_id.clone();
+        let updated = super::control_events::cancel_goal_with_session_meta(&self.inner, &mut board, goal_id)?;
+        if ws.is_empty() { ws = updated.workspace_id.clone(); }
         drop(board);
         archive_goal_worktrees(repo_root, goal_id, WorktreeRecordState::CancelledRetained, "cancelled_by_user")?;
         self.inner.budgets.clear_goal(goal_id);
         self.inner.prune_transcript_if_idle(goal_id);
-        super::session_meta::mark_failure(&db, goal_id, "cancelled", false)?;
         if let Some(pid) = killed_pid {
             super::budget_tracker::flush_usage_state(&db, goal_id, &pid)?;
         }

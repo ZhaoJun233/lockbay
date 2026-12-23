@@ -11,10 +11,12 @@ pub mod goals;
 mod migration;
 mod migration_v2;
 mod migration_v3;
+mod migration_v4;
 mod migration_validate;
 mod migration_validate_legacy;
 mod migration_validate_v2;
 mod migration_validate_v3;
+mod migration_validate_v4;
 mod pool_health;
 pub mod process_execs;
 pub mod processes;
@@ -24,6 +26,7 @@ mod task_record;
 pub mod transcript;
 pub mod transcript_page;
 pub mod usage;
+pub mod workspace_events;
 mod workspace_lease;
 pub mod worktree_records;
 mod worktree_snapshot;
@@ -44,6 +47,10 @@ pub use recovery::{Interrupted, recover_interrupted};
 pub use registry::{RegistryDisk, SavedRoots, StoreError};
 pub use task_record::{BoardError, DesignAssets, NewTask, RetryPatch, TaskRecord, TaskStatus};
 pub use transcript::{NewTranscriptEvent, TranscriptEvent};
+pub use workspace_events::{
+    BuiltWorkspaceEvent, EventPrunePolicy, EventPruneReport, WorkspaceAgentOsSnapshotData,
+    WorkspaceAgentOsSnapshotMeta, WorkspaceEventPage, append_event_in_tx,
+};
 pub use workspace_lease::WorkspaceLease;
 pub use worktree_records::{
     NewWorktreeRecord, WorktreeRecord, WorktreeRecordState, WorktreeTransition,
