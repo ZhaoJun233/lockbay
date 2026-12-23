@@ -50,10 +50,18 @@ pub(super) async fn sweep_open_workspaces(app: &App) {
         return;
     };
     let kernel = app.kernel.clone();
+    let leases = app.leases.clone();
     let _ = tokio::task::spawn_blocking(move || {
         for (ws_id, root, _) in workspaces {
-            if let Err(err) = kernel.sweep_orphans_on_startup(&root, &ws_id) {
-                tracing::warn!(workspace_id = %ws_id, error = %err, "startup orphan sweep failed");
+            let lease = match leases.activate(&ws_id) {
+                Ok(lease) => lease,
+                Err(err) => {
+                    tracing::warn!(workspace_id = %ws_id, error = %err, "startup lease allocation failed");
+                    continue;
+                }
+            };
+            if let Err(err) = kernel.reconcile_workspace_once(&ws_id, lease, &root) {
+                tracing::warn!(workspace_id = %ws_id, error = %err, "startup workspace reconcile failed");
             }
         }
     })

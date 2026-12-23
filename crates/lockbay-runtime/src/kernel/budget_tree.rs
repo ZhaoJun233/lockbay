@@ -1,16 +1,18 @@
 use super::{
     budget_children::{kill_over_budget_children, mark_victim_failed},
     budget_tracker::{flush_usage_state, total_goal_exec_ms},
-    gc_worktree::{cleanup_goal_worktrees, workspace_matches},
+    gc_worktree::workspace_matches,
     handoff::record_status_event,
     rpc_wire::{KernelNotice, ProcessUsageView},
     service::{AgentOsKernel, KernelInner},
+    worktree_archive::archive_goal_worktrees,
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{GoalId, ProcessId};
+use lockbay_store::WorktreeRecordState;
 use lockbay_store::usage::{Charge, UsageApply, UsageRequest};
 use serde_json::json;
 use std::{path::Path, sync::Arc};
@@ -130,7 +132,12 @@ pub(super) fn cascade_kill_goal(
             json!({ "event": "budget_exhausted", "goal_id": goal_id.as_str(), "reason": reason }),
         );
     }
-    cleanup_goal_worktrees(repo_root, goal_id)?;
+    archive_goal_worktrees(
+        repo_root,
+        goal_id,
+        WorktreeRecordState::FailedRetained,
+        reason,
+    )?;
     for (ws, pid) in deferred_reaps {
         inner.with_board(&db, |board| {
             super::reap::mark_reaped_in_db(inner, board, &ws, &pid)

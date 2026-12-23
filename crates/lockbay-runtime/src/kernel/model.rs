@@ -153,6 +153,54 @@ pub(super) fn build_root_env(
 }
 
 /// 为 Root 准备执行目录：Worktree 模式强制要求有效 Git 仓库且创建失败直接报错，绝不静默回退主仓。
+pub(super) fn authorize_root_cfg(cfg: &super::root_guard::RootConfig) -> Result<()> {
+    super::provider::authorize_root(&super::provider::RootPolicy {
+        provider: &cfg.preset_id,
+        role: lockbay_core::ProcessKind::Root,
+        isolation: cfg.isolation_mode,
+        permission: cfg.permission_mode,
+        custom_script: cfg
+            .custom_cmd
+            .as_deref()
+            .is_some_and(|cmd| !cmd.trim().is_empty()),
+        trusted_custom_script: true,
+        has_reference_dirs: !cfg.policy_gate.context().scope.reference_dirs().is_empty(),
+    })
+}
+
+pub(super) fn record_root_worktree(
+    board: &lockbay_store::Blackboard,
+    cfg: &super::root_guard::RootConfig,
+    proc_id: &ProcessId,
+    generation: u32,
+) -> Result<()> {
+    let now = super::worktree_archive::now_utc_rfc3339()?;
+    let base = super::worktree_archive::head_oid(&cfg.repo_root)?;
+    let branch = format!("lockbay/{}", proc_id.as_str());
+    super::worktree_archive::record_prepared_worktree(
+        board,
+        &super::worktree_archive::PreparedWorktreeSpec {
+            workspace_id: &cfg.workspace_id,
+            worktree_id: proc_id.as_str(),
+            process_id: Some(proc_id.as_str()),
+            goal_id: Some(cfg.goal_id.as_str()),
+            generation: Some(generation),
+            branch: Some(&branch),
+            base_oid: base.as_deref(),
+            now_rfc3339: &now,
+        },
+    )?;
+    super::worktree_archive::mark_worktree_running(
+        board,
+        super::worktree_archive::WorktreeKey {
+            workspace_id: &cfg.workspace_id,
+            worktree_id: proc_id.as_str(),
+        },
+        &now,
+    )?;
+    Ok(())
+}
+
 pub(super) fn prepare_cwd(
     cfg: &super::root_guard::RootConfig,
     proc_id: &ProcessId,

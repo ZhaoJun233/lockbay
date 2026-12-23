@@ -21,17 +21,22 @@ pub mod drivers;
 mod exec_events;
 mod exec_handle;
 mod exec_launch;
+mod exec_lifecycle;
 mod exec_output;
 mod exit_merge;
 mod finalize;
 mod fork;
 mod gc;
+mod gc_backfill;
+mod gc_reclaim;
+mod gc_records;
 mod gc_worktree;
 mod handoff;
 mod input_queue;
 mod intervention;
 mod intervention_cancel;
 mod ipc;
+mod kernel_inner;
 mod merge_arbiter;
 pub mod model;
 mod monitor_io;
@@ -44,6 +49,7 @@ mod process_log;
 mod provider;
 pub mod provider_probe;
 mod reap;
+mod reconcile_api;
 pub(crate) mod redaction;
 mod resume;
 mod review_bundle;
@@ -69,6 +75,7 @@ mod simulation;
 pub use simulation::{Simulation, SimulationRequest};
 mod verify_cmd;
 pub mod wire;
+pub(crate) mod worktree_archive;
 mod worktree_ledger;
 pub use worktree_ledger::WorktreeLedger;
 
@@ -94,6 +101,7 @@ pub use rpc_wire::{
     KernelNotice, McpCallBody, McpListRequest, ProcessLogView, ProcessReviewView, ProcessUsageView,
     ReapRequest, TranscriptEventView,
 };
+pub use runner::{ReconcileReport, ReconcileRunState};
 pub use service::{AgentOsKernel, KernelNotify};
 pub use shutdown::{
     ShutdownActiveResponse, ShutdownFailure, ShutdownTarget, WorkspaceShutdownReport,

@@ -27,10 +27,10 @@ fn concurrent_first_open_and_unversioned_full_database() -> Test {
         Ok(())
     })?;
     let db = Connection::open(&path)?;
-    assert_eq!(version(&db)?, 2);
+    assert_eq!(version(&db)?, 3);
     db.execute_batch("pragma user_version=0; insert into tasks(task_id,title,prompt,created_at,updated_at) values('legacy','x','y','now','now')")?;
     assert!(Blackboard::new(&path)?.get("legacy")?.is_some());
-    assert_eq!(version(&db)?, 2);
+    assert_eq!(version(&db)?, 3);
     Ok(())
 }
 #[test]
@@ -77,7 +77,7 @@ fn wal_busy_retries_are_bounded() -> Test {
     );
     db.execute_batch("rollback")?;
     drop(Blackboard::new(&path)?);
-    assert_eq!(version(&db)?, 2);
+    assert_eq!(version(&db)?, 3);
     Ok(())
 }
 
@@ -422,7 +422,7 @@ fn fresh_v2_schema_enforces_precision_and_settled_invariants() -> Test {
     let mut board = Blackboard::new(&path)?;
     seed_goal_process(&mut board, "goal-v1", "proc-v1")?;
     let conn = Connection::open(&path)?;
-    assert_eq!(version(&conn)?, 2);
+    assert_eq!(version(&conn)?, 3);
     let columns = meter_columns(&path)?;
     assert_eq!(
         columns,
@@ -495,7 +495,7 @@ fn legacy_tasks_missing_four_columns_upgrades_to_v2() -> Test {
         )?;
     }
     let board = Blackboard::new(&path)?;
-    assert_eq!(version(&Connection::open(&path)?)?, 2);
+    assert_eq!(version(&Connection::open(&path)?)?, 3);
     assert_eq!(
         board.get("legacy")?.map(|task| task.task_id),
         Some("legacy".into())
@@ -539,7 +539,7 @@ fn v1_to_v2_backfills_precision_pending_and_preserves_readings() -> Test {
     )?;
     let board = Blackboard::new(&path)?;
     let conn = Connection::open(&path)?;
-    assert_eq!(version(&conn)?, 2);
+    assert_eq!(version(&conn)?, 3);
     for (request_id, tokens_precision, cost_precision, settled) in [
         ("exact-both", "exact", "exact", 1_i64),
         ("tokens-only", "exact", "missing", 1),
@@ -582,13 +582,16 @@ fn v1_to_v2_backfills_precision_pending_and_preserves_readings() -> Test {
 }
 
 #[test]
-fn future_v3_version_is_rejected_without_rewrite() -> Test {
+fn future_v4_version_is_rejected_without_wal_or_rewrite() -> Test {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("future.db");
     drop(Blackboard::new(&path)?);
     {
         let conn = Connection::open(&path)?;
-        conn.pragma_update(None, "user_version", 3)?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+        assert_eq!(mode, "delete");
+        conn.pragma_update(None, "user_version", 4)?;
     }
     let before = std::fs::read(&path)?;
     assert!(Blackboard::read_snapshot(&path).is_err());
@@ -598,7 +601,18 @@ fn future_v3_version_is_rejected_without_rewrite() -> Test {
         before,
         "future version must not rewrite"
     );
-    assert_eq!(version(&Connection::open(&path)?)?, 3);
+    let names: Vec<String> = std::fs::read_dir(dir.path())?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, std::io::Error>>()?;
+    assert_eq!(
+        names,
+        vec!["future.db"],
+        "future version must not create WAL"
+    );
+    let conn = Connection::open(&path)?;
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    assert_eq!(mode, "delete");
+    assert_eq!(version(&conn)?, 4);
     Ok(())
 }
 
@@ -667,7 +681,7 @@ fn v1_collision_preserves_unrelated_tables_during_upgrade() -> Test {
     }
     let board = Blackboard::new(&path)?;
     let conn = Connection::open(&path)?;
-    assert_eq!(version(&conn)?, 2);
+    assert_eq!(version(&conn)?, 3);
     let preserved: String =
         conn.query_row("SELECT label FROM process_meter_requests_v1;", [], |r| {
             r.get(0)
@@ -1150,5 +1164,637 @@ fn wal_read_snapshot_survives_concurrent_writes_and_checkpoints() -> Test {
         writer_result?;
         Ok(())
     })?;
+    Ok(())
+}
+
+const PROCESSES_V2_DDL: &str = "
+CREATE TABLE processes_v2 (
+    process_id TEXT PRIMARY KEY,
+    goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
+    parent_id TEXT REFERENCES processes(process_id) ON DELETE RESTRICT,
+    kind TEXT NOT NULL CHECK(kind IN ('root','worker','probe','reviewer')),
+    state TEXT NOT NULL CHECK(state IN (
+        'STARTING','RUNNING','PAUSED','WAITING_APPROVAL','WAITING_INPUT',
+        'COMPLETED','FAILED','CANCELLED','REAPED'
+    )),
+    isolation_mode TEXT NOT NULL CHECK(isolation_mode IN (
+        'shared_read_only','shared_read_write','worktree'
+    )),
+    context_mode TEXT NOT NULL CHECK(context_mode IN (
+        'persistent','inherit','fresh'
+    )),
+    cap_mask INTEGER NOT NULL CHECK(cap_mask >= 0),
+    depth INTEGER NOT NULL CHECK(depth >= 0),
+    generation INTEGER NOT NULL CHECK(generation >= 1),
+    preset_id TEXT NOT NULL,
+    model_name TEXT,
+    reasoning_effort TEXT,
+    worktree_path TEXT,
+    snapshot_commit TEXT,
+    exit_summary TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK(kind != 'probe' OR worktree_path IS NULL),
+    CHECK(kind != 'reviewer' OR context_mode = 'fresh')
+) STRICT";
+
+/// 将刚创建的 v3 库降级为真实 v2 结构（移除 v3 表与 `processes.active_exec_seq`）。
+fn downgrade_v3_to_v2(path: &std::path::Path) -> Test {
+    let conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+    conn.execute_batch(PROCESSES_V2_DDL)?;
+    conn.execute_batch(
+        "INSERT INTO processes_v2(process_id,goal_id,parent_id,kind,state,isolation_mode,\
+         context_mode,cap_mask,depth,generation,preset_id,model_name,reasoning_effort,\
+         worktree_path,snapshot_commit,exit_summary,created_at,updated_at) \
+         SELECT process_id,goal_id,parent_id,kind,state,isolation_mode,context_mode,cap_mask,\
+         depth,generation,preset_id,model_name,reasoning_effort,worktree_path,snapshot_commit,\
+         exit_summary,created_at,updated_at FROM processes; \
+         DROP TABLE processes; \
+         ALTER TABLE processes_v2 RENAME TO processes; \
+         CREATE INDEX idx_processes_goal ON processes(goal_id, depth, created_at); \
+         CREATE INDEX idx_processes_parent ON processes(parent_id); \
+         DROP TABLE worktree_records; \
+         DROP TABLE process_execs;",
+    )?;
+    conn.pragma_update(None, "user_version", 2)?;
+    Ok(())
+}
+
+type MeterSnapshot = Vec<(
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    String,
+    String,
+    i64,
+)>;
+
+fn meter_snapshot(path: &std::path::Path) -> Result<MeterSnapshot, Box<dyn Error>> {
+    let conn = Connection::open(path)?;
+    let mut stmt = conn.prepare(
+        "SELECT request_id,tokens,currency,minor,tokens_precision,cost_precision,settled \
+         FROM process_meter_requests ORDER BY request_id;",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn make_cold_legacy_db(path: &std::path::Path, ver: i32) -> Test {
+    let mut board = Blackboard::new(path)?;
+    seed_goal_process(&mut board, "goal-v1", "proc-v1")?;
+    drop(board);
+    downgrade_v3_to_v2(path)?;
+    let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "INSERT INTO process_meter_requests(request_id,goal_id,process_id,tokens,currency,minor,\
+         tokens_precision,cost_precision,settled) \
+         VALUES('cold','goal-v1','proc-v1',42,'USD',7,'exact','exact',1);",
+    )?;
+    conn.pragma_update(None, "user_version", ver)?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+    assert_eq!(mode, "delete");
+    Ok(())
+}
+
+#[test]
+fn v2_to_v3_upgrade_preserves_all_data_and_meter_table() -> Test {
+    use lockbay_store::{NewTask, WorktreeRecord};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v2-upgrade.db");
+    let mut board = Blackboard::new(&path)?;
+    seed_goal_process(&mut board, "goal-v1", "proc-v1")?;
+    board.create(&NewTask {
+        task_id: "task-1".into(),
+        title: "title".into(),
+        prompt: "prompt".into(),
+        design_assets: None,
+        verify_cmd: Some("echo ok".into()),
+        depends_on: vec![],
+    })?;
+    drop(board);
+    {
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(
+            "INSERT INTO process_meter_requests(request_id,goal_id,process_id,tokens,currency,\
+             minor,tokens_precision,cost_precision,settled) \
+             VALUES('r-exact','goal-v1','proc-v1',10,'USD',5,'exact','exact',1); \
+             INSERT INTO process_meter_requests(request_id,goal_id,process_id,settled) \
+             VALUES('r-missing','goal-v1','proc-v1',0);",
+        )?;
+    }
+    let meter_ddl_before: String = Connection::open(&path)?.query_row(
+        "SELECT sql FROM sqlite_schema WHERE name='process_meter_requests';",
+        [],
+        |row| row.get(0),
+    )?;
+    let meter_before = meter_snapshot(&path)?;
+    let conn = Connection::open(&path)?;
+    let task_before: (String, String, String, Option<String>) = conn.query_row(
+        "SELECT task_id,title,prompt,verify_cmd FROM tasks WHERE task_id='task-1';",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let process_before: (String, String, i64, String) = conn.query_row(
+        "SELECT process_id,goal_id,generation,state FROM processes WHERE process_id='proc-v1';",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    drop(conn);
+    downgrade_v3_to_v2(&path)?;
+    {
+        let conn = Connection::open(&path)?;
+        assert_eq!(version(&conn)?, 2);
+        let active: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('processes') WHERE name='active_exec_seq';",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(active, 0, "v2 fixture must not carry active_exec_seq");
+    }
+    let board = Blackboard::new(&path)?;
+    let conn = Connection::open(&path)?;
+    assert_eq!(version(&conn)?, 3);
+    let active: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('processes') WHERE name='active_exec_seq';",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(active, 1);
+    let active_value: Option<i64> = conn.query_row(
+        "SELECT active_exec_seq FROM processes WHERE process_id='proc-v1';",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(active_value, None);
+    let v3_tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' \
+         AND name IN ('worktree_records','process_execs');",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(v3_tables, 2);
+    let meter_ddl_after: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE name='process_meter_requests';",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(meter_ddl_after, meter_ddl_before);
+    assert_eq!(meter_snapshot(&path)?, meter_before);
+    let task_after: (String, String, String, Option<String>) = conn.query_row(
+        "SELECT task_id,title,prompt,verify_cmd FROM tasks WHERE task_id='task-1';",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    assert_eq!(task_after, task_before);
+    let process_after: (String, String, i64, String) = conn.query_row(
+        "SELECT process_id,goal_id,generation,state FROM processes WHERE process_id='proc-v1';",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    assert_eq!(process_after, process_before);
+    assert_eq!(
+        board.list_worktree_records("ws-1")?,
+        Vec::<WorktreeRecord>::new()
+    );
+    assert!(board.list_unreconciled_process_execs()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cold_v0_v1_v2_snapshots_project_v3_tables_without_rewrite() -> Test {
+    use lockbay_store::{ExecRecordKey, NewProcessExec, NewWorktreeRecord, WorktreeRecordState};
+    for ver in [0, 1, 2] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cold.db");
+        make_cold_legacy_db(&path, ver)?;
+        let before = std::fs::read(&path)?;
+        let names_before: Vec<String> = std::fs::read_dir(dir.path())?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, std::io::Error>>()?;
+        assert_eq!(names_before, vec!["cold.db"], "v{ver} cold fixture");
+        {
+            let snapshot = Blackboard::read_snapshot(&path)?;
+            let goal: lockbay_core::GoalId = "goal-v1".parse()?;
+            let report = snapshot.goal_usage_report(&goal)?;
+            assert_eq!(
+                (report.requests, report.tokens),
+                (1, Some(42)),
+                "v{ver} meter projection"
+            );
+            assert!(snapshot.list_worktree_records("ws-1")?.is_empty(), "v{ver}");
+            assert!(snapshot.get_worktree_record("ws-1", "wt-1")?.is_none());
+            assert!(
+                snapshot
+                    .find_worktree_records_by_process("ws-1", "proc-v1")?
+                    .is_empty()
+            );
+            assert!(
+                snapshot
+                    .list_expired_retained_worktrees("ws-1", "2030-01-01T00:00:00Z")?
+                    .is_empty()
+            );
+            let key = ExecRecordKey {
+                process_id: "proc-v1".into(),
+                generation: 1,
+                exec_seq: 1,
+            };
+            assert!(snapshot.get_process_exec(&key)?.is_none());
+            assert!(snapshot.list_unreconciled_process_execs()?.is_empty());
+            let new_rec = NewWorktreeRecord {
+                workspace_id: "ws-1".into(),
+                worktree_id: "wt-1".into(),
+                process_id: Some("proc-v1".into()),
+                goal_id: Some("goal-v1".into()),
+                generation: Some(1),
+                branch: "feat".into(),
+                base_oid: None,
+                snapshot_oid: None,
+                state: WorktreeRecordState::Prepared,
+                retained_at: None,
+                expires_at: None,
+                reason: None,
+                operation_id: None,
+                last_error: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            };
+            assert!(snapshot.insert_worktree_record(&new_rec).is_err());
+            let new_exec = NewProcessExec {
+                process_id: "proc-v1".into(),
+                generation: 1,
+                exec_seq: 1,
+                instance_id: "inst-1".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            };
+            assert!(snapshot.insert_process_exec_launching(&new_exec).is_err());
+        }
+        let names_after: Vec<String> = std::fs::read_dir(dir.path())?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, std::io::Error>>()?;
+        assert_eq!(names_after, names_before, "v{ver} sidecars");
+        assert_eq!(std::fs::read(&path)?, before, "v{ver} bytes");
+        assert_eq!(version(&Connection::open(&path)?)?, ver, "v{ver} version");
+    }
+    Ok(())
+}
+
+fn tamper_v3_table(
+    path: &std::path::Path,
+    table: &str,
+    index_sql: &str,
+    tamper: impl FnOnce(&str) -> String,
+) -> Test {
+    let conn = Connection::open(path)?;
+    let ddl: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1;",
+        [table],
+        |row| row.get(0),
+    )?;
+    let changed = tamper(&ddl);
+    assert_ne!(changed, ddl, "tamper must alter DDL for {table}");
+    conn.execute_batch(&format!("DROP TABLE {table};"))?;
+    conn.execute_batch(&changed)?;
+    if !index_sql.is_empty() {
+        conn.execute_batch(index_sql)?;
+    }
+    Ok(())
+}
+
+const WT_INDEX: &str =
+    "CREATE INDEX idx_wt_records_state_exp ON worktree_records(workspace_id, state, expires_at);";
+const PE_INDEX: &str = "CREATE INDEX idx_proc_execs_state ON process_execs(state, process_id);";
+
+#[test]
+fn v3_records_schema_rejects_tamper_relaxation_views_and_index_drift() -> Test {
+    type Tamper = fn(&str) -> String;
+    let wt_tampers: Vec<(&str, Tamper)> = vec![
+        ("wt_strict", |d| d.replace(") STRICT", ")")),
+        ("wt_state_relax", |d| {
+            d.replace("'prepared','running'", "'prepared','running','bogus'")
+        }),
+        ("wt_state_literal_case", |d| {
+            d.replace("'prepared'", "'PREPARED'")
+        }),
+        ("wt_generation_check", |d| {
+            d.replace("generation >= 1", "generation >= 0")
+        }),
+        ("wt_generation_null_ok", |d| {
+            d.replace("generation IS NULL OR generation >= 1", "1 = 1")
+        }),
+        ("wt_revision_check", |d| {
+            d.replace("revision >= 1", "revision >= 0")
+        }),
+        ("wt_pk_removed", |d| {
+            d.replace("PRIMARY KEY (workspace_id, worktree_id)", "CHECK (1 = 1)")
+        }),
+        ("wt_fk_added", |d| {
+            d.replace(
+                "process_id   TEXT,",
+                "process_id   TEXT REFERENCES processes(process_id),",
+            )
+        }),
+    ];
+    for (name, tamper) in wt_tampers {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        tamper_v3_table(&path, "worktree_records", WT_INDEX, tamper)?;
+        assert!(Blackboard::read_snapshot(&path).is_err(), "{name} reader");
+        assert!(Blackboard::new(&path).is_err(), "{name} writer");
+    }
+    let pe_tampers: Vec<(&str, Tamper)> = vec![
+        ("pe_strict", |d| d.replace(") STRICT", ")")),
+        ("pe_state_relax", |d| {
+            d.replace("'launching','active'", "'launching','active','bogus'")
+        }),
+        ("pe_state_literal_case", |d| {
+            d.replace("'active'", "'ACTIVE'")
+        }),
+        ("pe_os_pid_check", |d| {
+            d.replace("os_pid > 0", "os_pid >= 0")
+        }),
+        ("pe_pair_check", |d| {
+            d.replace(
+                "CHECK((os_pid IS NULL) = (pid_start_token IS NULL))",
+                "CHECK(1 = 1)",
+            )
+        }),
+        ("pe_generation_check", |d| {
+            d.replace("generation >= 1", "generation >= 0")
+        }),
+        ("pe_exec_seq_check", |d| {
+            d.replace("exec_seq >= 1", "exec_seq >= 0")
+        }),
+        ("pe_pk_removed", |d| {
+            d.replace(
+                "PRIMARY KEY (process_id, generation, exec_seq)",
+                "CHECK (1 = 1)",
+            )
+        }),
+    ];
+    for (name, tamper) in pe_tampers {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        tamper_v3_table(&path, "process_execs", PE_INDEX, tamper)?;
+        assert!(Blackboard::read_snapshot(&path).is_err(), "{name} reader");
+        assert!(Blackboard::new(&path).is_err(), "{name} writer");
+    }
+    let shaped = [
+        (
+            "wt_view",
+            "ALTER TABLE worktree_records RENAME TO wt_src; \
+             CREATE VIEW worktree_records AS SELECT * FROM wt_src;",
+        ),
+        (
+            "wt_column",
+            "ALTER TABLE worktree_records RENAME COLUMN last_error TO last_err;",
+        ),
+        (
+            "pe_view",
+            "ALTER TABLE process_execs RENAME TO pe_src; \
+             CREATE VIEW process_execs AS SELECT * FROM pe_src;",
+        ),
+        (
+            "pe_column",
+            "ALTER TABLE process_execs RENAME COLUMN pid_start_token TO pid_token;",
+        ),
+    ];
+    for (name, sql) in shaped {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        Connection::open(&path)?.execute_batch(sql)?;
+        assert!(Blackboard::read_snapshot(&path).is_err(), "{name} reader");
+        assert!(Blackboard::new(&path).is_err(), "{name} writer");
+    }
+    let index_tampers = [
+        (
+            "wt_index_missing",
+            "DROP INDEX idx_wt_records_state_exp;",
+            "SELECT 1;",
+        ),
+        (
+            "wt_index_columns",
+            "DROP INDEX idx_wt_records_state_exp; \
+             CREATE INDEX idx_wt_records_state_exp \
+             ON worktree_records(workspace_id, expires_at, state);",
+            "SELECT 1;",
+        ),
+        (
+            "wt_index_partial",
+            "DROP INDEX idx_wt_records_state_exp; \
+             CREATE INDEX idx_wt_records_state_exp \
+             ON worktree_records(workspace_id, state, expires_at) \
+             WHERE expires_at IS NOT NULL;",
+            "SELECT 1;",
+        ),
+        (
+            "pe_index_missing",
+            "DROP INDEX idx_proc_execs_state;",
+            "SELECT 1;",
+        ),
+        (
+            "pe_index_columns",
+            "DROP INDEX idx_proc_execs_state; \
+             CREATE INDEX idx_proc_execs_state ON process_execs(process_id, state);",
+            "SELECT 1;",
+        ),
+        (
+            "pe_index_unique",
+            "DROP INDEX idx_proc_execs_state; \
+             CREATE UNIQUE INDEX idx_proc_execs_state \
+             ON process_execs(state, process_id);",
+            "SELECT 1;",
+        ),
+    ];
+    for (name, sql, _) in index_tampers {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        Connection::open(&path)?.execute_batch(sql)?;
+        assert!(Blackboard::read_snapshot(&path).is_err(), "{name} reader");
+        assert!(Blackboard::new(&path).is_err(), "{name} writer");
+    }
+    Ok(())
+}
+
+#[test]
+fn v3_equivalent_ddl_case_grouping_and_comments_are_accepted() -> Test {
+    type Tamper = fn(&str) -> String;
+    let wt_variants: Vec<(&str, Tamper)> = vec![
+        ("wt_upper_table", |d| {
+            d.replace(
+                "CREATE TABLE worktree_records",
+                "CREATE TABLE WORKTREE_RECORDS",
+            )
+        }),
+        ("wt_upper_columns", |d| {
+            d.replace("state", "STATE").replace("revision", "REVISION")
+        }),
+        ("wt_nested_state_check", |d| {
+            d.replace("CHECK(state IN (", "CHECK((state IN (")
+                .replace("'unresolved'\n    )),", "'unresolved'\n    ))),")
+        }),
+        ("wt_keywords_and_comments", |d| {
+            d.replace("CHECK(", "cHeCk( /* allowed */ ")
+                .replace(" NOT NULL", " not null")
+        }),
+    ];
+    for (name, tamper) in wt_variants {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        tamper_v3_table(&path, "worktree_records", WT_INDEX, tamper)?;
+        assert!(Blackboard::read_snapshot(&path).is_ok(), "{name} reader");
+        assert!(Blackboard::new(&path).is_ok(), "{name} writer");
+    }
+    let pe_variants: Vec<(&str, Tamper)> = vec![
+        ("pe_upper_table", |d| {
+            d.replace("CREATE TABLE process_execs", "CREATE TABLE PROCESS_EXECS")
+        }),
+        ("pe_upper_columns", |d| {
+            d.replace("state", "STATE")
+                .replace("generation", "GENERATION")
+        }),
+        ("pe_nested_state_check", |d| {
+            d.replace("CHECK(state IN (", "CHECK((state IN (")
+                .replace("'reconciled'\n    )),", "'reconciled'\n    ))),")
+        }),
+        ("pe_nested_pair_check", |d| {
+            d.replace(
+                "CHECK((os_pid IS NULL) = (pid_start_token IS NULL))",
+                "CHECK(((os_pid IS NULL) = (pid_start_token IS NULL)))",
+            )
+        }),
+        ("pe_keywords_and_comments", |d| {
+            d.replace("CHECK(", "cHeCk( /* allowed */ ")
+                .replace(" NOT NULL", " not null")
+        }),
+    ];
+    for (name, tamper) in pe_variants {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.db"));
+        drop(Blackboard::new(&path)?);
+        tamper_v3_table(&path, "process_execs", PE_INDEX, tamper)?;
+        assert!(Blackboard::read_snapshot(&path).is_ok(), "{name} reader");
+        assert!(Blackboard::new(&path).is_ok(), "{name} writer");
+    }
+    Ok(())
+}
+
+#[test]
+fn opened_v3_connection_rejects_missing_v3_tables() -> Test {
+    use lockbay_store::{
+        ExecIdentityBind, ExecRecordKey, NewProcessExec, NewWorktreeRecord, ProcessExecState,
+        WorktreeRecordState, WorktreeTransition,
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("dropped.db");
+    let board = Blackboard::new(&path)?;
+    let admin = Connection::open(&path)?;
+    admin.execute_batch("DROP TABLE worktree_records;")?;
+    assert!(board.list_worktree_records("ws-1").is_err());
+    assert!(board.get_worktree_record("ws-1", "wt-1").is_err());
+    assert!(
+        board
+            .find_worktree_records_by_process("ws-1", "proc-1")
+            .is_err()
+    );
+    assert!(
+        board
+            .list_expired_retained_worktrees("ws-1", "2030-01-01T00:00:00Z")
+            .is_err()
+    );
+    let new_rec = NewWorktreeRecord {
+        workspace_id: "ws-1".into(),
+        worktree_id: "wt-1".into(),
+        process_id: None,
+        goal_id: None,
+        generation: None,
+        branch: "feat".into(),
+        base_oid: None,
+        snapshot_oid: None,
+        state: WorktreeRecordState::Prepared,
+        retained_at: None,
+        expires_at: None,
+        reason: None,
+        operation_id: None,
+        last_error: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    assert!(board.insert_worktree_record(&new_rec).is_err());
+    let transition = WorktreeTransition {
+        workspace_id: "ws-1".into(),
+        worktree_id: "wt-1".into(),
+        expected_revision: Some(1),
+        allowed_from: vec![WorktreeRecordState::Prepared],
+        next_state: WorktreeRecordState::Running,
+        process_id: None,
+        goal_id: None,
+        generation: None,
+        branch: None,
+        base_oid: None,
+        snapshot_oid: None,
+        retained_at: None,
+        expires_at: None,
+        reason: None,
+        operation_id: None,
+        last_error: None,
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    assert!(board.transition_worktree_record(&transition).is_err());
+    admin.execute_batch("DROP TABLE process_execs;")?;
+    let key = ExecRecordKey {
+        process_id: "proc-1".into(),
+        generation: 1,
+        exec_seq: 1,
+    };
+    assert!(board.get_process_exec(&key).is_err());
+    assert!(board.list_unreconciled_process_execs().is_err());
+    let new_exec = NewProcessExec {
+        process_id: "proc-1".into(),
+        generation: 1,
+        exec_seq: 1,
+        instance_id: "inst-1".into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    assert!(board.insert_process_exec_launching(&new_exec).is_err());
+    let bind = ExecIdentityBind {
+        process_id: "proc-1".into(),
+        generation: 1,
+        exec_seq: 1,
+        os_pid: 42,
+        pid_start_token: "token".into(),
+        updated_at: "2026-01-01T00:00:01Z".into(),
+    };
+    assert!(board.bind_process_exec_identity(&bind).is_err());
+    assert!(
+        board
+            .transition_process_exec_state(
+                &key,
+                ProcessExecState::Terminated,
+                "2026-01-01T00:00:02Z"
+            )
+            .is_err()
+    );
     Ok(())
 }

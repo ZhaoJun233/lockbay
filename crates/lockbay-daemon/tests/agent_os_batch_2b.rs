@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    Daemon, TestResult, git, init_repo, raw_http, recv_event, trusted_scripts_env, ws_connect,
+    Daemon, TestResult, git, init_repo, process_exec_rows, raw_http, recv_event,
+    trusted_scripts_env, worktree_records, ws_connect,
 };
 use lockbay_core::{CapMask, IsolationMode, PermissionMode, ProcessKind};
 use lockbay_runtime::kernel::{
@@ -416,8 +417,21 @@ for raw in sys.stdin:
             &[],
         )
         .await?;
-    assert!(proc_worktree_dirs(&repo).is_empty());
-    assert!(proc_git_branches(&repo).is_empty());
+    let records = worktree_records(&repo, &daemon.ws_id)?;
+    assert!(!records.is_empty(), "expected cancelled worktrees archived");
+    for rec in &records {
+        assert_eq!(rec["state"], "cancelled_retained", "record={rec}");
+        assert!(rec["retained_at"].is_string(), "record={rec}");
+        assert!(rec["expires_at"].is_string(), "record={rec}");
+    }
+    assert!(
+        !proc_worktree_dirs(&repo).is_empty(),
+        "cancelled worktrees must be retained by TTL"
+    );
+    assert!(
+        !proc_git_branches(&repo).is_empty(),
+        "cancelled branches must be retained by TTL"
+    );
     daemon.stop().await?;
     Ok(())
 }
@@ -970,8 +984,35 @@ for _ in sys.stdin:
             &[],
         )
         .await?;
-    assert!(proc_worktree_dirs(&repo).is_empty());
-    assert!(proc_git_branches(&repo).is_empty());
+    let records = worktree_records(&repo, &daemon.ws_id)?;
+    assert!(
+        !records.is_empty(),
+        "expected cancelled worker worktrees archived"
+    );
+    for rec in &records {
+        assert!(
+            matches!(
+                rec["state"].as_str(),
+                Some(
+                    "cancelled_retained"
+                        | "failed_retained"
+                        | "crash_retained"
+                        | "conflict_retained"
+                )
+            ),
+            "record={rec}"
+        );
+        assert!(rec["retained_at"].is_string(), "record={rec}");
+        assert!(rec["expires_at"].is_string(), "record={rec}");
+    }
+    assert!(
+        !proc_worktree_dirs(&repo).is_empty(),
+        "cancelled worker worktrees must be retained by TTL"
+    );
+    assert!(
+        !proc_git_branches(&repo).is_empty(),
+        "cancelled worker branches must be retained by TTL"
+    );
     daemon.stop().await?;
     Ok(())
 }
@@ -1235,16 +1276,74 @@ for _ in sys.stdin:
     )
     .await?;
     assert_eq!(revoked.status, 401);
+    // 级联杀后 Worktree 先进入 failed_retained（单次起算 TTL），到期后由周期 GC 回收并留 removed 墓碑。
+    let target_ids = [r2_pid.as_str(), wc_pid.as_str()];
+    let mut g2_records = Vec::new();
+    for _ in 0..80 {
+        let rows = worktree_records(&repo, &daemon.ws_id)?;
+        g2_records = rows
+            .into_iter()
+            .filter(|r| {
+                r["process_id"]
+                    .as_str()
+                    .is_some_and(|p| target_ids.contains(&p))
+            })
+            .collect();
+        if g2_records.len() >= 2 {
+            break;
+        }
+        sleep(Duration::from_millis(30)).await;
+    }
     assert!(
-        proc_worktree_dirs(&repo).is_empty(),
-        "remaining worktrees: {:?}",
-        proc_worktree_dirs(&repo)
+        g2_records.len() >= 2,
+        "expected archived records for both cascade worktrees: {g2_records:?}"
     );
+    for rec in &g2_records {
+        assert!(
+            matches!(rec["state"].as_str(), Some("failed_retained" | "removed")),
+            "record={rec}"
+        );
+        assert!(rec["retained_at"].is_string(), "record={rec}");
+        assert!(rec["expires_at"].is_string(), "record={rec}");
+    }
+    let mut expired_cleaned = false;
+    for _ in 0..120 {
+        let rows = worktree_records(&repo, &daemon.ws_id)?;
+        let g2_done = rows
+            .iter()
+            .filter(|r| {
+                r["process_id"]
+                    .as_str()
+                    .is_some_and(|p| target_ids.contains(&p))
+            })
+            .all(|r| r["state"] == "removed");
+        if g2_done && proc_worktree_dirs(&repo).is_empty() && proc_git_branches(&repo).is_empty() {
+            expired_cleaned = true;
+            break;
+        }
+        sleep(Duration::from_millis(80)).await;
+    }
     assert!(
-        proc_git_branches(&repo).is_empty(),
-        "remaining branches: {:?}",
-        proc_git_branches(&repo)
+        expired_cleaned,
+        "expired cascade worktrees must be reclaimed with removed tombstone"
     );
+    let final_records = worktree_records(&repo, &daemon.ws_id)?;
+    for rec in &g2_records {
+        let id = rec["worktree_id"].as_str().ok_or("worktree_id")?;
+        let after = final_records
+            .iter()
+            .find(|r| r["worktree_id"] == id)
+            .ok_or("worktree record vanished after tombstone")?;
+        assert_eq!(after["state"], "removed", "{after}");
+        assert_eq!(
+            after["retained_at"], rec["retained_at"],
+            "retained_at must not refresh"
+        );
+        assert_eq!(
+            after["expires_at"], rec["expires_at"],
+            "expires_at must not refresh"
+        );
+    }
 
     // Part 5D：模拟 daemon 崩溃强杀与重启启动期孤儿扫盘（sweep_orphans_on_startup）。
     let g3 = daemon
@@ -1341,13 +1440,61 @@ for _ in sys.stdin:
             );
         }
     }
-    assert_eq!(proc_worktree_dirs(&repo).len(), 1);
+    let dirs = proc_worktree_dirs(&repo);
+    assert!(dirs.iter().any(|d| d == "proc-orphan99"), "dirs={dirs:?}");
+    assert!(
+        dirs.iter().any(|d| d == &r3_pid),
+        "root worktree must be retained: {dirs:?}"
+    );
+    assert!(
+        dirs.iter().any(|d| d == &wd_pid),
+        "worker worktree must be retained: {dirs:?}"
+    );
     assert!(orphan_dir.join("stale.txt").is_file());
-    assert_eq!(proc_git_branches(&repo).len(), 1);
-    git(
-        &repo,
-        &["show-ref", "--verify", "refs/heads/lockbay/proc-orphan99"],
-    )?;
+    let branches = proc_git_branches(&repo);
+    assert!(
+        branches.iter().any(|b| b == "lockbay/proc-orphan99"),
+        "branches={branches:?}"
+    );
+    assert!(
+        branches.iter().any(|b| b.ends_with(&r3_pid)),
+        "branches={branches:?}"
+    );
+    assert!(
+        branches.iter().any(|b| b.ends_with(&wd_pid)),
+        "branches={branches:?}"
+    );
+    let records = worktree_records(&repo, &restarted.ws_id)?;
+    let orphan = records
+        .iter()
+        .find(|r| r["worktree_id"] == "proc-orphan99")
+        .ok_or("orphan unresolved record missing")?;
+    assert_eq!(orphan["state"], "unresolved", "{orphan}");
+    assert!(orphan["retained_at"].is_null() && orphan["expires_at"].is_null());
+    let execs = process_exec_rows(&repo, &restarted.ws_id)?;
+    for id in [&r3_pid, &wd_pid] {
+        let rec = records
+            .iter()
+            .find(|r| r["process_id"].as_str() == Some(id.as_str()))
+            .ok_or_else(|| format!("crashed worktree record missing for {id}"))?;
+        let exec = execs
+            .iter()
+            .find(|r| r["process_id"].as_str() == Some(id.as_str()))
+            .ok_or_else(|| format!("process_exec record missing for {id}"))?;
+        match (rec["state"].as_str(), exec["state"].as_str()) {
+            (Some("crash_retained"), Some("reconciled")) => {
+                assert!(rec["retained_at"].is_string(), "record={rec}");
+                assert!(rec["expires_at"].is_string(), "record={rec}");
+            }
+            (Some("unresolved"), Some("unresolved")) => {
+                assert!(rec["retained_at"].is_null(), "record={rec}");
+                assert!(rec["expires_at"].is_null(), "record={rec}");
+            }
+            other => {
+                panic!("inconsistent reconcile outcome for {id}: {other:?} rec={rec} exec={exec}")
+            }
+        }
+    }
     restarted.stop().await?;
     Ok(())
 }
@@ -1491,15 +1638,23 @@ for _ in sys.stdin:
     )
     .await?;
     assert_eq!(revoked.status, 401);
+    let records = worktree_records(&repo, &daemon.ws_id)?;
     assert!(
-        proc_worktree_dirs(&repo).is_empty(),
-        "leftover worktrees after handoff exhaustion: {:?}",
-        proc_worktree_dirs(&repo)
+        !records.is_empty(),
+        "expected archived worktrees after handoff exhaustion"
+    );
+    for rec in &records {
+        assert_eq!(rec["state"], "crash_retained", "record={rec}");
+        assert!(rec["retained_at"].is_string(), "record={rec}");
+        assert!(rec["expires_at"].is_string(), "record={rec}");
+    }
+    assert!(
+        !proc_worktree_dirs(&repo).is_empty(),
+        "handoff exhaustion worktrees must be retained, not deleted"
     );
     assert!(
-        proc_git_branches(&repo).is_empty(),
-        "leftover branches after handoff exhaustion: {:?}",
-        proc_git_branches(&repo)
+        !proc_git_branches(&repo).is_empty(),
+        "handoff exhaustion branches must be retained"
     );
     daemon.stop().await?;
     Ok(())

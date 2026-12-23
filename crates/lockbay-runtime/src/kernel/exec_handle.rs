@@ -1,9 +1,11 @@
 use super::{
-    child_monitor::StartedExec, child_proc::ExecClock, input_queue::InputQueue,
-    root_guard::RootConfig, runner::RunningExec, spawning::SpawnReservation,
+    child_monitor::StartedExec, child_proc::ExecClock, exec_lifecycle::ExecRecordGuard,
+    input_queue::InputQueue, root_guard::RootConfig, runner::RunningExec,
+    spawning::SpawnReservation,
 };
 use crate::artifacts::{ArtifactError as E, Result};
 use lockbay_core::ProcessId;
+use lockbay_store::ProcessExecState;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -34,14 +36,30 @@ pub(super) struct RootExec {
     pub exec_seq: u64,
     pub handle: Box<dyn RunningExec>,
     pub cancel: Arc<AtomicBool>,
+    pub record: ExecRecordGuard,
 }
 
 impl RootExec {
     pub(super) fn kill_tree(&mut self) {
         self.cancel.store(true, Ordering::Release);
-        if let Err(error) = self.handle.terminate_and_wait() {
-            tracing::error!(%error, "root terminate failed");
+        let already_exited = self.handle.try_wait().ok().flatten().is_some();
+        match self.handle.terminate_and_wait() {
+            Ok(_) => self.record.finish(if already_exited {
+                ProcessExecState::Exited
+            } else {
+                ProcessExecState::Terminated
+            }),
+            Err(error) => {
+                tracing::error!(%error, "root terminate failed");
+                self.record.mark_unresolved();
+            }
         }
+    }
+}
+
+impl Drop for RootExec {
+    fn drop(&mut self) {
+        self.kill_tree();
     }
 }
 

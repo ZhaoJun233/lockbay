@@ -64,18 +64,35 @@ impl Daemon {
         data: &Path,
         envs: &[(&str, &str)],
     ) -> Result<Self, Box<dyn Error>> {
+        Self::spawn_daemon(Some(repo), data, envs).await
+    }
+
+    /// 启动无初始工作区的守护进程，用于验证首次延迟 open 触发单次对账。
+    pub(crate) async fn start_lazy(
+        data: &Path,
+        envs: &[(&str, &str)],
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::spawn_daemon(None, data, envs).await
+    }
+
+    async fn spawn_daemon(
+        repo: Option<&Path>,
+        data: &Path,
+        envs: &[(&str, &str)],
+    ) -> Result<Self, Box<dyn Error>> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lockbayd"));
         cmd.args([
             "--port",
             "0",
-            "--workspace",
-            &repo.to_string_lossy(),
             "--data-dir",
             &data.to_string_lossy(),
             "--ephemeral-parent-pid",
             &std::process::id().to_string(),
             "--allow-dev-origin",
         ]);
+        if let Some(repo) = repo {
+            cmd.args(["--workspace", &repo.to_string_lossy()]);
+        }
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -96,7 +113,7 @@ impl Daemon {
         let health = raw_http("GET", &format!("{origin}/api/health"), None, &[]).await?;
         let ws_id = health.json()?["active_workspace_id"]
             .as_str()
-            .ok_or("missing active_workspace_id")?
+            .unwrap_or_default()
             .to_owned();
         Ok(Self {
             child,
@@ -268,4 +285,87 @@ pub(crate) fn link_dir(dst: &Path, src: &Path) -> io::Result<()> {
     {
         std::os::unix::fs::symlink(src, dst)
     }
+}
+
+pub(crate) fn python_bin() -> Result<String, Box<dyn Error>> {
+    for bin in ["python3", "python"] {
+        if std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return Ok(bin.into());
+        }
+    }
+    Err("python executable not found".into())
+}
+
+pub(crate) fn workspace_db(repo: &Path) -> PathBuf {
+    let harness = repo.join(".harness/blackboard.db");
+    if harness.exists() {
+        return harness;
+    }
+    let lockbay = repo.join(".lockbay/blackboard.db");
+    if lockbay.exists() {
+        return lockbay;
+    }
+    harness
+}
+
+pub(crate) fn sqlite_exec(path: &Path, script: &str) -> TestResult {
+    let out = std::process::Command::new(python_bin()?)
+        .args([
+            "-B",
+            "-c",
+            "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.executescript(sys.argv[2]); db.commit()",
+        ])
+        .arg(path)
+        .arg(script)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "sqlite exec failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn sqlite_rows(path: &Path, query: &str) -> Result<Vec<Value>, Box<dyn Error>> {
+    let script = "import sqlite3,sys,json; db=sqlite3.connect(sys.argv[1]); db.row_factory=sqlite3.Row; print(json.dumps([dict(r) for r in db.execute(sys.argv[2])]))";
+    let out = std::process::Command::new(python_bin()?)
+        .args(["-B", "-c", script])
+        .arg(path)
+        .arg(query)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "sqlite query failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+pub(crate) fn worktree_records(repo: &Path, ws_id: &str) -> Result<Vec<Value>, Box<dyn Error>> {
+    let escaped = ws_id.replace('\'', "''");
+    sqlite_rows(
+        &workspace_db(repo),
+        &format!(
+            "SELECT worktree_id,process_id,goal_id,state,revision,retained_at,expires_at,reason,last_error \
+             FROM worktree_records WHERE workspace_id='{escaped}' ORDER BY worktree_id"
+        ),
+    )
+}
+
+pub(crate) fn process_exec_rows(repo: &Path, ws_id: &str) -> Result<Vec<Value>, Box<dyn Error>> {
+    let _ = ws_id;
+    // process_execs 表无 workspace_id 列（工作区 DB 自身隔离），筛选由调用方按 process_id 完成。
+    sqlite_rows(
+        &workspace_db(repo),
+        "SELECT process_id,generation,exec_seq,instance_id,os_pid,pid_start_token,state \
+         FROM process_execs ORDER BY process_id,generation,exec_seq",
+    )
 }

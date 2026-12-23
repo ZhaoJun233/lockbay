@@ -5,6 +5,7 @@ use super::{
     drivers::AgentDriver,
     exec_events::{consume_stderr_chunk, consume_stdout_chunk, finish_pipeline},
     exec_handle::{enter_idle_for_turn_checked, is_current_exec},
+    exec_lifecycle::{ExecTarget, finish_exec},
     exec_output::{OutputPipeline, process_log_mirror},
     exit_merge::{
         ExitDisposition, ExitRole, ExitSignals, TerminalFrameOutcome, merge_exit_outcome,
@@ -20,6 +21,7 @@ use super::{
     stdio_pump::{PumpItem, StdioPump},
 };
 use lockbay_core::{EndReason, ExecKey, ProcessId};
+use lockbay_store::ProcessExecState;
 use std::{
     io::Read,
     panic::AssertUnwindSafe,
@@ -88,6 +90,18 @@ fn finish_exit(
     let probe = probe_root_exit(inner, cfg, target.proc_id, target.exec_seq, EXEC_EXIT_WAIT);
     if probe.stale {
         return;
+    }
+    if probe.exited {
+        let record = ExecTarget {
+            workspace_id: cfg.workspace_id.clone(),
+            db_path: cfg.db_path.clone(),
+            process_id: target.proc_id.clone(),
+            generation: target.generation,
+            exec_seq: target.exec_seq,
+        };
+        if let Err(error) = finish_exec(inner, &record, ProcessExecState::Exited) {
+            tracing::error!(%error, "root exec record finish failed");
+        }
     }
     let role = if probe.turn_scoped || outcome != TerminalFrameOutcome::None {
         ExitRole::RootTurnScoped

@@ -78,7 +78,7 @@ fn initialize(path: &Path, create: bool) -> Result<Connection, BoardError> {
     db.execute_batch("PRAGMA synchronous=NORMAL")
         .map_err(StoreError::from)?;
     match version {
-        0 | 1 => {
+        0..=2 => {
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
@@ -94,6 +94,11 @@ fn initialize(path: &Path, create: bool) -> Result<Connection, BoardError> {
             if version_of(&tx)? == 1 {
                 crate::migration_v2::upgrade_to_v2(&tx)?;
                 tx.pragma_update(None, "user_version", 2)
+                    .map_err(StoreError::from)?;
+            }
+            if version_of(&tx)? == 2 {
+                crate::migration_v3::upgrade_to_v3(&tx)?;
+                tx.pragma_update(None, "user_version", 3)
                     .map_err(StoreError::from)?;
             }
             validate(&tx)?;
@@ -116,19 +121,20 @@ pub(crate) fn table_columns(
 }
 fn version_of(db: &Connection) -> Result<i32, StoreError> {
     let v: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=crate::migration_v2::CURRENT_USER_VERSION).contains(&v) {
+    if !(0..=crate::migration_v3::CURRENT_USER_VERSION).contains(&v) {
         return Err(io::Error::other(format!("unsupported blackboard user_version {v}")).into());
     }
     Ok(v)
 }
 pub(crate) fn check_reader(db: &Connection) -> Result<(), StoreError> {
     match version_of(db)? {
-        2 => validate(db),
+        3 => validate(db),
+        2 => validate_v2_reader(db),
         1 => crate::migration_validate_legacy::validate_v1_reader(db),
         _ => crate::migration_validate_legacy::validate_legacy_reader(db),
     }
 }
-fn validate(db: &Connection) -> Result<(), StoreError> {
+fn validate_common(db: &Connection) -> Result<(), StoreError> {
     db.prepare("SELECT task_id,title,prompt,design_assets,verify_cmd,depends_on,status,assigned_agent_id,worktree_id,worktree_path,base_commit,snapshot_commit,attempt_count,execution_ns,verification_ns,summary_result,created_at,updated_at FROM tasks LIMIT 0")?;
     db.prepare("SELECT task,tokens,currency,minor FROM meter_limits LIMIT 0")?;
     db.prepare("SELECT request_id,task,attempt,tokens,currency,minor FROM meter_requests LIMIT 0")?;
@@ -142,7 +148,18 @@ fn validate(db: &Connection) -> Result<(), StoreError> {
     db.prepare("SELECT goal_id,tokens,currency,minor FROM goal_meter_limits LIMIT 0")?;
     db.prepare("SELECT request_id,goal_id,process_id,tokens,currency,minor,tokens_precision,cost_precision,settled FROM process_meter_requests LIMIT 0")?;
     crate::migration_validate::validate_structure(db)?;
-    crate::migration_validate::validate_columns(db)?;
+    Ok(())
+}
+fn validate(db: &Connection) -> Result<(), StoreError> {
+    validate_common(db)?;
+    crate::migration_validate::validate_columns(db, true)?;
+    crate::migration_validate_v2::validate_v2(db)?;
+    crate::migration_validate_v3::validate_v3(db)?;
+    Ok(())
+}
+fn validate_v2_reader(db: &Connection) -> Result<(), StoreError> {
+    validate_common(db)?;
+    crate::migration_validate::validate_columns(db, false)?;
     crate::migration_validate_v2::validate_v2(db)?;
     Ok(())
 }

@@ -1,16 +1,17 @@
 use super::{
     exec_handle::{LiveRoot, StatusNote, deliver_line, deliver_then_status},
-    gc_worktree::cleanup_goal_worktrees,
     handoff::perform_handoff_locked,
     rpc_wire::KernelNotice,
     service::AgentOsKernel,
     wire::{GoalMessageRequest, GoalView},
+    worktree_archive::archive_goal_worktrees,
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{GoalId, GoalState, ProcessState};
+use lockbay_store::WorktreeRecordState;
 
 use serde_json::json;
 use std::{
@@ -146,7 +147,7 @@ impl AgentOsKernel {
             .map_err(map_board_err)?;
         let ws = updated.workspace_id.clone();
         drop(board);
-        if let Err(error)=cleanup_goal_worktrees(repo_root, goal_id) { tracing::error!(%error,"worktree retained"); }
+        archive_goal_worktrees(repo_root, goal_id, WorktreeRecordState::CancelledRetained, "cancelled_by_user")?;
         self.inner.budgets.clear_goal(goal_id);
         self.inner.prune_transcript_if_idle(goal_id);
         super::session_meta::mark_failure(&db, goal_id, "cancelled", false)?;
@@ -168,6 +169,7 @@ impl AgentOsKernel {
 
     /// 关闭单个工作区时停止所属活跃 Root 进程树、吊销令牌并回收对应 Transcript 通道。
     pub fn close_workspace(&self, workspace_id: &str) {
+        self.invalidate_workspace_reconcile(workspace_id);
         self.inner
             .children
             .kill_workspace_children(&self.inner.tokens, workspace_id);

@@ -1,12 +1,42 @@
+mod exec_records;
 #[cfg(test)]
 pub(crate) mod in_memory;
 mod line_buffer;
+#[cfg(test)]
+mod mock_driver;
+mod os_identity;
+#[cfg(target_os = "linux")]
+mod os_identity_linux;
+#[cfg(windows)]
+mod os_identity_win;
 mod os_runner;
 mod output_pipeline;
+mod reconcile;
+mod reconcile_execs;
+mod reconcile_gate;
+mod reconcile_lifecycle;
+mod reconcile_orphans;
+mod reconcile_types;
+mod reconcile_worktree;
+mod spawn_env;
+mod spawn_platform;
+#[cfg(unix)]
+mod spawn_unix;
+#[cfg(windows)]
+mod spawn_win;
 
+pub use exec_records::{ExecIdentityKey, TrustedExecRecord, TrustedExecStore, TrustedExecTarget};
+pub use os_identity::{
+    OsIdentityToken, OsProcessIdentityVerifier, PlatformFingerprint, ProcessIdentityVerifier,
+    VerifyTerminateOutcome, parse_proc_stat_starttime,
+};
 pub use os_runner::OsProcessRunner;
 pub(crate) use output_pipeline::finish_split;
 pub use output_pipeline::{LogMirror, MAX_OUTPUT_LINE_BYTES, OutputPipeline, OutputStreamKind};
+pub use reconcile::{
+    ExecRecordLifecycle, FinishExecRecord, ReconcileAction, ReconcileContext, ReconcileDetail,
+    ReconcileReport, ReconcileRunState, WorkspaceReconcileGate, reconcile_workspace_execs,
+};
 
 use crate::artifacts::Result;
 use std::{
@@ -56,7 +86,7 @@ impl SpawnSpec {
     }
 }
 
-/// 已登记的执行身份（OS pid）。
+/// 已登记的执行身份（OS pid）；完整指纹经 `RunningExec::identity_token` 取得。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecIdentity {
     pub pid: u32,
@@ -84,6 +114,10 @@ pub trait ExecutionRunner: Send + Sync {
 /// 单个运行中执行句柄；未 `activate()` 也必须可通过 `terminate_and_wait()` 回收。
 pub trait RunningExec: Send {
     fn identity(&self) -> Result<ExecIdentity>;
+    /// 采集到的权威 OS 身份令牌；不支持或模拟替身以外场景必须显式返回 `Ok(None)`。
+    fn identity_token(&self) -> Result<Option<OsIdentityToken>> {
+        Ok(None)
+    }
     fn activate(&mut self) -> Result<ExecStreams>;
     fn try_wait(&mut self) -> Result<Option<ExitFacts>>;
     fn terminate_and_wait(&mut self) -> Result<ExitFacts>;
@@ -116,6 +150,15 @@ mod tests {
         assert_eq!(runner.active_count(), 1);
         let identity = exec.identity().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(identity.pid, 1000);
+        let token = exec
+            .identity_token()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("in-memory identity token missing"));
+        assert_eq!(token.os_pid, 1000);
+        assert_eq!(
+            token.pid_start_token,
+            token.platform_fingerprint.derived_start_token()
+        );
         let facts = exec.terminate_and_wait().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(facts.exit_code, None);
         assert!(!facts.success);

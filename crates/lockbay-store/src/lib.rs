@@ -10,10 +10,13 @@ mod file_lock;
 pub mod goals;
 mod migration;
 mod migration_v2;
+mod migration_v3;
 mod migration_validate;
 mod migration_validate_legacy;
 mod migration_validate_v2;
+mod migration_validate_v3;
 mod pool_health;
+pub mod process_execs;
 pub mod processes;
 mod recovery;
 mod registry;
@@ -22,6 +25,7 @@ pub mod transcript;
 pub mod transcript_page;
 pub mod usage;
 mod workspace_lease;
+pub mod worktree_records;
 mod worktree_snapshot;
 mod worktree_tasks;
 pub use blackboard::Blackboard;
@@ -29,6 +33,9 @@ pub mod memory;
 pub use execution::{Attempt, ExecutionTime, Step};
 pub use goals::{GoalHandoffRecord, GoalRecord, NewGoal, NewGoalHandoff};
 pub use pool_health::ConnectionHealth;
+pub use process_execs::{
+    ExecIdentityBind, ExecRecordKey, NewProcessExec, ProcessExecRecord, ProcessExecState,
+};
 pub use processes::{
     AskStatus, NewProcess, NewProcessAsk, NewProcessVerdict, ProcessAskRecord, ProcessRecord,
     ProcessStatePatch, ProcessVerdictRecord,
@@ -38,6 +45,9 @@ pub use registry::{RegistryDisk, SavedRoots, StoreError};
 pub use task_record::{BoardError, DesignAssets, NewTask, RetryPatch, TaskRecord, TaskStatus};
 pub use transcript::{NewTranscriptEvent, TranscriptEvent};
 pub use workspace_lease::WorkspaceLease;
+pub use worktree_records::{
+    NewWorktreeRecord, WorktreeRecord, WorktreeRecordState, WorktreeTransition,
+};
 pub use worktree_tasks::{Binding, WorktreeTasks};
 
 /// Physical directory identity in the legacy protocol's native UTF-8 spelling.

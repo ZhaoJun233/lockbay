@@ -1,12 +1,16 @@
 use super::{
-    gc_worktree::cleanup_process_worktree, handoff::reap_in_db,
-    review_bundle::remove_review_bundle, service::AgentOsKernel, wire::ProcessView,
+    handoff::reap_in_db,
+    review_bundle::cleanup_review_bundle,
+    service::AgentOsKernel,
+    wire::ProcessView,
+    worktree_archive::{RetainRequest, effective_ttl_ms, now_utc_rfc3339, retain_worktree_once},
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{ProcessId, ProcessKind, ProcessState};
+use lockbay_store::WorktreeRecordState;
 use std::{path::Path, sync::Arc};
 
 impl AgentOsKernel {
@@ -69,10 +73,20 @@ impl AgentOsKernel {
             ),
         )?;
         if existing.kind == ProcessKind::Reviewer {
-            remove_review_bundle(repo_root, &existing.goal_id, proc_id);
-            if let Err(error) = cleanup_process_worktree(repo_root, proc_id) {
-                tracing::error!(%error,"worktree retained");
-            }
+            cleanup_review_bundle(repo_root, &existing.goal_id, proc_id)?;
+        }
+        if existing.worktree_path.is_some() {
+            let now = now_utc_rfc3339()?;
+            let request = RetainRequest {
+                workspace_id: &ws,
+                worktree_id: proc_id.as_str(),
+                state: WorktreeRecordState::CancelledRetained,
+                now_rfc3339: &now,
+                ttl_ms: effective_ttl_ms()?,
+                reason: "Cancelled via single-process intervention",
+                last_error: None,
+            };
+            retain_worktree_once(&board, &request)?;
         }
         self.inner.children.notify_changed();
         let updated = board

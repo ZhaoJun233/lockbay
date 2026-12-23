@@ -225,16 +225,23 @@ pub(crate) fn validate_structure(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// v2 结构强校验：每张表列集合必须与当前完整列定义完全一致。
-pub(crate) fn validate_columns(conn: &Connection) -> Result<(), StoreError> {
+const PROCESSES_V3_COLUMN: &str = "active_exec_seq";
+/// v2/v3 结构强校验：列集合必须与完整定义一致；v3 额外要求 `processes.active_exec_seq`。
+pub(crate) fn validate_columns(conn: &Connection, v3: bool) -> Result<(), StoreError> {
     for (table, spec) in COLUMN_SPECS {
         let actual = table_columns(conn, table)?
             .ok_or_else(|| invalid(format!("missing schema object: {table}")))?;
-        let expected: Vec<&str> = spec.split(',').collect();
-        let missing = expected
+        let mut expected: Vec<&str> = spec.split(',').collect();
+        if *table == "processes" && v3 {
+            expected.push(PROCESSES_V3_COLUMN);
+        }
+        let actual: Vec<&str> = actual
             .iter()
-            .any(|col| !actual.iter().any(|name| name.as_str() == *col));
-        let unexpected = actual.iter().any(|col| !expected.contains(&col.as_str()));
+            .map(String::as_str)
+            .filter(|col| *table != "processes" || v3 || *col != PROCESSES_V3_COLUMN)
+            .collect();
+        let missing = expected.iter().any(|col| !actual.contains(col));
+        let unexpected = actual.iter().any(|col| !expected.contains(col));
         if missing || unexpected || actual.len() != expected.len() {
             return Err(invalid(format!("unsupported schema for table {table}")));
         }

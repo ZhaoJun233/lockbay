@@ -8,11 +8,11 @@ use axum::{
     extract::{Path, Request, State},
     http::StatusCode,
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{delete, get, post},
 };
 use lockbay_core::SafeId;
-use lockbay_runtime::{Agents, Change, Health, Mutation, Registry, Snapshot, preview::PreviewPool};
+use lockbay_runtime::{Agents, Change, Health, Registry, Snapshot, preview::PreviewPool};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
@@ -38,6 +38,7 @@ pub(super) struct App {
     pub(super) allow_dev_origin: bool,
     pub(super) preview: Arc<PreviewPool>,
     pub(super) stopping: tokio::sync::watch::Sender<bool>,
+    pub(super) leases: Arc<crate::workspace_leases::WorkspaceLeases>,
 }
 
 impl App {
@@ -91,44 +92,6 @@ impl App {
         .await
         .map_err(|_| ApiError::internal())?
     }
-
-    async fn change(self, op: Change) -> Result<Response, ApiError> {
-        let (events, preview) = (self.events.clone(), self.preview.clone());
-        let kernel = self.kernel.clone();
-        let (response, retired_ws) = self
-            .access(move |registry| {
-                let (snapshot, response, retired) = match registry.change(op)? {
-                    Mutation::Updated(s) => {
-                        let response = Json(&s).into_response();
-                        (s, response, None)
-                    }
-                    Mutation::Closed(c, s, slots) => {
-                        let id = c.workspace_id.clone();
-                        (s, Json(c).into_response(), Some((id, slots)))
-                    }
-                };
-                let gone = retired
-                    .as_ref()
-                    .map(|(id, _)| (id.clone(), preview.retire(Some(id))));
-                // 在注册表锁内广播，确保并发 HTTP 客户端看到一致的提交顺序。
-                let _ = events.send(Event::WorkspacesChanged { payload: snapshot });
-                if let Some((id, slots)) = retired {
-                    for payload in slots {
-                        let _ = events.send(Event::AgentStatus {
-                            workspace_id: id.clone(),
-                            payload,
-                        });
-                    }
-                }
-                Ok((response, gone))
-            })
-            .await?;
-        if let Some((id, gone)) = retired_ws {
-            let _ = tokio::task::spawn_blocking(move || kernel.close_workspace(&id)).await;
-            gone.drain().await;
-        }
-        Ok(response)
-    }
 }
 
 pub(super) fn router(registry: Registry, cfg: ServeConfig) -> (Router, App) {
@@ -147,6 +110,7 @@ pub(super) fn router(registry: Registry, cfg: ServeConfig) -> (Router, App) {
         allow_dev_origin: cfg.allow_dev_origin,
         preview: Arc::new(PreviewPool::new(cfg.api_port, origins)),
         stopping: tokio::sync::watch::channel(false).0,
+        leases: Arc::new(crate::workspace_leases::WorkspaceLeases::default()),
     };
     let guard = middleware::from_fn_with_state(state.clone(), require_desktop);
     let protected = Router::new()
@@ -229,10 +193,25 @@ async fn open(
     })?;
     let root = crate::task_request::non_blank_str(fields, "repo_root", 4096)?;
     let _open = app.opening.clone().lock_owned().await;
+    let target_path = root.clone();
     let prepare = app.access(move |r| Ok(r.prepare_open(root.into()))).await?;
     let change = tokio::task::spawn_blocking(prepare)
         .await
         .map_err(|_| ApiError::internal())??;
+    // 新挂载工作区先锁外对账，失败时绝不写入 registry 或广播打开事件。
+    if let Change::Prepared(_) = &change {
+        let target = tokio::task::spawn_blocking(move || {
+            crate::workspace_leases::resolve_open_target(std::path::Path::new(&target_path))
+        })
+        .await
+        .map_err(|_| ApiError::internal())??;
+        let reconcile_app = app.clone();
+        tokio::task::spawn_blocking(move || {
+            reconcile_app.reconcile_target(&target.id, &target.root)
+        })
+        .await
+        .map_err(|_| ApiError::internal())??;
+    }
     app.change(change).await
 }
 

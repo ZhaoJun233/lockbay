@@ -5,6 +5,7 @@ use super::{
     exec_events::{consume_stderr_chunk, consume_stdout_chunk, finish_pipeline},
     exec_handle::RootExec,
     exec_launch::{LaunchArgs, launch_exec},
+    exec_lifecycle::ExecRecordGuard,
     exec_output::{OutputPipeline, process_log_mirror},
     exit_merge::defer_for_open_ask,
     input_queue::{InputQueue, StartupGate},
@@ -22,6 +23,7 @@ use crate::{
     manual::Terminals,
 };
 use lockbay_core::{CapMask, EndReason, ExecKey, GoalId, ProcessId, ProcessKind};
+use lockbay_store::ProcessExecState;
 use std::{
     io::Read,
     panic::AssertUnwindSafe,
@@ -70,6 +72,7 @@ pub(super) struct StartedExec {
 pub(super) fn spawn_exec_child(bp: &ExecBlueprint<'_>) -> Result<StartedExec> {
     let inner = bp.inner;
     let cfg = bp.cfg;
+    inner.ensure_reconciled(&cfg.workspace_id)?;
     let resume_session = super::session_meta::provider_session_for(&cfg.db_path, &cfg.goal_id).map_err(crate::tasks::map_board_err)?;
     let token = inner.tokens.issue(NewTokenClaims {
         workspace_id: cfg.workspace_id.clone(), goal_id: cfg.goal_id.clone(), process_id: bp.proc_id.clone(),
@@ -85,8 +88,9 @@ pub(super) fn spawn_exec_child(bp: &ExecBlueprint<'_>) -> Result<StartedExec> {
         input, goal_id: &cfg.goal_id, process_id: bp.proc_id, cwd: bp.cwd, generation: bp.generation,
         exec_seq: bp.exec_seq, proc_token: Some(token.expose().clone()),
         env: build_root_env(inner.api_port, cfg, bp.proc_id),
+        workspace_id: &cfg.workspace_id, db_path: &cfg.db_path,
     };
-    let launched = match launch_exec(inner.runner.as_ref(), args, |identity| {
+    let launched = match launch_exec(inner, inner.runner.as_ref(), args, |identity| {
         if identity.pid == 0 { return Err(E::Conflict("invalid root process identity".into())); }
         inner.coord.register_process(bp.proc_id, &cfg.goal_id);
         Ok(())
@@ -94,10 +98,12 @@ pub(super) fn spawn_exec_child(bp: &ExecBlueprint<'_>) -> Result<StartedExec> {
         Ok(launched) => launched,
         Err(err) => { inner.tokens.revoke_process(bp.proc_id); return Err(err); }
     };
-    let super::exec_launch::LaunchedExec { mut exec, streams, driver, exec_key, identity } = launched;
+    let super::exec_launch::LaunchedExec { mut exec, streams, driver, exec_key, identity, target } = launched;
+    let mut guard = ExecRecordGuard::new(inner, target);
     tracing::debug!(pid = identity.pid, "root execution registered and launched");
     let Some(stdin) = streams.stdin else {
         let err = super::exec_launch::abort_exec(&mut exec, E::Io(std::io::Error::other("missing root stdin pipe")));
+        guard.finish(ProcessExecState::Terminated);
         inner.tokens.revoke_process(bp.proc_id);
         return Err(err);
     };
@@ -110,15 +116,19 @@ pub(super) fn spawn_exec_child(bp: &ExecBlueprint<'_>) -> Result<StartedExec> {
         driver, exec_key, gate: gate.clone(),
     });
     if let Err(err) = queue.send_line(bp.initial) {
-        gate.abort();
-        cancel.store(true, Ordering::Release);
-        queue.close();
-        let err = super::exec_launch::abort_exec(&mut exec, err);
-        inner.tokens.revoke_process(bp.proc_id);
-        return Err(err);
+        let exited = exec.try_wait().is_ok_and(|facts| facts.is_some());
+        if !exited {
+            gate.abort();
+            cancel.store(true, Ordering::Release);
+            queue.close();
+            let err = super::exec_launch::abort_exec(&mut exec, err);
+            guard.finish(ProcessExecState::Terminated);
+            inner.tokens.revoke_process(bp.proc_id);
+            return Err(err);
+        }
     }
     Ok(StartedExec {
-        exec: RootExec { exec_seq: bp.exec_seq, handle: exec, cancel: Arc::clone(&cancel) },
+        exec: RootExec { exec_seq: bp.exec_seq, handle: exec, cancel: Arc::clone(&cancel), record: guard },
         stdin: queue, cancel, gate,
     })
 }

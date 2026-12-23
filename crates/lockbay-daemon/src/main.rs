@@ -30,6 +30,8 @@ mod terminal;
 mod transcript;
 mod transcript_replay;
 mod watchdog;
+mod workspace_change;
+mod workspace_leases;
 
 use clap::Parser;
 use lockbay_runtime::{Directory, Registry};

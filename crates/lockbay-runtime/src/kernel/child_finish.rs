@@ -1,4 +1,5 @@
 use super::{
+    budget_children::retain_crash_worktree,
     budget_tracker::flush_usage_state,
     child_monitor::ChildMeta,
     child_settlement::finish_child,
@@ -9,6 +10,7 @@ use super::{
     handoff::reap_in_db,
     root_guard::RootConfig,
     service::KernelInner,
+    worktree_archive::archive_child_worktree,
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
@@ -21,8 +23,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-/// 复用 `worktrees::Worktree::complete_snapshot` 安全冻结 Worker 提交（禁 hooks/fsmonitor、剥离受保护 env-link、带超时与 `CREATE_NO_WINDOW`）。
 pub(super) fn freeze_worker_snapshot(
     repo_root: &Path,
     proc_id: &ProcessId,
@@ -49,6 +49,7 @@ pub(super) fn settle_child_panic(inner: &Arc<KernelInner>, meta: &ChildMeta) -> 
         "Child monitor panicked".into(),
         None,
     );
+    archive_child_worktree(meta, ProcessState::Failed, None, "Child monitor panicked")?;
     Ok(())
 }
 pub(super) fn settle_root_panic(
@@ -65,43 +66,24 @@ pub(super) fn settle_root_panic(
         .map_err(|_| E::Conflict("root registry poisoned".into()))?
         .get(&cfg.goal_id)
         .cloned();
-    let matches = match candidate {
-        Some(arc) => {
-            arc.lock()
+    let removed = match candidate {
+        Some(arc)
+            if arc
+                .lock()
                 .map_err(|_| E::Conflict("root lock poisoned".into()))?
                 .process_id
-                == *proc_id
-        }
-        None => false,
-    };
-    let removed = if matches {
-        let arc = inner
-            .roots
-            .lock()
-            .map_err(|_| E::Conflict("root registry poisoned".into()))?
-            .get(&cfg.goal_id)
-            .cloned();
-        match arc {
-            Some(cur)
-                if cur
-                    .lock()
-                    .map_err(|_| E::Conflict("root lock poisoned".into()))?
-                    .process_id
-                    == *proc_id =>
-            {
-                let mut roots = inner
-                    .roots
-                    .lock()
-                    .map_err(|_| E::Conflict("root registry poisoned".into()))?;
-                match roots.get(&cfg.goal_id) {
-                    Some(current) if Arc::ptr_eq(current, &cur) => roots.remove(&cfg.goal_id),
-                    _ => None,
-                }
+                == *proc_id =>
+        {
+            let mut roots = inner
+                .roots
+                .lock()
+                .map_err(|_| E::Conflict("root registry poisoned".into()))?;
+            match roots.get(&cfg.goal_id) {
+                Some(current) if Arc::ptr_eq(current, &arc) => roots.remove(&cfg.goal_id),
+                _ => None,
             }
-            _ => None,
         }
-    } else {
-        None
+        _ => None,
     };
     if let Some(arc) = removed {
         let mut live = arc
@@ -124,7 +106,8 @@ pub(super) fn settle_root_panic(
             &cfg.workspace_id,
             proc_id,
             (ProcessState::Failed, "Root monitor panicked".into()),
-        )
+        )?;
+        retain_crash_worktree(board, &cfg.workspace_id, proc_id, "root_panic")
     })?;
     inner.children.notify_changed();
     Ok(())
@@ -171,8 +154,6 @@ fn resolve_child_outcome(meta: &ChildMeta, disposition: ExitDisposition) -> (Pro
         other => (ProcessState::Failed, format!("{} {other:?}", meta.kind)),
     }
 }
-
-/// 以真实退出码 + 协议终帧 + stderr + 取消标记合并子进程终态；Reviewer 无 verdict 绝不判 Completed。
 pub(super) fn reap_exited_child(
     inner: &Arc<KernelInner>,
     meta: &ChildMeta,
@@ -225,29 +206,31 @@ pub(super) fn reap_exited_child(
         merge_exit_outcome(signals, ExitRole::DerivedChild, outcome),
     );
     let summary = super::redaction::redact_text(&summary);
-    let snapshot_commit =
-        if next_state == ProcessState::Completed && meta.kind == ProcessKind::Worker {
-            match freeze_worker_snapshot(&meta.repo_root, &meta.proc_id) {
-                Ok(sha) => Some(sha),
-                Err(error) => {
-                    tracing::error!(%error,"worker snapshot failed");
-                    finish_child(
-                        inner,
-                        meta,
-                        ProcessState::Failed,
-                        "Worker snapshot failed".into(),
-                        None,
-                    );
-                    return Ok(());
-                }
+    let snapshot_commit = if next_state == ProcessState::Completed
+        && meta.kind == ProcessKind::Worker
+    {
+        match freeze_worker_snapshot(&meta.repo_root, &meta.proc_id) {
+            Ok(sha) => Some(sha),
+            Err(error) => {
+                tracing::error!(%error,"worker snapshot failed");
+                archive_child_worktree(meta, ProcessState::Failed, None, "Worker snapshot failed")?;
+                finish_child(
+                    inner,
+                    meta,
+                    ProcessState::Failed,
+                    "Worker snapshot failed".into(),
+                    None,
+                );
+                return Ok(());
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
+    archive_child_worktree(meta, next_state, snapshot_commit.as_deref(), &summary)?;
     finish_child(inner, meta, next_state, summary, snapshot_commit);
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +321,143 @@ mod tests {
         assert!(reviewer_has_verdict(&missing, &gid, &pid).is_err());
         assert!(!missing.exists());
         assert!(!verdict_satisfied(true, false));
+    }
+
+    #[test]
+    fn root_panic_archives_active_worktree_once_as_crash_retained()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::kernel::{
+            AgentOsKernel,
+            paths::PathScope,
+            policy_gate::{PolicyContext, PolicyGate},
+            worktree_archive::{
+                PreparedWorktreeSpec, WorktreeKey, mark_worktree_running, record_prepared_worktree,
+            },
+        };
+        use lockbay_core::{CapMask, IsolationMode, PermissionMode, ProcessKind, ProcessState};
+        use lockbay_store::{
+            Blackboard, NewGoal, NewProcess, ProcessStatePatch, WorktreeRecordState,
+        };
+        let temp = tempdir()?;
+        let root = dunce::canonicalize(temp.path())?;
+        let data = root.join("data");
+        fs::create_dir_all(&data)?;
+        let db = root.join(".harness/blackboard.db");
+        let ws = lockbay_core::WorkspaceId::for_resolved_root(&root.to_string_lossy()).to_string();
+        let gid: GoalId = "goal-root-panic".parse()?;
+        let pid: ProcessId = "proc-root1".parse()?;
+        let wt_path = root.join(".lockbay/worktrees").join(pid.as_str());
+        fs::create_dir_all(&wt_path)?;
+        {
+            let mut board = Blackboard::new(&db)?;
+            board.create_goal(&NewGoal {
+                goal_id: gid.clone(),
+                workspace_id: ws.clone(),
+                title: "Panic".into(),
+                prompt: "p".into(),
+                permission_mode: PermissionMode::Auto,
+                isolation_mode: IsolationMode::Worktree,
+                model_name: None,
+                reasoning_effort: None,
+                reference_dirs: vec![],
+                usage_limits: lockbay_store::usage::Limits::default(),
+            })?;
+            board.create_process(&NewProcess {
+                process_id: pid.clone(),
+                goal_id: gid.clone(),
+                parent_id: None,
+                kind: ProcessKind::Root,
+                isolation_mode: IsolationMode::Worktree,
+                context_mode: lockbay_core::ContextMode::Persistent,
+                cap_mask: CapMask::for_kind(ProcessKind::Root),
+                depth: 0,
+                generation: 1,
+                preset_id: "claude".into(),
+                model_name: None,
+                reasoning_effort: None,
+                worktree_path: Some(wt_path.display().to_string()),
+            })?;
+            board.update_process_state(
+                &pid,
+                &ProcessStatePatch {
+                    next_state: ProcessState::Running,
+                    worktree_path: None,
+                    snapshot_commit: None,
+                    exit_summary: None,
+                },
+            )?;
+        }
+        {
+            let board = crate::kernel::board_pool::checkout(&db)?;
+            record_prepared_worktree(
+                &board,
+                &PreparedWorktreeSpec {
+                    workspace_id: &ws,
+                    worktree_id: pid.as_str(),
+                    process_id: Some(pid.as_str()),
+                    goal_id: Some(gid.as_str()),
+                    generation: Some(1),
+                    branch: Some("lockbay/proc-root1"),
+                    base_oid: None,
+                    now_rfc3339: "2026-01-01T00:00:00Z",
+                },
+            )?;
+            mark_worktree_running(
+                &board,
+                WorktreeKey {
+                    workspace_id: &ws,
+                    worktree_id: pid.as_str(),
+                },
+                "2026-01-01T00:00:01Z",
+            )?;
+        }
+        let gate = PolicyGate::new(PolicyContext {
+            kind: ProcessKind::Root,
+            cap_mask: CapMask::for_kind(ProcessKind::Root),
+            permission_mode: PermissionMode::Auto,
+            isolation_mode: IsolationMode::Worktree,
+            scope: PathScope::new(&root, vec![])?,
+        })?;
+        let cfg = RootConfig {
+            workspace_id: ws.clone(),
+            repo_root: root.clone(),
+            db_path: db.clone(),
+            goal_id: gid.clone(),
+            prompt: "p".into(),
+            preset_id: "claude".into(),
+            model_name: None,
+            reasoning_effort: None,
+            custom_cmd: None,
+            isolation_mode: IsolationMode::Worktree,
+            permission_mode: PermissionMode::Auto,
+            skills_index_path: root.join("index"),
+            max_turns: 4,
+            context_threshold_pct: 80,
+            terminals: Default::default(),
+            policy_gate: gate,
+            max_exec_ms: None,
+        };
+        let kernel = AgentOsKernel::new(data, 0, None);
+        settle_root_panic(&kernel.inner, &cfg, &pid)?;
+        let snapshot = Blackboard::read_snapshot(&db)?;
+        let process = snapshot.get_process(&pid)?.ok_or("process missing")?;
+        assert_eq!(process.state, ProcessState::Reaped);
+        let record = snapshot
+            .get_worktree_record(&ws, pid.as_str())?
+            .ok_or("worktree record missing")?;
+        assert_eq!(record.state, WorktreeRecordState::CrashRetained);
+        assert_eq!(record.reason.as_deref(), Some("root_panic"));
+        assert!(record.retained_at.is_some() && record.expires_at.is_some());
+        let first_retained = record.retained_at.clone();
+        let first_expires = record.expires_at.clone();
+        drop(snapshot);
+        settle_root_panic(&kernel.inner, &cfg, &pid)?;
+        let snapshot = Blackboard::read_snapshot(&db)?;
+        let record = snapshot
+            .get_worktree_record(&ws, pid.as_str())?
+            .ok_or("worktree record missing")?;
+        assert_eq!(record.retained_at, first_retained);
+        assert_eq!(record.expires_at, first_expires);
+        Ok(())
     }
 }

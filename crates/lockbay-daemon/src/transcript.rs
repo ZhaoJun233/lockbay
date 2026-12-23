@@ -198,6 +198,7 @@ mod tests {
             "import json, sys\nfor i in (1, 2):\n    sys.stdout.write(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':f'msg-{i}'}]}})+'\\n')\n    sys.stdout.flush()\nfor _ in sys.stdin:\n    pass\n",
         )?;
         let kernel = Arc::new(AgentOsKernel::new(data, 0, None));
+        kernel.reconcile_workspace_once("ws-ooo", 1, &repo)?;
         let terminals = Terminals::default();
         let goal = kernel.create_goal(
             "ws-ooo",
@@ -393,6 +394,7 @@ sys.exit(0)
 "#,
         )?;
         let kernel = Arc::new(AgentOsKernel::new(data, 0, None));
+        kernel.reconcile_workspace_once("ws-pages", 1, &repo)?;
         let terminals = Terminals::default();
         let goal = kernel.create_goal(
             "ws-pages",

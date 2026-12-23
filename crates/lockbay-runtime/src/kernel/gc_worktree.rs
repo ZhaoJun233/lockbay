@@ -1,15 +1,15 @@
+use super::worktree_archive::{
+    RetainRequest, archive_goal_worktrees, effective_ttl_ms, now_utc_rfc3339, retain_worktree_once,
+};
 use crate::{
     artifacts::{ArtifactError as E, Result},
     tasks::{logs::db_path, map_board_err},
-    worktrees::Worktree,
 };
-use chrono::{DateTime, Utc};
-use lockbay_core::{GoalId, ProcessId, WorkspaceId};
-use lockbay_store::{Blackboard, ProcessRecord};
+use lockbay_core::{GoalId, ProcessId, ProcessState, WorkspaceId};
+use lockbay_store::{Blackboard, ProcessRecord, WorktreeRecordState};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 pub(super) fn snapshot(repo: &Path) -> Result<Blackboard> {
@@ -115,7 +115,7 @@ pub(super) fn validate_owner(repo: &Path, board: &Blackboard, proc: &ProcessReco
     }
     Ok(())
 }
-fn retained_by_references(
+pub(super) fn retained_by_references(
     board: &Blackboard,
     proc: &ProcessRecord,
     records: &[ProcessRecord],
@@ -172,59 +172,57 @@ pub(super) fn ensure_worktree_unreferenced(board: &Blackboard, proc: &ProcessRec
     }
     Ok(())
 }
+
+/// 已执行 Worktree 禁止物理直删，委托统一归档台账转保留态。
 pub(super) fn cleanup_process_worktree(repo: &Path, pid: &ProcessId) -> Result<bool> {
     let board = snapshot(repo)?;
     let proc = board
         .get_process(pid)
         .map_err(map_board_err)?
         .ok_or_else(|| E::Missing(pid.to_string()))?;
-    if proc.state.is_live() || proc.worktree_path.is_none() {
+    if proc.worktree_path.is_none() {
         return Ok(false);
     }
-    validate_owner(repo, &board, &proc)?;
-    let records = all_processes(&board)?;
-    if retained_by_references(&board, &proc, &records)? {
-        return Ok(false);
-    }
-    is_expired(&proc.updated_at, Duration::ZERO)?;
+    let state = if proc.state == ProcessState::Cancelled {
+        WorktreeRecordState::CancelledRetained
+    } else {
+        WorktreeRecordState::FailedRetained
+    };
+    let workspace = repo_workspace(repo)?;
     drop(board);
-    let wt = Worktree::locate(repo, pid.as_safe_id())?;
-    if Some(wt.planned_path()) != proc.worktree_path.as_deref().map(Path::new) {
-        return Err(E::Conflict("worktree layout changed".into()));
-    }
-    wt.remove_for_retry()?;
-    Ok(true)
+    let now = now_utc_rfc3339()?;
+    let ttl_ms = effective_ttl_ms()?;
+    let writer = crate::kernel::board_pool::checkout(&db_path(repo)?).map_err(map_board_err)?;
+    retain_worktree_once(
+        &writer,
+        &RetainRequest {
+            workspace_id: &workspace,
+            worktree_id: pid.as_str(),
+            state,
+            now_rfc3339: &now,
+            ttl_ms,
+            reason: "process_cleanup",
+            last_error: None,
+        },
+    )?;
+    Ok(false)
 }
 pub(super) fn cleanup_goal_worktrees(repo: &Path, goal: &GoalId) -> Result<()> {
     let board = snapshot(repo)?;
-    let goal_record = board
+    let record = board
         .get_goal(goal)
         .map_err(map_board_err)?
         .ok_or_else(|| E::Missing(goal.to_string()))?;
-    if !workspace_matches(repo, &goal_record.workspace_id)? {
+    if !workspace_matches(repo, &record.workspace_id)? {
         return Err(E::Conflict(format!("workspace mismatch: {goal}")));
     }
-    let records = board.list_processes(goal).map_err(map_board_err)?;
-    let mut owners = std::collections::BTreeSet::new();
-    for proc in &records {
-        if let Some(path) = &proc.worktree_path {
-            let owner = records
-                .iter()
-                .find(|r| {
-                    r.worktree_path.as_ref() == Some(path)
-                        && Path::new(path).file_name() == Some(r.process_id.as_str().as_ref())
-                })
-                .ok_or_else(|| E::Conflict("unknown inherited worktree".into()))?;
-            validate_owner(repo, &board, owner)?;
-            is_expired(&proc.updated_at, Duration::ZERO)?;
-            owners.insert(owner.process_id.clone());
-        }
-    }
     drop(board);
-    for pid in owners {
-        cleanup_process_worktree(repo, &pid)?;
-    }
-    remove_runtime(repo, goal)
+    let state = if record.state == lockbay_core::GoalState::Cancelled {
+        WorktreeRecordState::CancelledRetained
+    } else {
+        WorktreeRecordState::FailedRetained
+    };
+    archive_goal_worktrees(repo, goal, state, "goal_terminal")
 }
 pub(super) fn remove_runtime(repo: &Path, goal: &GoalId) -> Result<()> {
     let dir = repo.join(".lockbay/runtime").join(goal.as_str());
@@ -238,10 +236,4 @@ pub(super) fn remove_runtime(repo: &Path, goal: &GoalId) -> Result<()> {
     }
     fs::remove_dir_all(dir)?;
     Ok(())
-}
-pub(super) fn is_expired(updated: &str, ttl: Duration) -> Result<bool> {
-    let ts = DateTime::parse_from_rfc3339(updated)
-        .map_err(|e| E::Conflict(format!("invalid process timestamp: {e}")))?;
-    let delta = chrono::Duration::from_std(ttl).map_err(|e| E::Invalid(e.to_string()))?;
-    Ok(Utc::now().signed_duration_since(ts.with_timezone(&Utc)) >= delta)
 }

@@ -31,10 +31,13 @@ fn check_columns(
     } else {
         expected.clone()
     };
-    let missing = required
+    let actual: Vec<&str> = actual
         .iter()
-        .any(|col| !actual.iter().any(|name| name.as_str() == *col));
-    let unexpected = actual.iter().any(|col| !expected.contains(&col.as_str()));
+        .map(String::as_str)
+        .filter(|col| table != "processes" || *col != "active_exec_seq")
+        .collect();
+    let missing = required.iter().any(|col| !actual.contains(col));
+    let unexpected = actual.iter().any(|col| !expected.contains(col));
     if missing || unexpected {
         return Err(invalid(format!(
             "unsupported legacy schema for table {table}"

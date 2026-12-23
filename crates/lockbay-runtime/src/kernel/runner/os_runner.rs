@@ -1,14 +1,12 @@
-use super::{ExecIdentity, ExecStreams, ExecutionRunner, ExitFacts, RunningExec, SpawnSpec};
-use crate::{
-    artifacts::{ArtifactError as E, Result},
-    git_exec::tree,
-    kernel::provider,
+use super::{
+    ExecIdentity, ExecStreams, ExecutionRunner, ExitFacts, OsIdentityToken,
+    OsProcessIdentityVerifier, ProcessIdentityVerifier, RunningExec, SpawnSpec,
+    spawn_env::{apply_command, build_process_env},
+    spawn_platform,
 };
+use crate::artifacts::{ArtifactError as E, Result};
 use std::{
-    collections::BTreeMap,
-    ffi::OsString,
     io::Write,
-    path::{Component, Path},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
 };
 
@@ -26,42 +24,63 @@ impl ExecutionRunner for OsProcessRunner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        tree::prepare(&mut cmd);
+        spawn_platform::prepare_command(&mut cmd);
         let mut child = cmd.spawn().map_err(E::Io)?;
-        let mut guard = tree::attach(&child);
+        let mut guard = match spawn_platform::attach_suspended(&child) {
+            Ok(guard) => guard,
+            Err(err) => {
+                spawn_platform::kill_unattached(&mut child);
+                return Err(err);
+            }
+        };
+        let identity = match OsProcessIdentityVerifier::new().capture(child.id()) {
+            Ok(identity) => identity,
+            Err(err) => {
+                spawn_platform::kill_tree(&mut child, &mut guard);
+                return Err(err);
+            }
+        };
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
-            tree::kill(&mut child, &mut guard);
+            spawn_platform::kill_tree(&mut child, &mut guard);
             return Err(E::Io(std::io::Error::other("missing child stdio pipes")));
         };
         Ok(Box::new(OsProcessExec {
             child,
             guard,
+            identity,
             stdin: Some(stdin),
             stdout: Some(stdout),
             stderr: Some(stderr),
             activated: false,
             exited: None,
+            resume_pending: true,
         }))
     }
 }
 
 struct OsProcessExec {
     child: Child,
-    guard: tree::Guard,
+    guard: spawn_platform::TreeGuard,
+    identity: OsIdentityToken,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
     activated: bool,
     exited: Option<ExitFacts>,
+    resume_pending: bool,
 }
 
 impl RunningExec for OsProcessExec {
     fn identity(&self) -> Result<ExecIdentity> {
         Ok(ExecIdentity {
-            pid: self.child.id(),
+            pid: self.identity.os_pid,
         })
+    }
+
+    fn identity_token(&self) -> Result<Option<OsIdentityToken>> {
+        Ok(Some(self.identity.clone()))
     }
 
     fn activate(&mut self) -> Result<ExecStreams> {
@@ -70,6 +89,16 @@ impl RunningExec for OsProcessExec {
         }
         if self.activated {
             return Err(E::Conflict("process streams already activated".into()));
+        }
+        if self.resume_pending {
+            if let Err(err) = spawn_platform::resume(&self.child) {
+                spawn_platform::kill_tree(&mut self.child, &mut self.guard);
+                self.stdin.take();
+                self.stdout.take();
+                self.stderr.take();
+                return Err(err);
+            }
+            self.resume_pending = false;
         }
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (self.stdin.take(), self.stdout.take(), self.stderr.take())
@@ -105,7 +134,7 @@ impl RunningExec for OsProcessExec {
         if let Some(facts) = &self.exited {
             return Ok(facts.clone());
         }
-        tree::kill(&mut self.child, &mut self.guard);
+        spawn_platform::kill_tree(&mut self.child, &mut self.guard);
         let status = self.child.wait().map_err(E::Io)?;
         let facts = ExitFacts {
             exit_code: status.code(),
@@ -122,125 +151,15 @@ impl RunningExec for OsProcessExec {
 impl Drop for OsProcessExec {
     fn drop(&mut self) {
         if self.exited.is_none() {
-            tree::kill(&mut self.child, &mut self.guard);
+            spawn_platform::kill_tree(&mut self.child, &mut self.guard);
         }
     }
-}
-
-fn apply_command(cmd: &mut Command, spec: &SpawnSpec) -> Result<()> {
-    if spec.argv.iter().any(|arg| {
-        arg.bytes()
-            .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
-    }) {
-        return Err(E::Invalid(
-            "process argument contains NUL or newline".into(),
-        ));
-    }
-    if let Some(tail) = &spec.raw_tail
-        && (tail.contains('\0') || tail.contains('\n') || tail.contains('\r'))
-    {
-        return Err(E::Invalid("raw_tail contains control characters".into()));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        match &spec.raw_tail {
-            Some(tail) => {
-                cmd.raw_arg(tail);
-            }
-            None => {
-                cmd.args(&spec.argv);
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if spec.raw_tail.is_some() {
-            return Err(E::Invalid(
-                "windows raw_tail is unsupported on this platform".into(),
-            ));
-        }
-        cmd.args(&spec.argv);
-    }
-    Ok(())
-}
-
-/// 构造子进程环境：继承白名单 -> 编排器 env -> Driver extra_env（禁保留键）
-/// -> 同包 PATH -> 最后注入 `LOCKBAY_PROC_TOKEN` 与 `LOCKBAY_PROCESS_ID`。
-pub(crate) fn build_process_env(spec: &SpawnSpec) -> Result<BTreeMap<OsString, OsString>> {
-    provider::validate_extra_env(&spec.extra_env)?;
-    if spec.extra_env.iter().any(|(_, value)| value.contains('\0')) {
-        return Err(E::Invalid("extra_env value contains NUL".into()));
-    }
-    let mut env = crate::child_env::inherited();
-    env.retain(|key, _| !key.eq_ignore_ascii_case("LOCKBAY_TOKEN"));
-    for (key, value) in &spec.env {
-        if key.is_empty()
-            || key.contains(['=', '\0'])
-            || key.bytes().any(|byte| byte == b'\r' || byte == b'\n')
-        {
-            return Err(E::Invalid("Invalid spawn env key".into()));
-        }
-        if value.contains('\0') {
-            return Err(E::Invalid("spawn env value contains NUL".into()));
-        }
-        env.insert(OsString::from(key), OsString::from(value));
-    }
-    provider::apply_extra_env(&mut env, &spec.extra_env);
-    provider::inject_same_package_path(&mut env);
-    if let Some(dir) = &spec.same_package_dir {
-        prepend_package_dir(&mut env, dir)?;
-    }
-    if let Some(token) = &spec.proc_token {
-        env.insert(
-            OsString::from(crate::kernel::PROC_TOKEN_ENV),
-            OsString::from(token),
-        );
-    }
-    if !spec.process_id.is_empty() {
-        env.insert(
-            OsString::from("LOCKBAY_PROCESS_ID"),
-            OsString::from(&spec.process_id),
-        );
-    }
-    Ok(env)
-}
-
-fn prepend_package_dir(env: &mut BTreeMap<OsString, OsString>, dir: &Path) -> Result<()> {
-    if !dir.is_absolute()
-        || dir
-            .components()
-            .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
-    {
-        return Err(E::Invalid(
-            "same_package_dir must be a normalized absolute path".into(),
-        ));
-    }
-    let key = env
-        .keys()
-        .find(|key| {
-            key.to_str()
-                .is_some_and(|text| text.eq_ignore_ascii_case("PATH"))
-        })
-        .cloned()
-        .unwrap_or_else(|| OsString::from("PATH"));
-    let existing = env.get(&key).cloned().unwrap_or_default();
-    let mut entries = vec![dir.to_path_buf()];
-    for entry in std::env::split_paths(&existing) {
-        if entry.is_absolute() && entry != dir {
-            entries.push(entry);
-        }
-    }
-    let joined = std::env::join_paths(entries)
-        .map_err(|err| E::Invalid(format!("invalid PATH entries: {err}")))?;
-    env.insert(key, joined);
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
     fn spec() -> SpawnSpec {
         SpawnSpec {
@@ -281,7 +200,7 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         input.same_package_dir = Some(dir.path().to_path_buf());
-        let mut env = build_process_env(&input).unwrap_or_else(|e| panic!("env failed: {e}"));
+        let env = build_process_env(&input).unwrap_or_else(|e| panic!("env failed: {e}"));
         let path = env_value(&env, "PATH")
             .or_else(|| env_value(&env, "Path"))
             .unwrap_or_else(|| panic!("missing PATH"));
@@ -289,8 +208,12 @@ mod tests {
             std::env::split_paths(&path).next(),
             Some(dir.path().to_path_buf())
         );
-        assert!(prepend_package_dir(&mut env, Path::new("relative/dir")).is_err());
-        assert!(prepend_package_dir(&mut env, Path::new("/tmp/../escape")).is_err());
+        let mut bad_dir = spec();
+        bad_dir.same_package_dir = Some(PathBuf::from("relative/dir"));
+        assert!(build_process_env(&bad_dir).is_err());
+        let mut escape = spec();
+        escape.same_package_dir = Some(PathBuf::from("/tmp/../escape"));
+        assert!(build_process_env(&escape).is_err());
         assert_eq!(
             env_value(&env, "LOCKBAY_PROC_TOKEN").as_deref(),
             Some("lbp_secret")
@@ -329,6 +252,20 @@ mod tests {
             .unwrap_or_else(|e| panic!("spawn failed: {e}"));
         let identity = exec.identity().unwrap_or_else(|e| panic!("{e}"));
         assert!(identity.pid > 0);
+        let token = exec
+            .identity_token()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("missing identity token"));
+        assert_eq!(token.os_pid, identity.pid);
+        assert_eq!(
+            token.pid_start_token,
+            token.platform_fingerprint.derived_start_token()
+        );
+        assert!(token.platform_fingerprint.well_formed());
+        assert_eq!(
+            token.platform_fingerprint.os_name(),
+            if cfg!(windows) { "windows" } else { "linux" }
+        );
         let facts = exec
             .terminate_and_wait()
             .unwrap_or_else(|e| panic!("terminate failed: {e}"));

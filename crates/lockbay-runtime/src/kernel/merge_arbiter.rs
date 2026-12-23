@@ -1,10 +1,13 @@
 use super::{
-    gc_worktree::cleanup_process_worktree,
     handoff::record_status_event,
     phase2b_wire::{MergeWorkerRequest, MergeWorkerResponse},
     review_bundle::is_valid_sha40,
     service::AgentOsKernel,
     token::ProcessClaims,
+    worktree_archive::{
+        ArchiveContext, WorktreeKey, effective_ttl_ms, mark_worktree_merged_removed,
+        mark_worktree_merging, now_utc_rfc3339, retain_worktree_at,
+    },
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
@@ -13,12 +16,13 @@ use crate::{
     worktrees::Worktree,
 };
 use lockbay_core::{CapMask, ProcessId, ProcessKind};
+use lockbay_store::WorktreeRecordState;
 use serde_json::json;
 use std::path::Path;
 
 impl AgentOsKernel {
     /// 顺序合入指定 Worker 的冻结 `snapshot_commit`：
-    /// 干净合入立即触发 Stage-2 拆解 Worktree 与分支；冲突则安全回退主仓并返回结构化冲突文件列表。
+    /// 干净合入或无新提交时推进 tearing_down -> removed；冲突/失败转入对应保留态。
     pub fn merge_worker(
         &self,
         claims: &ProcessClaims,
@@ -26,6 +30,7 @@ impl AgentOsKernel {
         terminals: &Terminals,
         req: MergeWorkerRequest,
     ) -> Result<MergeWorkerResponse> {
+        self.inner.ensure_reconciled(&claims.workspace_id)?;
         if !claims.cap_mask.contains(CapMask::MERGE) {
             return Err(E::Forbidden("process lacks MERGE capability".into()));
         }
@@ -80,14 +85,60 @@ impl AgentOsKernel {
             .merge_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let now = now_utc_rfc3339()?;
+        let ttl_ms = effective_ttl_ms()?;
+        let key = WorktreeKey {
+            workspace_id: &claims.workspace_id,
+            worktree_id: worker_id.as_str(),
+        };
+        {
+            let board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
+            mark_worktree_merging(&board, key, &snapshot_commit, &now)?;
+        }
+        let ctx = ArchiveContext {
+            repo_root,
+            db_path: &db,
+            workspace_id: &claims.workspace_id,
+            now_rfc3339: &now,
+            ttl_ms,
+        };
         let (report, worktree_removed) = terminals.with_board(|| {
             let wt = Worktree::locate(repo_root, worker_id.as_safe_id())?;
-            let report = wt.merge_commit_report(&snapshot_commit)?;
-            let clean = report.conflicts.is_empty()
+            let report = match wt.merge_commit_report(&snapshot_commit) {
+                Ok(report) => report,
+                Err(error) => {
+                    let archived = retain_worktree_at(
+                        &ctx,
+                        worker_id.as_str(),
+                        WorktreeRecordState::FailedRetained,
+                        "merge_failed",
+                    );
+                    return Err(match archived {
+                        Ok(_) => error,
+                        Err(archive) => E::Conflict(format!("{error}; archive failed: {archive}")),
+                    });
+                }
+            };
+            let conflicts = !report.conflicts.is_empty();
+            let clean = !conflicts
                 && (report.merged.merged || report.merged.detail == "No new commits to merge");
             let removed = if clean {
-                cleanup_process_worktree(repo_root, &worker_id)?
+                mark_worktree_merged_removed(&ctx, worker_id.as_str(), "merged")?
+            } else if conflicts {
+                retain_worktree_at(
+                    &ctx,
+                    worker_id.as_str(),
+                    WorktreeRecordState::ConflictRetained,
+                    "merge_conflict",
+                )?;
+                false
             } else {
+                retain_worktree_at(
+                    &ctx,
+                    worker_id.as_str(),
+                    WorktreeRecordState::FailedRetained,
+                    "merge_failed",
+                )?;
                 false
             };
             Ok::<_, E>((report, removed))
@@ -123,5 +174,43 @@ impl AgentOsKernel {
             }),
         );
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lockbay_core::{CapMask, GoalId, ProcessId, ProcessKind};
+
+    #[test]
+    fn merge_worker_fails_closed_without_reconciled_lease()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let kernel = AgentOsKernel::new(temp.path().join("data"), 0, None);
+        let claims = ProcessClaims {
+            workspace_id: "ws-unreconciled".into(),
+            goal_id: "goal-merge1".parse::<GoalId>()?,
+            process_id: "proc-root1".parse::<ProcessId>()?,
+            kind: ProcessKind::Root,
+            cap_mask: CapMask::for_kind(ProcessKind::Root),
+            depth: 0,
+            issued_at: chrono::Utc::now(),
+        };
+        let error = kernel
+            .merge_worker(
+                &claims,
+                Path::new("."),
+                &Terminals::default(),
+                MergeWorkerRequest {
+                    worker_process_id: "proc-worker1".into(),
+                },
+            )
+            .err()
+            .ok_or("unreconciled merge must fail")?;
+        assert!(
+            error.to_string().contains("no active reconciled lease"),
+            "{error}"
+        );
+        Ok(())
     }
 }

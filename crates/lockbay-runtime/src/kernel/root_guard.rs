@@ -7,9 +7,8 @@ use super::{
         RootState, RunningHook, TurnLauncher, TurnRequest, TurnStart, update_running_state,
     },
     handoff::state_only,
-    model::prepare_cwd,
+    model::{authorize_root_cfg, prepare_cwd, record_root_worktree},
     policy_gate::PolicyGate,
-    provider::{self, RootPolicy},
     rpc_wire::KernelNotice,
     service::KernelInner,
     wire::ProcessView,
@@ -50,21 +49,6 @@ pub(super) struct RootConfig {
     pub max_exec_ms: Option<u64>,
 }
 
-fn authorize_cfg(cfg: &RootConfig) -> Result<()> {
-    provider::authorize_root(&RootPolicy {
-        provider: &cfg.preset_id,
-        role: ProcessKind::Root,
-        isolation: cfg.isolation_mode,
-        permission: cfg.permission_mode,
-        custom_script: cfg
-            .custom_cmd
-            .as_deref()
-            .is_some_and(|cmd| !cmd.trim().is_empty()),
-        trusted_custom_script: true,
-        has_reference_dirs: !cfg.policy_gate.context().scope.reference_dirs().is_empty(),
-    })
-}
-
 fn running_hook(inner: &Arc<KernelInner>) -> Arc<RunningHook> {
     let weak = Arc::downgrade(inner);
     Arc::new(move |cfg, proc_id| {
@@ -82,7 +66,7 @@ fn turn_launcher(inner: &Arc<KernelInner>) -> Arc<TurnLauncher> {
         let Some(inner) = weak.upgrade() else {
             return Err(E::Conflict("Kernel is shutting down".into()));
         };
-        authorize_cfg(req.cfg)?;
+        authorize_root_cfg(req.cfg)?;
         let reservation = inner
             .spawning
             .reserve_root(req.proc_id.clone(), req.cfg.goal_id.clone())?;
@@ -118,13 +102,14 @@ pub(super) fn spawn_root(
     preserved_worktree: Option<&Path>,
 ) -> Result<(Arc<Mutex<LiveRoot>>, ProcessView)> {
     if inner.is_shutting_down() { return Err(E::Conflict("Daemon is shutting down".into())); }
+    inner.ensure_reconciled(&cfg.workspace_id)?;
     let proc_id: ProcessId = format!("proc-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
         .parse()
         .map_err(|_| E::Invalid("failed to allocate process_id".into()))?;
     let _spawn_guard = inner
         .spawning
         .reserve_root(proc_id.clone(), cfg.goal_id.clone())?;
-    authorize_cfg(&cfg)?;
+    authorize_root_cfg(&cfg)?;
     let (cwd, worktree_path, created_wt) =
         if let Some(existing) = preserved_worktree.filter(|p| p.is_dir()) {
             (
@@ -174,6 +159,14 @@ pub(super) fn spawn_root(
             return Err(rollback_error(map_board_err(err), rollback));
         }
     };
+    if created_wt.is_some()
+        && let Err(err) = record_root_worktree(&board, &cfg, &proc_id, generation)
+    {
+        drop(board);
+        let rollback =
+            rollback_failed_spawn(inner, &cfg, &proc_id, created_wt.as_ref(), "worktree record");
+        return Err(rollback_error(err, rollback));
+    }
     drop(board);
     inner.coord.register_process(&proc_id, &cfg.goal_id);
     if let Err(err) =

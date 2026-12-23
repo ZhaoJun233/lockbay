@@ -8,6 +8,9 @@ use super::{
     child_proc::{ExecClock, LiveChild},
     drivers::{AgentDriver, LaunchInput},
     exec_launch::LaunchArgs,
+    exec_lifecycle::{
+        ExecRecordGuard, begin_exec, commit_exec, fail_and_rollback, rollback_failed_launch,
+    },
     fork::{MAX_CONCURRENT_CHILDREN_PER_GOAL, validate_fork_limits},
     input_queue::{InputQueue, StartupGate},
     provider,
@@ -23,7 +26,7 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{CapMask, ExecKey, IsolationMode, ProcessId, ProcessKind, ProcessState};
-use lockbay_store::{NewProcess, ProcessStatePatch};
+use lockbay_store::{NewProcess, ProcessExecState, ProcessStatePatch};
 use std::{
     path::Path,
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -52,7 +55,7 @@ fn launch_child_registered(
     runner: &dyn ExecutionRunner,
     driver: Arc<dyn AgentDriver>,
     args: LaunchArgs<'_>,
-    build_live: impl FnOnce(Box<dyn RunningExec>) -> LiveChild,
+    build_live: impl FnOnce(Box<dyn RunningExec>, ExecRecordGuard) -> LiveChild,
 ) -> Result<(Arc<Mutex<LiveChild>>, ExecStreams, ExecKey)> {
     let LaunchArgs {
         input,
@@ -63,29 +66,67 @@ fn launch_child_registered(
         exec_seq,
         proc_token,
         env,
+        workspace_id,
+        db_path,
     } = args;
+    let target = super::exec_lifecycle::ExecTarget {
+        workspace_id: workspace_id.to_owned(),
+        db_path: db_path.to_path_buf(),
+        process_id: process_id.clone(),
+        generation,
+        exec_seq,
+    };
     let plan = driver.plan(&input)?;
     let mut spawn =
         SpawnSpec::from_plan(&plan, cwd.to_path_buf(), proc_token, process_id.to_string());
     spawn.env = env;
     spawn.same_package_dir = provider::same_package_dir();
-    let mut exec = runner.spawn(spawn)?;
+    begin_exec(inner, &target)?;
+    let mut exec = match runner.spawn(spawn) {
+        Ok(exec) => exec,
+        Err(err) => {
+            return Err(
+                match rollback_failed_launch(inner, &target, ProcessExecState::Terminated) {
+                    Ok(()) => err,
+                    Err(cleanup) => {
+                        E::Conflict(format!("{err}; exec record rollback failed: {cleanup}"))
+                    }
+                },
+            );
+        }
+    };
     let identity = match exec.identity() {
         Ok(identity) => identity,
-        Err(err) => return Err(super::exec_launch::abort_exec(&mut exec, err)),
+        Err(err) => return Err(fail_and_rollback(inner, &target, exec.as_mut(), err)),
     };
+    let token = match exec.identity_token() {
+        Ok(Some(token)) if token.os_pid == identity.pid => token,
+        Ok(Some(_)) => {
+            let err = E::Conflict("runner identity token does not match pid".into());
+            return Err(fail_and_rollback(inner, &target, exec.as_mut(), err));
+        }
+        Ok(None) => {
+            let err = E::Conflict("runner did not provide OS identity token".into());
+            return Err(fail_and_rollback(inner, &target, exec.as_mut(), err));
+        }
+        Err(err) => return Err(fail_and_rollback(inner, &target, exec.as_mut(), err)),
+    };
+    if let Err(err) = commit_exec(inner, &target, &token) {
+        return Err(fail_and_rollback(inner, &target, exec.as_mut(), err));
+    }
     tracing::debug!(
         pid = identity.pid,
         "child execution identity registered before activation"
     );
-    let live = Arc::new(Mutex::new(build_live(exec)));
+    let guard = ExecRecordGuard::new(inner, target.clone());
+    let live = Arc::new(Mutex::new(build_live(exec, guard)));
     inner.children.insert(process_id.clone(), Arc::clone(&live));
     let streams = {
         let mut child = live.lock().unwrap_or_else(|e| e.into_inner());
         match child.handle.activate() {
             Ok(streams) => streams,
             Err(err) => {
-                let err = super::exec_launch::abort_exec(&mut child.handle, err);
+                let err = fail_and_rollback(inner, &target, child.handle.as_mut(), err);
                 drop(child);
                 inner.children.remove(process_id);
                 return Err(err);
@@ -108,6 +149,7 @@ pub(super) fn spawn_child_locked(
     input: ChildSpawnInput,
 ) -> Result<ProcessView> {
     if inner.is_shutting_down() { return Err(E::Conflict("Daemon is shutting down".into())); }
+    inner.ensure_reconciled(&claims.workspace_id)?;
     let prompt = input.prompt.trim().to_owned();
     if prompt.is_empty() { return Err(E::Invalid("child prompt must be non-empty".into())); }
     provider::validate_extra_env(&input.extra_env)?;
@@ -150,6 +192,7 @@ pub(super) fn spawn_child_locked(
     let skills_index = ensure_skills_index(inner, repo_root, claims.goal_id.as_str());
     if let Err(err) = terminals.open_process_channel(proc_id.as_safe_id()) { return Err(rollback(err)); }
     let env = build_child_env(inner, claims, &proc_id, (input.kind, &spec, &skills_index));
+    if input.kind == ProcessKind::Worker { super::worktree_archive::record_worker_spawned(&db, &claims.workspace_id, claims.goal_id.as_str(), proc_id.as_str(), repo_root).map_err(&rollback)?; }
     let driver = super::drivers::driver_for(&spec.preset_id).map_err(&rollback)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let launch_args = LaunchArgs {
@@ -161,18 +204,18 @@ pub(super) fn spawn_child_locked(
         },
         goal_id: &claims.goal_id, process_id: &proc_id, cwd: &cwd, generation: 1, exec_seq: 1,
         proc_token: Some(token.expose().clone()), env,
+        workspace_id: &claims.workspace_id, db_path: &db,
     };
-    let (live_arc, streams, exec_key) = launch_child_registered(inner, inner.runner.as_ref(), Arc::clone(&driver), launch_args, |exec| LiveChild {
+    let (live_arc, streams, exec_key) = launch_child_registered(inner, inner.runner.as_ref(), Arc::clone(&driver), launch_args, |exec, record| LiveChild {
         process_id: proc_id.clone(), goal_id: claims.goal_id.clone(), workspace_id: claims.workspace_id.clone(),
         db_path: db.clone(), cancel: Arc::clone(&cancel), clock: ExecClock::start_running(),
-        max_exec_ms: input.max_exec_ms, stdin: None, handle: exec,
+        max_exec_ms: input.max_exec_ms, stdin: None, handle: exec, record,
     }).map_err(&rollback)?;
     let Some(stdin) = streams.stdin else {
         let err = E::Io(std::io::Error::other("missing child stdin pipe"));
-        let err = if let Some(arc) = inner.children.remove(&proc_id) {
-            let mut child = arc.lock().unwrap_or_else(|e| e.into_inner());
-            super::exec_launch::abort_exec(&mut child.handle, err)
-        } else { err };
+        if let Some(arc) = inner.children.remove(&proc_id) {
+            arc.lock().unwrap_or_else(|e| e.into_inner()).kill_tree();
+        }
         return Err(rollback(err));
     };
     let gate = StartupGate::new();
@@ -188,9 +231,12 @@ pub(super) fn spawn_child_locked(
     let initial = compose_prompt(&prompt, input.summary_context.as_deref());
     let sent = live_arc.lock().unwrap_or_else(|e| e.into_inner()).send_line(&initial);
     if let Err(err) = sent {
-        gate.abort();
-        if let Some(arc) = inner.children.remove(&proc_id) { arc.lock().unwrap_or_else(|e| e.into_inner()).kill_tree(); }
-        return Err(rollback(err));
+        let exited = live_arc.lock().unwrap_or_else(|e| e.into_inner()).handle.try_wait().is_ok_and(|facts| facts.is_some());
+        if !exited {
+            gate.abort();
+            if let Some(arc) = inner.children.remove(&proc_id) { arc.lock().unwrap_or_else(|e| e.into_inner()).kill_tree(); }
+            return Err(rollback(err));
+        }
     }
     gate.commit();
     let view = ProcessView::from(running);
@@ -204,8 +250,8 @@ mod tests {
     use crate::kernel::{
         drivers::{AgentDriver, LaunchInput},
         runner::{
-            ExecIdentity, ExecStreams, ExecutionRunner, ExitFacts, RunningExec, SpawnSpec,
-            in_memory::MockDriver,
+            ExecIdentity, ExecStreams, ExecutionRunner, ExitFacts, OsIdentityToken,
+            PlatformFingerprint, RunningExec, SpawnSpec, in_memory::MockDriver,
         },
         service::{AgentOsKernel, KernelInner},
     };
@@ -266,6 +312,21 @@ mod tests {
             Ok(ExecIdentity { pid: 4242 })
         }
 
+        fn identity_token(&self) -> Result<Option<OsIdentityToken>> {
+            let fp = if cfg!(windows) {
+                PlatformFingerprint::Windows {
+                    creation_time_ticks: "133000000000000000".into(),
+                }
+            } else {
+                PlatformFingerprint::Linux {
+                    boot_id: "boot-test".into(),
+                    pid_ns: "pid:[4026531836]".into(),
+                    start_time_ticks: "42".into(),
+                }
+            };
+            Ok(Some(OsIdentityToken::new(4242, fp)))
+        }
+
         fn activate(&mut self) -> Result<ExecStreams> {
             let present = self.kernel.children.get(&self.proc_id).is_some();
             self.observed
@@ -308,7 +369,10 @@ mod tests {
 
     fn run_launch(fail_activate: bool) -> (LaunchResult, LaunchFixture) {
         let temp = tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let db = temp.path().join("board.db");
+        drop(lockbay_store::Blackboard::new(&db).unwrap_or_else(|e| panic!("create board: {e}")));
         let kernel = AgentOsKernel::new(temp.path().join("data"), 0, None);
+        kernel.inner.force_reconciled_for_test("ws-0123456789ab", 1);
         let goal_id: GoalId = "goal-childreg".parse().unwrap_or_else(|e| panic!("{e}"));
         let process_id: ProcessId = "proc-childreg".parse().unwrap_or_else(|e| panic!("{e}"));
         let observed = Arc::new(Mutex::new(Vec::new()));
@@ -341,22 +405,27 @@ mod tests {
             exec_seq: 1,
             proc_token: Some("lbp_test".into()),
             env: Vec::new(),
+            workspace_id: "ws-0123456789ab",
+            db_path: &db,
         };
         let build_goal = goal_id.clone();
         let build_proc = process_id.clone();
-        let result = launch_child_registered(&kernel.inner, &runner, driver, args, move |exec| {
-            LiveChild {
-                process_id: build_proc,
-                goal_id: build_goal,
-                workspace_id: "ws-0123456789ab".into(),
-                db_path: PathBuf::from("board.db"),
-                cancel: Arc::new(AtomicBool::new(false)),
-                clock: ExecClock::start_running(),
-                max_exec_ms: None,
-                stdin: None,
-                handle: exec,
-            }
-        });
+        let build_db = db.clone();
+        let result =
+            launch_child_registered(&kernel.inner, &runner, driver, args, move |exec, record| {
+                LiveChild {
+                    process_id: build_proc,
+                    goal_id: build_goal,
+                    workspace_id: "ws-0123456789ab".into(),
+                    db_path: build_db,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    clock: ExecClock::start_running(),
+                    max_exec_ms: None,
+                    stdin: None,
+                    handle: exec,
+                    record,
+                }
+            });
         (
             result,
             LaunchFixture {
@@ -415,5 +484,178 @@ mod tests {
             "failed activation must remove runtime entry"
         );
         assert_eq!(fixture.terminated.load(Ordering::SeqCst), 1);
+    }
+
+    struct TrustedScriptEnv(Option<std::ffi::OsString>);
+
+    impl TrustedScriptEnv {
+        fn set(value: &Path) -> Self {
+            let old = std::env::var_os("LOCKBAY_TRUSTED_CUSTOM_SCRIPTS");
+            // SAFETY: spawn tests run single-threaded and restore the env on drop.
+            unsafe {
+                std::env::set_var("LOCKBAY_TRUSTED_CUSTOM_SCRIPTS", value.as_os_str());
+            }
+            Self(old)
+        }
+    }
+
+    impl Drop for TrustedScriptEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(old) => unsafe {
+                    std::env::set_var("LOCKBAY_TRUSTED_CUSTOM_SCRIPTS", old);
+                },
+                None => unsafe {
+                    std::env::remove_var("LOCKBAY_TRUSTED_CUSTOM_SCRIPTS");
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn worker_spawn_fails_and_rolls_back_when_ledger_record_write_fails()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let root = dunce::canonicalize(temp.path())?;
+        let data = root.join("data");
+        std::fs::create_dir_all(&data)?;
+        let git = |args: &[&str]| -> std::result::Result<(), Box<dyn std::error::Error>> {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()?;
+            if !out.status.success() {
+                return Err(
+                    format!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into(),
+                );
+            }
+            Ok(())
+        };
+        git(&["init", "-b", "main"])?;
+        git(&["config", "user.name", "Test"])?;
+        git(&["config", "user.email", "t@local"])?;
+        git(&["commit", "--allow-empty", "-m", "base"])?;
+        let db = root.join(".harness/blackboard.db");
+        let ws = lockbay_core::WorkspaceId::for_resolved_root(&root.to_string_lossy()).to_string();
+        let gid: GoalId = "goal-ledger-fail".parse()?;
+        let parent_id: ProcessId = "proc-root1".parse()?;
+        {
+            let mut board = lockbay_store::Blackboard::new(&db)?;
+            board.create_goal(&lockbay_store::NewGoal {
+                goal_id: gid.clone(),
+                workspace_id: ws.clone(),
+                title: "T".into(),
+                prompt: "P".into(),
+                permission_mode: PermissionMode::Auto,
+                isolation_mode: IsolationMode::Worktree,
+                model_name: None,
+                reasoning_effort: None,
+                reference_dirs: vec![],
+                usage_limits: lockbay_store::usage::Limits::default(),
+            })?;
+            board.create_process(&lockbay_store::NewProcess {
+                process_id: parent_id.clone(),
+                goal_id: gid.clone(),
+                parent_id: None,
+                kind: ProcessKind::Root,
+                isolation_mode: IsolationMode::Worktree,
+                context_mode: lockbay_core::ContextMode::Persistent,
+                cap_mask: CapMask::for_kind(ProcessKind::Root),
+                depth: 0,
+                generation: 1,
+                preset_id: "custom".into(),
+                model_name: None,
+                reasoning_effort: None,
+                worktree_path: None,
+            })?;
+            board.update_process_state(
+                &parent_id,
+                &lockbay_store::ProcessStatePatch {
+                    next_state: ProcessState::Running,
+                    worktree_path: None,
+                    snapshot_commit: None,
+                    exit_summary: None,
+                },
+            )?;
+        }
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.execute_batch(
+            "CREATE TRIGGER fail_wt_insert BEFORE INSERT ON worktree_records \
+             BEGIN SELECT RAISE(ABORT,'injected worktree record failure'); END;",
+        )?;
+        drop(conn);
+        let script = root.join("worker-fixture.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n")?;
+        let canonical_script = dunce::canonicalize(&script)?;
+        let _env = TrustedScriptEnv::set(&canonical_script);
+        let custom_cmd = format!(
+            "\"{}\"",
+            canonical_script.to_string_lossy().replace('\\', "/")
+        );
+        let kernel = AgentOsKernel::new(data, 0, None);
+        kernel.inner.force_reconciled_for_test(&ws, 1);
+        let claims = ProcessClaims {
+            workspace_id: ws,
+            goal_id: gid.clone(),
+            process_id: parent_id.clone(),
+            kind: ProcessKind::Root,
+            cap_mask: CapMask::for_kind(ProcessKind::Root),
+            depth: 0,
+            issued_at: chrono::Utc::now(),
+        };
+        let result = spawn_child_locked(
+            &kernel.inner,
+            &claims,
+            &root,
+            Default::default(),
+            ChildSpawnInput {
+                kind: ProcessKind::Worker,
+                context_mode: lockbay_core::ContextMode::Inherit,
+                prompt: "work".into(),
+                preset_id: Some("custom".into()),
+                model_name: None,
+                reasoning_effort: None,
+                custom_cmd: Some(custom_cmd),
+                summary_context: None,
+                max_exec_ms: None,
+                snapshot_commit: None,
+                extra_env: vec![],
+            },
+        );
+        let error = result
+            .err()
+            .ok_or("worker spawn must fail on ledger write")?;
+        assert!(
+            error
+                .to_string()
+                .contains("injected worktree record failure"),
+            "{error}"
+        );
+        let conn = rusqlite::Connection::open(&db)?;
+        let child_row: (String, String, Option<String>) = conn.query_row(
+            "SELECT process_id, state, worktree_path FROM processes \
+             WHERE goal_id = ?1 AND process_id <> ?2",
+            rusqlite::params![gid.as_str(), parent_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let child_pid = child_row.0;
+        assert_eq!(child_row.1, "REAPED");
+        let path = child_row.2.ok_or("child worktree path missing")?;
+        assert!(!Path::new(&path).exists(), "empty worktree must be removed");
+        let records: i64 = conn.query_row(
+            "SELECT count(*) FROM worktree_records WHERE worktree_id = ?1",
+            rusqlite::params![child_pid.as_str()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(records, 0, "failed ledger insert must leave no record");
+        let branch = format!("refs/heads/lockbay/{child_pid}");
+        let branch_status = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["show-ref", "--verify", "--quiet", &branch])
+            .status()?;
+        assert!(!branch_status.success(), "worktree branch must be cleaned");
+        let child_id: ProcessId = child_pid.parse().map_err(|_| "invalid child pid")?;
+        assert!(kernel.inner.children.get(&child_id).is_none());
+        Ok(())
     }
 }

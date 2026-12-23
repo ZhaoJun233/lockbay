@@ -1,15 +1,18 @@
 use super::{
-    gc_worktree::{cleanup_process_worktree, is_expired, remove_runtime, repo_workspace, snapshot},
+    gc_records,
+    gc_worktree::repo_workspace,
     handoff::reap_in_db,
     phase2b_wire::GcReport,
     rpc_wire::KernelNotice,
     service::AgentOsKernel,
+    worktree_archive::{RetainRequest, effective_ttl_ms, now_utc_rfc3339, retain_worktree_once},
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
     tasks::{logs::db_path, map_board_err},
 };
-use lockbay_core::{ProcessId, ProcessKind, ProcessState};
+use lockbay_core::{ProcessId, ProcessState};
+use lockbay_store::WorktreeRecordState;
 use std::{collections::HashSet, path::Path, time::Duration};
 
 pub const DEFAULT_WORKTREE_TTL_SECS: u64 = 24 * 3600;
@@ -38,77 +41,36 @@ impl AgentOsKernel {
         Ok(live)
     }
     pub fn gc_worktrees(&self, repo_root: &Path, ttl: Duration) -> Result<GcReport> {
-        let candidates = crate::worktrees::inventory(repo_root)?;
-        let live = self.live_process_ids()?;
-        let mut removed = 0;
-        let mut eligible = Vec::new();
-        let mut terminal = Vec::new();
-        if db_path(repo_root)?.try_exists()? {
-            let board = snapshot(repo_root)?;
-            for id in candidates.keys().filter(|id| id.starts_with("proc-")) {
-                let pid = id
-                    .parse::<ProcessId>()
-                    .map_err(|e| E::Invalid(e.to_string()))?;
-                if live.contains(&pid) {
-                    continue;
-                }
-                let Some(proc) = board.get_process(&pid).map_err(map_board_err)? else {
-                    tracing::warn!(%pid,"unowned worktree retained");
-                    continue;
-                };
-                if proc.state.is_live() {
-                    continue;
-                }
-                let expired = is_expired(&proc.updated_at, ttl)?;
-                let goal = board
-                    .get_goal(&proc.goal_id)
-                    .map_err(map_board_err)?
-                    .ok_or_else(|| E::Missing(proc.goal_id.to_string()))?;
-                if goal.state.is_terminal() || proc.kind != ProcessKind::Worker || expired {
-                    eligible.push((pid, proc.goal_id));
-                }
-            }
-            terminal = board.list_goals(None).map_err(map_board_err)?;
-        } else if candidates
-            .keys()
-            .any(|id| id.starts_with("proc-") && !live.iter().any(|pid| pid.as_str() == id))
-        {
-            return Err(E::Missing("worktree database missing".into()));
-        }
-        for (pid, goal_id) in eligible {
-            let lock = self.inner.coord.cleanup_lock(&goal_id);
-            let _guard = lock
-                .lock()
-                .map_err(|_| E::Conflict("cleanup lock poisoned".into()))?;
-            if !self.live_process_ids()?.contains(&pid)
-                && cleanup_process_worktree(repo_root, &pid)?
-            {
-                removed += 1;
-            }
-        }
-        let workspace = repo_workspace(repo_root)?;
-        for g in terminal.into_iter().filter(|g| g.state.is_terminal()) {
-            if g.workspace_id != workspace {
-                tracing::warn!(goal_id = %g.goal_id, "foreign workspace runtime retained");
-                continue;
-            }
-            let lock = self.inner.coord.cleanup_lock(&g.goal_id);
-            let _guard = lock
-                .lock()
-                .map_err(|_| E::Conflict("cleanup lock poisoned".into()))?;
-            let fresh = snapshot(repo_root)?;
-            let Some(current) = fresh.get_goal(&g.goal_id).map_err(map_board_err)? else {
-                continue;
-            };
-            if !current.state.is_terminal() || current.workspace_id != workspace {
-                continue;
-            }
-            remove_runtime(repo_root, &g.goal_id)?;
-        }
+        self.inner.ensure_reconciled_for_repo(repo_root)?;
+        let now = now_utc_rfc3339()?;
+        let removed = self.gc_worktrees_internal_at(repo_root, ttl, &now)?;
         Ok(GcReport {
             stale_processes_reaped: 0,
             worktrees_removed: removed,
         })
+    }
+    /// 可控时钟 GC：保留态仅按 `worktree_records.expires_at <= now` 判定到期。
+    pub fn gc_worktrees_at(
+        &self,
+        repo_root: &Path,
+        ttl: Duration,
+        now_rfc3339: &str,
+    ) -> Result<GcReport> {
+        self.inner.ensure_reconciled_for_repo(repo_root)?;
+        let removed = self.gc_worktrees_internal_at(repo_root, ttl, now_rfc3339)?;
+        Ok(GcReport {
+            stale_processes_reaped: 0,
+            worktrees_removed: removed,
+        })
+    }
+
+    pub(super) fn gc_worktrees_internal_at(
+        &self,
+        repo_root: &Path,
+        ttl: Duration,
+        now_rfc3339: &str,
+    ) -> Result<usize> {
+        gc_records::run_gc(self, repo_root, ttl, now_rfc3339)
     }
 
     /// 守护进程崩溃重启后的启动期孤儿扫盘：将库内无存活句柄的非终态进程置 `Failed -> Reaped` 并清扫孤儿 Worktree。
@@ -117,6 +79,20 @@ impl AgentOsKernel {
         repo_root: &Path,
         workspace_id: &str,
     ) -> Result<GcReport> {
+        let stale_reaped = self.sweep_orphans_body(repo_root, workspace_id)?;
+        let now = now_utc_rfc3339()?;
+        let removed = self.gc_worktrees_internal_at(
+            repo_root,
+            Duration::from_millis(effective_ttl_ms()?),
+            &now,
+        )?;
+        Ok(GcReport {
+            stale_processes_reaped: stale_reaped,
+            worktrees_removed: removed,
+        })
+    }
+
+    pub(super) fn sweep_orphans_body(&self, repo_root: &Path, workspace_id: &str) -> Result<usize> {
         let live = self.live_process_ids()?;
         let db = db_path(repo_root)?;
         let mut stale_reaped = 0usize;
@@ -166,6 +142,19 @@ impl AgentOsKernel {
                                 "Reaped on daemon startup sweep".into(),
                             ),
                         )?;
+                        if proc_rec.worktree_path.is_some() {
+                            let now = now_utc_rfc3339()?;
+                            let request = RetainRequest {
+                                workspace_id: &goal.workspace_id,
+                                worktree_id: proc_rec.process_id.as_str(),
+                                state: WorktreeRecordState::CrashRetained,
+                                now_rfc3339: &now,
+                                ttl_ms: effective_ttl_ms()?,
+                                reason: "Reaped on daemon startup sweep",
+                                last_error: None,
+                            };
+                            retain_worktree_once(&board, &request)?;
+                        }
                         stale_reaped += 1;
                     }
                 }
@@ -193,19 +182,14 @@ impl AgentOsKernel {
                 }
             }
         }
-        let wt_report =
-            self.gc_worktrees(repo_root, Duration::from_secs(DEFAULT_WORKTREE_TTL_SECS))?;
-        Ok(GcReport {
-            stale_processes_reaped: stale_reaped,
-            worktrees_removed: wt_report.worktrees_removed,
-        })
+        Ok(stale_reaped)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lockbay_core::{GoalId, GoalState};
+    use lockbay_core::{GoalId, GoalState, ProcessKind};
     use std::fs;
     use tempfile::tempdir;
 
@@ -220,6 +204,11 @@ mod tests {
         let _ = fs::create_dir_all(&repo);
         let _ = fs::create_dir_all(&data);
         let kernel = AgentOsKernel::new(data, 0, None);
+        let canonical = dunce::canonicalize(&repo).unwrap_or_else(|_| panic!("canonicalize repo"));
+        let ws =
+            lockbay_core::WorkspaceId::for_resolved_root(canonical.to_str().unwrap_or_default())
+                .to_string();
+        kernel.inner.force_reconciled_for_test(&ws, 1);
 
         let gid: GoalId = "goal-spawngc1".parse().unwrap_or_else(|_| unreachable!());
         let pid: ProcessId = "proc-inflight1".parse().unwrap_or_else(|_| unreachable!());
@@ -414,7 +403,7 @@ mod tests {
         let mut board = lockbay_store::Blackboard::new(&db)?;
         board.create_goal(&lockbay_store::NewGoal {
             goal_id: gid.clone(),
-            workspace_id: ws,
+            workspace_id: ws.clone(),
             title: "GC".into(),
             prompt: "p".into(),
             permission_mode: lockbay_core::PermissionMode::Auto,
@@ -424,7 +413,9 @@ mod tests {
             reference_dirs: vec![],
             usage_limits: lockbay_store::usage::Limits::default(),
         })?;
-        Ok((AgentOsKernel::new(data, 0, None), gid))
+        let kernel = AgentOsKernel::new(data, 0, None);
+        kernel.inner.force_reconciled_for_test(&ws, 1);
+        Ok((kernel, gid))
     }
     #[test]
     fn gc_retains_same_goal_live_and_cross_goal_alias_references()
@@ -515,6 +506,9 @@ mod tests {
         fs::create_dir_all(&runtime)?;
         fs::write(runtime.join("r1"), "keep")?;
         let kernel = AgentOsKernel::new(root.join("data"), 0, None);
+        let ws =
+            lockbay_core::WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?).to_string();
+        kernel.inner.force_reconciled_for_test(&ws, 1);
         let report = kernel.gc_worktrees(&root, Duration::ZERO)?;
         assert_eq!(report.worktrees_removed, 0);
         assert!(
@@ -585,7 +579,7 @@ mod tests {
         let mut board = lockbay_store::Blackboard::new(&db)?;
         board.create_goal(&lockbay_store::NewGoal {
             goal_id: gid.clone(),
-            workspace_id: ws,
+            workspace_id: ws.clone(),
             title: "GC".into(),
             prompt: "p".into(),
             permission_mode: lockbay_core::PermissionMode::Auto,
@@ -602,6 +596,7 @@ mod tests {
         let marker = runtime.join("marker");
         fs::write(&marker, "keep")?;
         let kernel = AgentOsKernel::new(root.join("data"), 0, None);
+        kernel.inner.force_reconciled_for_test(&ws, 1);
         let lock = kernel.inner.coord.cleanup_lock(&gid);
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -647,6 +642,296 @@ mod tests {
         )?;
         assert_eq!(goal_state, "ACTIVE");
         assert_eq!(proc_state, "STARTING");
+        Ok(())
+    }
+
+    fn retained_worktree_fixture(
+        root: &Path,
+    ) -> std::result::Result<
+        (AgentOsKernel, ProcessId, std::path::PathBuf),
+        Box<dyn std::error::Error>,
+    > {
+        let (kernel, gid) = create_repo_goal(root)?;
+        let pid: ProcessId = "proc-r1".parse()?;
+        let wt = crate::worktrees::Worktree::locate(root, pid.as_safe_id())?;
+        wt.create(None)?;
+        let path = wt.planned_path().to_path_buf();
+        fs::write(path.join("unpublished.txt"), "keep")?;
+        add_process(root, &gid, &pid, Some(path.display().to_string()), true)?;
+        let db = crate::tasks::logs::db_path(root)?;
+        {
+            let mut board = lockbay_store::Blackboard::new(&db)?;
+            board.update_goal_state(&gid, GoalState::Failed)?;
+        }
+        let ws =
+            lockbay_core::WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?).to_string();
+        let t0 = "2026-01-01T00:00:00.000Z";
+        let writer = crate::kernel::board_pool::checkout(&db)?;
+        let _ = crate::kernel::worktree_archive::retain_worktree_once(
+            &writer,
+            &crate::kernel::worktree_archive::RetainRequest {
+                workspace_id: &ws,
+                worktree_id: pid.as_str(),
+                state: lockbay_store::WorktreeRecordState::FailedRetained,
+                now_rfc3339: t0,
+                ttl_ms: 1_000,
+                reason: "fixture",
+                last_error: None,
+            },
+        )?;
+        Ok((kernel, pid, path))
+    }
+
+    #[test]
+    fn gc_worktrees_at_respects_expires_boundary_and_writes_removed_tombstone()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let (kernel, pid, path) = retained_worktree_fixture(&root)?;
+        let marker = path.join("unpublished.txt");
+        let branch = format!("refs/heads/lockbay/{}", pid.as_str());
+        let before =
+            kernel.gc_worktrees_at(&root, Duration::from_secs(1), "2026-01-01T00:00:00.999Z")?;
+        assert_eq!(before.worktrees_removed, 0);
+        assert!(marker.exists());
+        assert!(test_git(
+            &root,
+            &["show-ref", "--verify", "--quiet", &branch]
+        ));
+        let at =
+            kernel.gc_worktrees_at(&root, Duration::from_secs(1), "2026-01-01T00:00:01.000Z")?;
+        assert_eq!(at.worktrees_removed, 1);
+        assert!(!path.exists());
+        assert!(!test_git(
+            &root,
+            &["show-ref", "--verify", "--quiet", &branch]
+        ));
+        let db = crate::tasks::logs::db_path(&root)?;
+        let board = lockbay_store::Blackboard::new(&db)?;
+        let ws =
+            lockbay_core::WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?).to_string();
+        let record = board
+            .get_worktree_record(&ws, pid.as_str())?
+            .ok_or("removed record missing")?;
+        assert_eq!(record.state, lockbay_store::WorktreeRecordState::Removed);
+        assert_eq!(
+            record.retained_at.as_deref(),
+            Some("2026-01-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            record.expires_at.as_deref(),
+            Some("2026-01-01T00:00:01.000Z")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gc_worktrees_at_marks_unknown_proc_artifacts_unresolved_and_preserves_them()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let (kernel, _gid) = create_repo_goal(&root)?;
+        let orphan_dir = root.join(".lockbay/worktrees/proc-orphan1");
+        fs::create_dir_all(&orphan_dir)?;
+        fs::write(orphan_dir.join("stale.txt"), "keep")?;
+        assert!(test_git(&root, &["branch", "lockbay/proc-orphan1"]));
+        assert!(test_git(&root, &["branch", "lockbay/proc-orphan2"]));
+        let report = kernel.gc_worktrees_at(&root, Duration::ZERO, "2026-01-01T00:00:00.000Z")?;
+        assert_eq!(report.worktrees_removed, 0);
+        assert!(orphan_dir.join("stale.txt").is_file());
+        for branch in [
+            "refs/heads/lockbay/proc-orphan1",
+            "refs/heads/lockbay/proc-orphan2",
+        ] {
+            assert!(test_git(
+                &root,
+                &["show-ref", "--verify", "--quiet", branch]
+            ));
+        }
+        let db = crate::tasks::logs::db_path(&root)?;
+        let board = lockbay_store::Blackboard::new(&db)?;
+        let ws =
+            lockbay_core::WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?).to_string();
+        for id in ["proc-orphan1", "proc-orphan2"] {
+            let record = board
+                .get_worktree_record(&ws, id)?
+                .ok_or("unresolved record missing")?;
+            assert_eq!(record.state, lockbay_store::WorktreeRecordState::Unresolved);
+            assert!(record.reason.is_some());
+            assert!(record.retained_at.is_none() && record.expires_at.is_none());
+        }
+        let second = kernel.gc_worktrees_at(&root, Duration::ZERO, "2026-01-02T00:00:00.000Z")?;
+        assert_eq!(second.worktrees_removed, 0);
+        assert!(orphan_dir.join("stale.txt").is_file());
+        assert!(test_git(
+            &root,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/lockbay/proc-orphan2"
+            ]
+        ));
+        let again = lockbay_store::Blackboard::new(&db)?
+            .get_worktree_record(&ws, "proc-orphan1")?
+            .ok_or("unresolved record missing")?;
+        assert_eq!(again.revision, 1);
+        assert_eq!(again.state, lockbay_store::WorktreeRecordState::Unresolved);
+        Ok(())
+    }
+
+    #[test]
+    fn gc_worktrees_at_fails_explicitly_on_bad_time_or_unreadable_records_without_deleting()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let (kernel, pid, path) = retained_worktree_fixture(&root)?;
+        let marker = path.join("unpublished.txt");
+        let branch = format!("refs/heads/lockbay/{}", pid.as_str());
+        assert!(
+            kernel
+                .gc_worktrees_at(&root, Duration::from_secs(1), "not-a-timestamp")
+                .is_err()
+        );
+        assert!(marker.exists());
+        assert!(test_git(
+            &root,
+            &["show-ref", "--verify", "--quiet", &branch]
+        ));
+        let db = crate::tasks::logs::db_path(&root)?;
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.execute_batch("DROP TABLE worktree_records;")?;
+        assert!(
+            kernel
+                .gc_worktrees_at(&root, Duration::from_secs(1), "2026-01-01T00:00:01.000Z")
+                .is_err()
+        );
+        assert!(marker.exists());
+        assert!(test_git(
+            &root,
+            &["show-ref", "--verify", "--quiet", &branch]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn gc_reconciles_terminal_running_record_once_then_reclaims_after_ttl()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let (kernel, gid) = create_repo_goal(&root)?;
+        let pid: ProcessId = "proc-r1".parse()?;
+        let wt = crate::worktrees::Worktree::locate(&root, pid.as_safe_id())?;
+        wt.create(None)?;
+        let path = wt.planned_path().to_path_buf();
+        fs::write(path.join("unpublished.txt"), "keep")?;
+        add_process(&root, &gid, &pid, Some(path.display().to_string()), true)?;
+        let db = crate::tasks::logs::db_path(&root)?;
+        {
+            let mut board = lockbay_store::Blackboard::new(&db)?;
+            board.update_goal_state(&gid, GoalState::Failed)?;
+        }
+        let ws =
+            lockbay_core::WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?).to_string();
+        {
+            let board = crate::kernel::board_pool::checkout(&db)?;
+            let _ = crate::kernel::worktree_archive::record_prepared_worktree(
+                &board,
+                &crate::kernel::worktree_archive::PreparedWorktreeSpec {
+                    workspace_id: &ws,
+                    worktree_id: pid.as_str(),
+                    process_id: Some(pid.as_str()),
+                    goal_id: Some(gid.as_str()),
+                    generation: Some(1),
+                    branch: Some("lockbay/proc-r1"),
+                    base_oid: None,
+                    now_rfc3339: "2025-12-31T23:59:59.000Z",
+                },
+            )?;
+            let _ = crate::kernel::worktree_archive::mark_worktree_running(
+                &board,
+                crate::kernel::worktree_archive::WorktreeKey {
+                    workspace_id: &ws,
+                    worktree_id: pid.as_str(),
+                },
+                "2025-12-31T23:59:59.500Z",
+            )?;
+        }
+        let first = kernel.gc_worktrees_at(
+            &root,
+            Duration::from_millis(1_000),
+            "2026-01-01T00:00:00.000Z",
+        )?;
+        assert_eq!(first.worktrees_removed, 0);
+        let board = lockbay_store::Blackboard::new(&db)?;
+        let retained = board
+            .get_worktree_record(&ws, pid.as_str())?
+            .ok_or("reconciled record missing")?;
+        assert_eq!(
+            retained.state,
+            lockbay_store::WorktreeRecordState::FailedRetained
+        );
+        assert_eq!(
+            retained.retained_at.as_deref(),
+            Some("2026-01-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            retained.expires_at.as_deref(),
+            Some("2026-01-01T00:00:01.000Z")
+        );
+        let before = kernel.gc_worktrees_at(
+            &root,
+            Duration::from_millis(1_000),
+            "2026-01-01T00:00:00.999Z",
+        )?;
+        assert_eq!(before.worktrees_removed, 0);
+        let unchanged = board
+            .get_worktree_record(&ws, pid.as_str())?
+            .ok_or("record missing")?;
+        assert_eq!(unchanged.expires_at, retained.expires_at);
+        let at = kernel.gc_worktrees_at(
+            &root,
+            Duration::from_millis(1_000),
+            "2026-01-01T00:00:01.000Z",
+        )?;
+        assert_eq!(at.worktrees_removed, 1);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_startup_uses_env_worktree_ttl_for_backfilled_records()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let (kernel, gid) = create_repo_goal(&root)?;
+        let pid: ProcessId = "proc-sweep-ttl".parse()?;
+        let wt = crate::worktrees::Worktree::locate(&root, pid.as_safe_id())?;
+        wt.create(None)?;
+        let path = wt.planned_path().to_path_buf();
+        fs::write(path.join("unpublished.txt"), "keep")?;
+        add_process(&root, &gid, &pid, Some(path.display().to_string()), true)?;
+        let ws =
+            lockbay_core::WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?).to_string();
+        crate::kernel::reconcile_api::with_worktree_ttl_ms("1000", || {
+            kernel.sweep_orphans_on_startup(&root, &ws)
+        })?;
+        let db = crate::tasks::logs::db_path(&root)?;
+        let snapshot = lockbay_store::Blackboard::read_snapshot(&db)?;
+        let record = snapshot
+            .get_worktree_record(&ws, pid.as_str())?
+            .ok_or("backfilled worktree record missing")?;
+        assert_eq!(
+            record.state,
+            lockbay_store::WorktreeRecordState::FailedRetained
+        );
+        let retained = chrono::DateTime::parse_from_rfc3339(
+            record.retained_at.as_deref().ok_or("retained_at missing")?,
+        )?;
+        let expires = chrono::DateTime::parse_from_rfc3339(
+            record.expires_at.as_deref().ok_or("expires_at missing")?,
+        )?;
+        assert_eq!((expires - retained).num_milliseconds(), 1000);
         Ok(())
     }
 }

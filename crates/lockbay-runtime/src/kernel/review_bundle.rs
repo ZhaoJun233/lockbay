@@ -212,3 +212,17 @@ pub(super) fn read_review_bundle(
 pub(super) fn remove_review_bundle(repo_root: &Path, goal_id: &GoalId, proc_id: &ProcessId) {
     let _ = fs::remove_file(bundle_path(repo_root, goal_id, proc_id));
 }
+
+/// 独立清理 Reviewer 临时审查包：仅删除审查包文件，绝不触碰 Worktree 或归档台账。
+pub(super) fn cleanup_review_bundle(
+    repo_root: &Path,
+    goal_id: &GoalId,
+    proc_id: &ProcessId,
+) -> Result<()> {
+    let path = bundle_path(repo_root, goal_id, proc_id);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(E::Io(err)),
+    }
+}

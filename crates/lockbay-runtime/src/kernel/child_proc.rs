@@ -1,10 +1,12 @@
 pub(super) use super::child_pool::ChildPool;
 use super::{
+    exec_lifecycle::ExecRecordGuard,
     input_queue::{InputQueue, validate_input},
     runner::{ExitFacts, RunningExec},
 };
 use crate::artifacts::{ArtifactError as E, Result};
 use lockbay_core::{GoalId, ProcessId};
+use lockbay_store::ProcessExecState;
 use std::{
     path::PathBuf,
     sync::{
@@ -66,6 +68,7 @@ pub(super) struct LiveChild {
     pub max_exec_ms: Option<u64>,
     pub stdin: Option<InputQueue>,
     pub handle: Box<dyn RunningExec>,
+    pub record: ExecRecordGuard,
 }
 
 impl LiveChild {
@@ -92,8 +95,17 @@ impl LiveChild {
     }
 
     pub(super) fn kill_tree(&mut self) {
-        if let Err(error) = self.terminate() {
-            tracing::error!(%error, "child terminate failed");
+        let already_exited = self.handle.try_wait().ok().flatten().is_some();
+        match self.terminate() {
+            Ok(_) => self.record.finish(if already_exited {
+                ProcessExecState::Exited
+            } else {
+                ProcessExecState::Terminated
+            }),
+            Err(error) => {
+                tracing::error!(%error, "child terminate failed");
+                self.record.mark_unresolved();
+            }
         }
     }
 }

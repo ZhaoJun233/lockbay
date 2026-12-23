@@ -1,8 +1,6 @@
 use crate::{BoardError, StoreError};
 use rusqlite::Connection;
 
-pub(crate) const CURRENT_USER_VERSION: i32 = 2;
-
 /// v2 `process_meter_requests` 权威 DDL；迁移与结构校验共用同一份定义。
 pub(crate) const V2_TABLE_DEF: &str = "
 CREATE TABLE process_meter_requests (

@@ -1,4 +1,5 @@
 use super::{
+    budget_children::retain_reaped_worktree,
     budget_tracker::flush_usage_state,
     rpc_wire::{
         KernelNotice, ProcessLogView, ProcessReviewView, ProcessUsageView, ReapRequest,
@@ -199,6 +200,7 @@ impl AgentOsKernel {
             .flatten()
             .map(|g| g.workspace_id)
             .unwrap_or_default();
+        retain_reaped_worktree(&board, &ws, process_id, existing.state, "reaped_via_kernel")?;
         let view = ProcessView::from(reaped);
         self.inner.emit(KernelNotice::ProcessReaped {
             workspace_id: ws,
@@ -274,6 +276,176 @@ mod tests {
         assert!(goals.is_empty());
         let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         assert_eq!(version, 0, "read query must not upgrade old database");
+        Ok(())
+    }
+
+    #[test]
+    fn reap_process_archives_active_worktree_without_overwriting_protected_states()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::kernel::worktree_archive::{
+            PreparedWorktreeSpec, RetainRequest, UnresolvedSpec, WorktreeKey,
+            mark_worktree_running, mark_worktree_unresolved, record_prepared_worktree,
+            retain_worktree_once,
+        };
+        use lockbay_core::{CapMask, ContextMode, IsolationMode, PermissionMode, ProcessKind};
+        use lockbay_store::{NewGoal, NewProcess, ProcessStatePatch, WorktreeRecordState};
+        for case in ["running", "retained", "unresolved"] {
+            let dir = tempfile::tempdir()?;
+            let root = dunce::canonicalize(dir.path())?;
+            let data = dir.path().join("data");
+            let db = crate::tasks::logs::db_path(&root)?;
+            let ws = lockbay_core::WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?)
+                .to_string();
+            let gid: GoalId = "goal-reap1".parse()?;
+            let pid: ProcessId = "proc-reap1".parse()?;
+            let parent: ProcessId = "proc-reap-parent".parse()?;
+            let wt_path = root.join(".lockbay/worktrees").join(pid.as_str());
+            std::fs::create_dir_all(&wt_path)?;
+            {
+                let mut board = Blackboard::new(&db)?;
+                board.create_goal(&NewGoal {
+                    goal_id: gid.clone(),
+                    workspace_id: ws.clone(),
+                    title: "Reap".into(),
+                    prompt: "p".into(),
+                    permission_mode: PermissionMode::Auto,
+                    isolation_mode: IsolationMode::Worktree,
+                    model_name: None,
+                    reasoning_effort: None,
+                    reference_dirs: vec![],
+                    usage_limits: lockbay_store::usage::Limits::default(),
+                })?;
+                board.create_process(&NewProcess {
+                    process_id: parent.clone(),
+                    goal_id: gid.clone(),
+                    parent_id: None,
+                    kind: ProcessKind::Root,
+                    isolation_mode: IsolationMode::Worktree,
+                    context_mode: ContextMode::Persistent,
+                    cap_mask: CapMask::for_kind(ProcessKind::Root),
+                    depth: 0,
+                    generation: 1,
+                    preset_id: "custom".into(),
+                    model_name: None,
+                    reasoning_effort: None,
+                    worktree_path: None,
+                })?;
+                board.create_process(&NewProcess {
+                    process_id: pid.clone(),
+                    goal_id: gid.clone(),
+                    parent_id: Some(parent.clone()),
+                    kind: ProcessKind::Worker,
+                    isolation_mode: IsolationMode::Worktree,
+                    context_mode: ContextMode::Inherit,
+                    cap_mask: CapMask::for_kind(ProcessKind::Worker),
+                    depth: 1,
+                    generation: 1,
+                    preset_id: "custom".into(),
+                    model_name: None,
+                    reasoning_effort: None,
+                    worktree_path: Some(wt_path.display().to_string()),
+                })?;
+                board.update_process_state(
+                    &pid,
+                    &ProcessStatePatch {
+                        next_state: ProcessState::Running,
+                        worktree_path: None,
+                        snapshot_commit: None,
+                        exit_summary: None,
+                    },
+                )?;
+            }
+            {
+                let board = crate::kernel::board_pool::checkout(&db)?;
+                match case {
+                    "running" => {
+                        record_prepared_worktree(
+                            &board,
+                            &PreparedWorktreeSpec {
+                                workspace_id: &ws,
+                                worktree_id: pid.as_str(),
+                                process_id: Some(pid.as_str()),
+                                goal_id: Some(gid.as_str()),
+                                generation: Some(1),
+                                branch: Some("lockbay/proc-reap1"),
+                                base_oid: None,
+                                now_rfc3339: "2026-01-01T00:00:00Z",
+                            },
+                        )?;
+                        mark_worktree_running(
+                            &board,
+                            WorktreeKey {
+                                workspace_id: &ws,
+                                worktree_id: pid.as_str(),
+                            },
+                            "2026-01-01T00:00:01Z",
+                        )?;
+                    }
+                    "retained" => {
+                        retain_worktree_once(
+                            &board,
+                            &RetainRequest {
+                                workspace_id: &ws,
+                                worktree_id: pid.as_str(),
+                                state: WorktreeRecordState::FailedRetained,
+                                now_rfc3339: "2026-01-01T00:00:00.000Z",
+                                ttl_ms: 1_000,
+                                reason: "pre",
+                                last_error: None,
+                            },
+                        )?;
+                    }
+                    _ => {
+                        mark_worktree_unresolved(
+                            &board,
+                            &UnresolvedSpec {
+                                workspace_id: &ws,
+                                worktree_id: pid.as_str(),
+                                branch: "lockbay/proc-reap1",
+                                reason: "fixture",
+                                now_rfc3339: "2026-01-01T00:00:00Z",
+                            },
+                        )?;
+                    }
+                }
+            }
+            let kernel = AgentOsKernel::new(data, 0, None);
+            let view = kernel.reap_process(
+                &root,
+                &pid,
+                ReapRequest {
+                    exit_summary: None,
+                    failed: true,
+                },
+            )?;
+            assert_eq!(view.state, "REAPED", "{case}");
+            let snapshot = Blackboard::read_snapshot(&db)?;
+            let record = snapshot
+                .get_worktree_record(&ws, pid.as_str())?
+                .ok_or("worktree record missing")?;
+            match case {
+                "running" => {
+                    assert_eq!(record.state, WorktreeRecordState::FailedRetained);
+                    assert_eq!(record.reason.as_deref(), Some("reaped_via_kernel"));
+                    assert!(record.retained_at.is_some() && record.expires_at.is_some());
+                }
+                "retained" => {
+                    assert_eq!(
+                        record.retained_at.as_deref(),
+                        Some("2026-01-01T00:00:00.000Z")
+                    );
+                    assert_eq!(
+                        record.expires_at.as_deref(),
+                        Some("2026-01-01T00:00:01.000Z")
+                    );
+                    assert_eq!(record.reason.as_deref(), Some("pre"));
+                }
+                _ => {
+                    assert_eq!(record.state, WorktreeRecordState::Unresolved);
+                    assert!(record.retained_at.is_none());
+                }
+            }
+        }
         Ok(())
     }
 }

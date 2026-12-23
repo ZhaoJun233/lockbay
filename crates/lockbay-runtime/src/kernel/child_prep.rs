@@ -104,7 +104,12 @@ pub(super) fn rollback_child_spawn(
         )?;
         verify_reaped_unreferenced(&board, &check)?;
         drop(board);
-        cleanup_worktree(target.wt)
+        super::worktree_archive::finish_spawn_rollback(
+            target.db,
+            target.ws_id,
+            target.proc_id.as_str(),
+            cleanup_worktree(target.wt),
+        )
     })
 }
 
@@ -141,7 +146,12 @@ pub(super) fn rollback_failed_spawn(
         )?;
         verify_reaped_unreferenced(&board, &check)?;
         drop(board);
-        cleanup_worktree(wt)
+        super::worktree_archive::finish_spawn_rollback(
+            &cfg.db_path,
+            &cfg.workspace_id,
+            proc_id.as_str(),
+            cleanup_worktree(wt),
+        )
     })
 }
 
@@ -308,6 +318,7 @@ mod tests {
             )?;
         }
         let kernel = crate::kernel::service::AgentOsKernel::new(data, 0, None);
+        kernel.inner.force_reconciled_for_test(&ws, 1);
         Ok(Fixture {
             _dir: dir,
             kernel,
@@ -617,8 +628,17 @@ mod tests {
                     let final_state: String =
                         conn.query_row("SELECT state FROM goals;", [], |r| r.get(0))?;
                     assert_eq!(final_state, "FAILED");
-                    assert!(!f.marker.exists());
+                    assert!(f.marker.exists());
                     assert!(!runtime_marker.exists());
+                    assert!(git(
+                        &f.root,
+                        &[
+                            "show-ref",
+                            "--verify",
+                            "--quiet",
+                            "refs/heads/lockbay/proc-r1"
+                        ]
+                    ));
                     assert_eq!(f.kernel.inner.budgets.goal_exec_limit(&f.goal), None);
                     let metas: i64 =
                         conn.query_row("SELECT count(*) FROM agent_session_meta;", [], |r| {
@@ -629,7 +649,7 @@ mod tests {
                 _ => {
                     assert!(result.is_ok());
                     assert_eq!(state, "FAILED");
-                    assert!(!f.marker.exists() && !runtime_marker.exists());
+                    assert!(f.marker.exists() && !runtime_marker.exists());
                     assert_eq!(f.kernel.inner.budgets.goal_exec_limit(&f.goal), None);
                 }
             }
@@ -807,9 +827,9 @@ mod tests {
             assert_eq!(goal_state, "FAILED");
             assert_eq!(proc_state, "REAPED");
             assert_eq!(metas, 1);
-            assert!(!f.marker.exists());
+            assert!(f.marker.exists());
             assert!(!runtime_marker.exists());
-            assert!(!git(
+            assert!(git(
                 &f.root,
                 &[
                     "show-ref",
@@ -818,6 +838,12 @@ mod tests {
                     "refs/heads/lockbay/proc-r1"
                 ]
             ));
+            let retained: String = conn.query_row(
+                "SELECT state FROM worktree_records WHERE worktree_id='proc-r1';",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(retained, "failed_retained");
         }
         Ok(())
     }

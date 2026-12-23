@@ -17,9 +17,7 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::GoalId;
-use lockbay_store::{
-    Blackboard, NewGoal, NewTranscriptEvent, agent_sessions::NewAgentSessionMeta, usage::Limits,
-};
+use lockbay_store::{NewGoal, agent_sessions::NewAgentSessionMeta, usage::Limits};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -37,6 +35,11 @@ pub(super) struct KernelInner {
     pub boards: super::board_pool::Registry,
     pub notify: Mutex<Option<KernelNotify>>, pub coord: super::coordination::GoalCoordinator,
     pub runner: Arc<dyn super::runner::ExecutionRunner>,
+    pub daemon_instance_id: String,
+    pub trusted_execs: Arc<super::runner::TrustedExecStore>,
+    pub reconcile_gate: Arc<super::runner::WorkspaceReconcileGate>,
+    pub workspace_leases: Mutex<HashMap<String, u64>>,
+    pub active_exec_keys: Mutex<std::collections::HashSet<super::runner::ExecIdentityKey>>,
 }
 
 #[rustfmt::skip]
@@ -50,67 +53,6 @@ pub(super) struct CreateGoalCall<'a> {
     pub req: CreateGoalRequest, pub seed: Option<ResumeSeed>,
 }
 
-impl KernelInner {
-    pub(super) fn emit(&self, notice: KernelNotice) {
-        let callback = self
-            .notify
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = callback {
-            cb(notice);
-        }
-    }
-
-    pub(super) fn transcript_tx(&self, goal_id: &GoalId) -> broadcast::Sender<TranscriptEventView> {
-        let mut guard = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .entry(goal_id.clone())
-            .or_insert_with(|| broadcast::channel(512).0)
-            .clone()
-    }
-
-    /// 复用每个 DB 的常驻连接：既避免逐行开关连接的开销，也防止最后一个连接关闭时 Windows 删除 WAL/SHM 引发瞬时 os error 5。
-    pub(super) fn with_board<T>(
-        &self,
-        db_path: &Path,
-        f: impl FnOnce(&mut Blackboard) -> Result<T>,
-    ) -> Result<T> {
-        let mut board = self.boards.checkout(db_path).map_err(map_board_err)?;
-        f(&mut board)
-    }
-
-    /// 串行化 SQLite 落盘与广播发布，杜绝多线程并发写库时 `seq` 乱序广播。
-    pub(super) fn append_and_publish_transcript(
-        &self,
-        db_path: &Path,
-        ev: &NewTranscriptEvent,
-    ) -> Result<TranscriptEventView> {
-        let _guard = self.transcript_io.lock().unwrap_or_else(|e| e.into_inner());
-        let safe = NewTranscriptEvent {
-            goal_id: ev.goal_id.clone(),
-            process_id: ev.process_id.clone(),
-            kind: ev.kind,
-            payload_json: super::redaction::project_payload_json(ev.kind, &ev.payload_json),
-        };
-        let stored = self.with_board(db_path, |board| {
-            board.append_transcript(&safe).map_err(map_board_err)
-        })?;
-        let view = TranscriptEventView::from(stored);
-        let _ = self.transcript_tx(&ev.goal_id).send(view.clone());
-        Ok(view)
-    }
-    pub(super) fn prune_transcript_if_idle(&self, goal_id: &GoalId) {
-        let mut guard = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .get(goal_id)
-            .is_some_and(|tx| tx.receiver_count() == 0)
-        {
-            guard.remove(goal_id);
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct AgentOsKernel {
     pub(super) inner: Arc<KernelInner>,
@@ -119,6 +61,7 @@ pub struct AgentOsKernel {
 impl AgentOsKernel {
     pub fn new(data_dir: PathBuf, api_port: u16, notify: Option<KernelNotify>) -> Self {
         let mcp_hub = McpHub::from_data_dir(&data_dir).unwrap_or_else(|_| McpHub::new(Vec::new()));
+        let trusted_execs = Arc::new(super::runner::TrustedExecStore::new(&data_dir));
         Self {
             inner: Arc::new(KernelInner {
                 data_dir,
@@ -136,6 +79,11 @@ impl AgentOsKernel {
                 notify: Mutex::new(notify),
                 coord: Default::default(),
                 runner: Arc::new(super::runner::OsProcessRunner),
+                daemon_instance_id: format!("daemon-{}", uuid::Uuid::new_v4().simple()),
+                trusted_execs,
+                reconcile_gate: Arc::new(super::runner::WorkspaceReconcileGate::new()),
+                workspace_leases: Mutex::new(HashMap::new()),
+                active_exec_keys: Mutex::new(Default::default()),
             }),
         }
     }
@@ -150,6 +98,7 @@ impl AgentOsKernel {
     pub(super) fn create_goal_seeded(&self, call: CreateGoalCall<'_>) -> Result<GoalView> {
         let CreateGoalCall { workspace_id, repo_root, terminals, req, seed } = call;
         if self.inner.is_shutting_down() { return Err(E::Conflict("Daemon is shutting down".into())); }
+        self.inner.ensure_reconciled(workspace_id)?;
         let (permission_mode, isolation_mode, ref_strings, policy_gate) = validate_goal_policy(repo_root, &req)?;
         let model_name = resolve_model_name(&req.preset_id, req.model_name.as_deref(), req.custom_cmd.as_deref())?;
         let reasoning_effort = resolve_reasoning_effort(&req.preset_id, req.reasoning_effort.as_deref())?;

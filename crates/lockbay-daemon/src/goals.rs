@@ -213,7 +213,7 @@ async fn ensure_workspace_open(app: &App, ws: SafeId) -> Result<(PathBuf, Termin
             let Some(path) = recent.into_iter().find(|p| lockbay_core::WorkspaceId::for_resolved_root(p).to_string() == ws.as_str()) else { return Err(err); };
             let prepare = app.access(move |r| Ok(r.prepare_open(PathBuf::from(path)))).await?;
             let change = tokio::task::spawn_blocking(prepare).await.map_err(|_| ApiError::internal())??;
-            app.access(move |r| r.change(change).map(|_| ()).map_err(ApiError::from)).await?;
+            app.change(change).await?;
             workspace_root_and_terminals(app, ws).await
         }
     }

@@ -1,8 +1,6 @@
 use super::{
-    gc_worktree::{cleanup_goal_worktrees, workspace_matches},
-    root_guard::RootConfig,
-    rpc_wire::KernelNotice,
-    service::KernelInner,
+    gc_worktree::workspace_matches, root_guard::RootConfig, rpc_wire::KernelNotice,
+    service::KernelInner, worktree_archive::archive_goal_worktrees,
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
@@ -42,7 +40,12 @@ pub(super) fn terminate_exhausted_goal(
         workspace_id: cfg.workspace_id.clone(),
         payload: view,
     });
-    cleanup_goal_worktrees(&cfg.repo_root, goal_id)?;
+    archive_goal_worktrees(
+        &cfg.repo_root,
+        goal_id,
+        lockbay_store::WorktreeRecordState::CrashRetained,
+        "exhausted_goal",
+    )?;
     inner.budgets.clear_goal(goal_id);
     inner.prune_transcript_if_idle(goal_id);
     Ok(())

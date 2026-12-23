@@ -206,7 +206,7 @@ fn fold_check(mut expr: &[String]) -> &[String] {
     expr
 }
 
-fn canonical_sql(sql: &str) -> Result<String, StoreError> {
+pub(super) fn canonical_sql(sql: &str) -> Result<String, StoreError> {
     let tokens = tokenize(sql)?;
     let mut out = Vec::with_capacity(tokens.len());
     let mut index = 0;

@@ -57,6 +57,7 @@ impl App {
                 }
                 r.scope(ws.clone())?.root().to_owned()
             };
+            app.ensure_workspace_ready(ws.as_str(), &root)?;
             let publish = prepare(&root, &hub)?;
             // Close is excluded by the guard. Revalidate the root lease and
             // finish accepted mutations even during graceful shutdown.
