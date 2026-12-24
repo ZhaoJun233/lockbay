@@ -46,6 +46,7 @@ pub(super) async fn cache_policy(req: Request, next: Next) -> Response {
                     | "/api/mcp/hub/servers/{id}/tools"
                     | "/api/mcp/hub/servers/{id}/probe"
                     | "/api/workspaces/{ws_id}/worktrees"
+                    | "/api/workspaces/{ws_id}/worktrees/{id}/teardown"
                     | "/api/audit/events"
                     | "/api/workspaces/{ws_id}/tasks/{task_id}/usage"
                     | "/api/workspaces/{ws_id}/tasks/{task_id}/usage/requests"

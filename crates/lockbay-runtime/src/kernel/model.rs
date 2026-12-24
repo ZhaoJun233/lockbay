@@ -173,9 +173,9 @@ pub(super) fn record_root_worktree(
     cfg: &super::root_guard::RootConfig,
     proc_id: &ProcessId,
     generation: u32,
+    base: &str,
 ) -> Result<()> {
     let now = super::worktree_archive::now_utc_rfc3339()?;
-    let base = super::worktree_archive::head_oid(&cfg.repo_root)?;
     let branch = format!("lockbay/{}", proc_id.as_str());
     super::worktree_archive::record_prepared_worktree(
         board,
@@ -186,7 +186,7 @@ pub(super) fn record_root_worktree(
             goal_id: Some(cfg.goal_id.as_str()),
             generation: Some(generation),
             branch: Some(&branch),
-            base_oid: base.as_deref(),
+            base_oid: Some(base),
             now_rfc3339: &now,
         },
     )?;

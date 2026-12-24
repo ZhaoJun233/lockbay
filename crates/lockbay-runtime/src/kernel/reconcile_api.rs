@@ -32,7 +32,8 @@ impl AgentOsKernel {
         repo_root: &Path,
         verifier: &dyn ProcessIdentityVerifier,
     ) -> Result<ReconcileRunState> {
-        self.inner.set_workspace_lease(workspace_id, lease_gen)?;
+        self.inner
+            .bind_workspace_lease(workspace_id, lease_gen, repo_root)?;
         let gate = std::sync::Arc::clone(&self.inner.reconcile_gate);
         gate.reconcile_once(workspace_id, lease_gen, || {
             self.reconcile_body(workspace_id, repo_root, verifier)

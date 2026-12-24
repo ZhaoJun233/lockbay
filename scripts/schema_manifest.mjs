@@ -92,6 +92,8 @@ export const AGENT_MAPPING = {
     AgentOsSnapshotSchema: "agent_os_snapshot",
   },
   worktreesAudit: {
+    TeardownWorktreeRequestSchema: "teardown_request",
+    TeardownWorktreeResponseSchema: "teardown_response",
     WorktreeLedgerSchema: "worktree_ledger",
     AuditPageSchema: "audit_events",
   },

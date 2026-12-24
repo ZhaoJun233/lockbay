@@ -41,12 +41,13 @@ async fn desktop_only_and_uncacheable() -> TestResult {
     for path in [
         format!("{base}/skills/lockbay.kernel"),
         format!("{base}/worktrees"),
+        format!("{base}/worktrees/proc-example/teardown"),
         "/api/mcp/hub/servers".into(),
         "/api/mcp/hub/servers/demo/tools".into(),
         "/api/mcp/hub/servers/demo/probe".into(),
         "/api/audit/events".into(),
     ] {
-        let method = if path.ends_with("probe") {
+        let method = if path.ends_with("probe") || path.ends_with("teardown") {
             "POST"
         } else {
             "GET"
@@ -70,6 +71,16 @@ async fn desktop_only_and_uncacheable() -> TestResult {
         )?;
     }
     get(&d, "/api/workspaces/absent/worktrees", 404).await?;
+    check(
+        d.req(
+            "POST",
+            "/api/workspaces/absent/worktrees/proc-test/teardown",
+            Some(json!({"expected_revision":1,"operation_id":"missing"})),
+            &[],
+        )
+        .await?,
+        404,
+    )?;
     d.stop().await
 }
 
@@ -211,7 +222,7 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
-async fn worktrees_are_read_only_and_expiry_is_worker_specific() -> TestResult {
+async fn worktree_capabilities_require_a_record_and_expiry_is_worker_specific() -> TestResult {
     let dir = tempdir()?;
     let repo = dir.path().join("repo");
     init_repo(&repo)?;
@@ -262,7 +273,11 @@ async fn worktrees_are_read_only_and_expiry_is_worker_specific() -> TestResult {
         "proc-root",
         "proc-terminal",
     ] {
-        fs::create_dir_all(repo.join(".lockbay/worktrees").join(id))?;
+        if id == "proc-done" {
+            lockbay_runtime::worktrees::Worktree::locate(&repo, &id.parse()?)?.create(None)?;
+        } else {
+            fs::create_dir_all(repo.join(".lockbay/worktrees").join(id))?;
+        }
     }
     common::git(&repo, &["branch", "lockbay/proc-ref"])?;
     sql(
@@ -293,6 +308,9 @@ async fn worktrees_are_read_only_and_expiry_is_worker_specific() -> TestResult {
     for row in rows {
         let id = row["worktree_id"].as_str().ok_or("id")?;
         assert_eq!(row["branch"], format!("lockbay/{id}"));
+        for key in ["revision", "state", "reason"] {
+            assert_eq!(row.get(key), Some(&Value::Null));
+        }
         assert_eq!(row["can_merge"], false);
         assert_eq!(row["can_teardown"], false);
         assert!(row["disabled_reason"].is_string());
@@ -308,6 +326,23 @@ async fn worktrees_are_read_only_and_expiry_is_worker_specific() -> TestResult {
             assert_eq!(row["ownership"], "process");
         }
     }
+    let owned = repo.join(".lockbay/worktrees/proc-done");
+    sql(&db, &format!("UPDATE processes SET worktree_path='{}' WHERE process_id='proc-done';
+        INSERT INTO worktree_records(workspace_id,worktree_id,process_id,goal_id,generation,branch,state,reason,created_at,updated_at,retained_at,expires_at)
+        VALUES ('{}','proc-done','proc-done','goal-a',1,'lockbay/proc-done','gc_eligible','expired','2025-01-01T00:00:00.000Z','2025-01-01T00:00:00.000Z','2025-01-01T00:00:00.000Z','2025-01-02T00:00:00.000Z');",
+        owned.to_string_lossy().replace('\'', "''"),d.ws_id))?;
+    let page = get(&d, &path, 200).await?;
+    let row = page["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .find(|r| r["worktree_id"] == "proc-done")
+        .ok_or("managed row")?;
+    assert_eq!(row["revision"], 1);
+    assert_eq!(row["state"], "gc_eligible");
+    assert_eq!(row["reason"], "expired");
+    assert_eq!(row["can_teardown"], true, "{row}");
+    assert_eq!(row["can_merge"], false);
     d.stop().await
 }
 

@@ -204,6 +204,9 @@ pub(super) fn reap_exited_child(
         merge_exit_outcome(signals, ExitRole::DerivedChild, outcome),
     );
     let summary = super::redaction::redact_text(&summary);
+    let reservation = (meta.kind == ProcessKind::Worker)
+        .then(|| inner.lock_worktree_arbiter())
+        .transpose()?;
     let snapshot_commit = if next_state == ProcessState::Completed
         && meta.kind == ProcessKind::Worker
     {
@@ -212,6 +215,7 @@ pub(super) fn reap_exited_child(
             Err(error) => {
                 tracing::error!(%error,"worker snapshot failed");
                 archive_child_worktree(meta, ProcessState::Failed, None, "Worker snapshot failed")?;
+                drop(reservation);
                 finish_child(
                     inner,
                     meta,
@@ -226,6 +230,7 @@ pub(super) fn reap_exited_child(
         None
     };
     archive_child_worktree(meta, next_state, snapshot_commit.as_deref(), &summary)?;
+    drop(reservation);
     finish_child(inner, meta, next_state, summary, snapshot_commit);
     Ok(())
 }

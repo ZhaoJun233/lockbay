@@ -80,7 +80,10 @@ mod simulation;
 pub use simulation::{Simulation, SimulationRequest};
 mod verify_cmd;
 pub mod wire;
+mod worktree_arbiter;
 pub(crate) mod worktree_archive;
+pub use lockbay_store::worktree_records::WorktreeOwner;
+pub use worktree_arbiter::{TeardownRequest, TeardownResponse};
 mod worktree_ledger;
 pub use worktree_ledger::WorktreeLedger;
 

@@ -39,8 +39,9 @@ export const STRING_ENUM_EXPECTATIONS = {
   "agentOsControl.AgentOsSnapshotSchema.open_asks.[].status": ["ANSWERED","CANCELLED","OPEN"],
   "agentOsControl.AgentOsSnapshotSchema.verdicts.[].status": ["NEEDS_FIX","PASS"],
   "worktreesAudit.WorktreeLedgerSchema.items.[].ownership": ["process","task","unknown"],
-  "worktreesAudit.WorktreeLedgerSchema.items.[].status": ["CANCELLED","COMPLETED","FAILED","REAPED","live","unknown"],
-  "worktreesAudit.WorktreeLedgerSchema.items.[].retention_reason": ["live","non_worker","task","terminal_goal","unknown","worker_ttl"],
+  "worktreesAudit.WorktreeLedgerSchema.items.[].state": ["cancelled_retained","conflict_retained","crash_retained","failed_retained","gc_eligible","merged","merging","prepared","removed","running","snapshot_ready","tearing_down","unresolved"],
+  "worktreesAudit.WorktreeLedgerSchema.items.[].status": ["CANCELLED","COMPLETED","FAILED","REAPED","cancelled_retained","conflict_retained","crash_retained","failed_retained","gc_eligible","live","merged","merging","prepared","removed","running","snapshot_ready","task","tearing_down","unknown","unresolved"],
+  "worktreesAudit.WorktreeLedgerSchema.items.[].retention_reason": ["cancelled_retained","conflict_retained","crash_retained","failed_retained","gc_eligible","live","merged","merging","non_worker","prepared","removed","running","snapshot_ready","task","tearing_down","terminal_goal","unknown","unresolved","worker_ttl"],
   "worktreesAudit.AuditPageSchema.status": ["missing","ok"],
   "worktreesAudit.AuditPageSchema.events.[].action": ["destructive_git","encoded_command","git_config_override","git_push","network_transfer","outside_workspace","privilege_escalation","shell_context","shell_execution","stop","unparseable_command"],
   "worktreesAudit.AuditPageSchema.events.[].result": ["approved","denied","pending","reused","stopped"],
@@ -53,7 +54,7 @@ export const STRING_ENUM_EXPECTATIONS = {
 // 后端 schema 将此四项导出为宽类型，前端必须按路径保持字面量约束。
 export const EXPECTED_LITERALS = {
   "worktreesAudit.WorktreeLedgerSchema.items.[].can_merge": false,
-  "worktreesAudit.WorktreeLedgerSchema.items.[].can_teardown": false,
+  "worktreesAudit.TeardownWorktreeResponseSchema.state": "removed",
   "usageLedger.UsageSummarySchema.agent_os.execution_scope": "current_daemon_process_sum",
   "usageLedger.UsageSummarySchema.agent_os.goals.[].exhausted_reason": "Goal usage budget exhausted",
 };

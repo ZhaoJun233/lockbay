@@ -113,6 +113,7 @@ pub(super) fn spawn_child_locked(
     let proc_id: ProcessId = allocate_process_id()?;
     let live_now = inner.children.live_ids_for_goal(&claims.goal_id);
     let _spawn_guard = inner.spawning.try_reserve_child(proc_id.clone(), claims.goal_id.clone(), &live_now, MAX_CONCURRENT_CHILDREN_PER_GOAL)?;
+    let reservation = (input.kind == ProcessKind::Worker).then(|| inner.lock_worktree_arbiter()).transpose()?;
     let (cwd, worktree_path, created_wt) = prepare_child_cwd(input.kind, repo_root, &proc_id)?;
     let cap_mask = CapMask::for_kind(input.kind);
     let rollback = |err: E| {
@@ -134,7 +135,8 @@ pub(super) fn spawn_child_locked(
     let skills_index = ensure_skills_index(inner, repo_root, claims.goal_id.as_str());
     if let Err(err) = terminals.open_process_channel(proc_id.as_safe_id()) { return Err(rollback(err)); }
     let env = build_child_env(inner, claims, &proc_id, (input.kind, &spec, &skills_index));
-    if input.kind == ProcessKind::Worker { super::worktree_archive::record_worker_spawned(&db, &claims.workspace_id, claims.goal_id.as_str(), proc_id.as_str(), repo_root).map_err(&rollback)?; }
+    if input.kind == ProcessKind::Worker { super::worktree_archive::record_worker_spawned(&db, &claims.workspace_id, claims.goal_id.as_str(), proc_id.as_str(), &cwd).map_err(&rollback)?; }
+    drop(reservation);
     let driver = super::drivers::driver_for(&spec.preset_id).map_err(&rollback)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let launch_args = LaunchArgs {

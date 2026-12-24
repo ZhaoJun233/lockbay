@@ -32,8 +32,12 @@ pub(super) fn run_gc(
     repo_root: &Path,
     ttl: Duration,
     now_rfc3339: &str,
+    lease: Option<u64>,
 ) -> Result<usize> {
     let workspace = repo_workspace(repo_root)?;
+    let provisioner = super::worktree_arbiter::WorktreeProvisioner::acquire(
+        kernel, repo_root, &workspace, lease,
+    )?;
     let now = worktree_archive::canonicalize_timestamp(now_rfc3339)?;
     let now_dt = worktree_archive::parse_timestamp(&now)?;
     let ttl_ms = worktree_archive::duration_to_ms(ttl)?;
@@ -60,7 +64,8 @@ pub(super) fn run_gc(
         live,
     };
     reconcile_records(&scope, &candidates)?;
-    let removed = super::gc_reclaim::reclaim_expired(&scope)?;
+    let removed = super::gc_reclaim::reclaim_expired(&scope, &provisioner)?;
+    drop(provisioner);
     cleanup_terminal_runtime(&scope)?;
     Ok(removed)
 }
@@ -75,15 +80,18 @@ fn path_worktree_id(raw: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
-fn has_worktree_dir(repo_root: &Path, worktree_id: &str) -> bool {
-    [".lockbay", ".harness"].iter().any(|zone| {
-        repo_root
+fn has_worktree_dir(repo_root: &Path, worktree_id: &str) -> Result<bool> {
+    for zone in [".lockbay", ".harness"] {
+        if repo_root
             .join(zone)
             .join("worktrees")
             .join(worktree_id)
-            .symlink_metadata()
-            .is_ok()
-    })
+            .try_exists()?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn reconcile_records(scope: &GcScope<'_>, candidates: &BTreeMap<String, String>) -> Result<()> {
@@ -95,9 +103,7 @@ fn reconcile_records(scope: &GcScope<'_>, candidates: &BTreeMap<String, String>)
         .map(|record| record.worktree_id)
         .collect();
     let processes = board.list_all_processes().map_err(map_board_err)?;
-    let tasks = board
-        .task_worktree_ids()
-        .map_err(|err| E::Conflict(format!("task worktrees unavailable: {err}")))?;
+
     for proc in &processes {
         let Some(raw) = proc.worktree_path.as_deref() else {
             continue;
@@ -127,7 +133,14 @@ fn reconcile_records(scope: &GcScope<'_>, candidates: &BTreeMap<String, String>)
         existing.insert(worktree_id);
     }
     for (id, branch) in candidates {
-        if existing.contains(id) || tasks.contains(id) || !id.starts_with("proc-") {
+        if existing.contains(id)
+            || !id.starts_with("proc-")
+            || board
+                .worktree_owner(&scope.workspace, id)
+                .map_err(map_board_err)?
+                .0
+                != super::WorktreeOwner::Unknown
+        {
             continue;
         }
         if let Ok(pid) = id.parse::<ProcessId>() {
@@ -140,7 +153,7 @@ fn reconcile_records(scope: &GcScope<'_>, candidates: &BTreeMap<String, String>)
                 continue;
             }
         }
-        let reason = if has_worktree_dir(scope.repo_root, id) {
+        let reason = if has_worktree_dir(scope.repo_root, id)? {
             "unregistered worktree directory"
         } else {
             "orphan worktree branch"

@@ -58,6 +58,7 @@ pub(crate) fn retain_worktree_once(
     let existing = ensure_record_for_key(board, key, &now)?;
     match existing.state {
         WorktreeRecordState::Removed | WorktreeRecordState::Unresolved => Ok(existing),
+        WorktreeRecordState::Merging => Err(E::Conflict("merge reservation active".into())),
         WorktreeRecordState::TearingDown => Err(E::Conflict(format!(
             "worktree is tearing down: {}",
             req.worktree_id
@@ -109,22 +110,36 @@ pub(crate) fn retain_worktree_once(
 
 pub(crate) fn retain_worktree_at(
     ctx: &ArchiveContext<'_>,
-    worktree_id: &str,
+    reservation: &WorktreeRecord,
     state: WorktreeRecordState,
     reason: &str,
+    error: Option<&str>,
 ) -> Result<WorktreeRecord> {
     let board = crate::kernel::board_pool::checkout(ctx.db_path).map_err(map_board_err)?;
-    retain_worktree_once(
+    let retained = state.is_retained().then_some(ctx.now_rfc3339);
+    let expires = retained
+        .map(|now| deadline_after(now, ctx.ttl_ms))
+        .transpose()?;
+    apply_step(
         &board,
-        &RetainRequest {
-            workspace_id: ctx.workspace_id,
-            worktree_id,
-            state,
-            now_rfc3339: ctx.now_rfc3339,
-            ttl_ms: ctx.ttl_ms,
-            reason,
-            last_error: None,
+        reservation,
+        &Step {
+            next: state,
+            allowed_from: &[
+                WorktreeRecordState::Merging,
+                WorktreeRecordState::TearingDown,
+            ],
+            expected_revision: Some(reservation.revision),
+            fields: TransitionFields {
+                retained_at: retained,
+                expires_at: expires.as_deref(),
+                reason: Some(reason),
+                last_error: error,
+                operation_id: reservation.operation_id.as_deref(),
+                ..Default::default()
+            },
         },
+        ctx.now_rfc3339,
     )
 }
 

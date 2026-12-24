@@ -224,3 +224,273 @@ fn detached_ref_changes_corrupt_manifests_and_external_cache_alias_are_not_autho
     assert!(git(&repo, &["rev-parse", "--verify", "refs/heads/main"]).is_ok());
     Ok(())
 }
+
+use lockbay_runtime::{
+    ArtifactError as E,
+    worktrees::{
+        DetachedState, MergeState, NodeEnvGraftHook, PrepareContext, PrepareOperation,
+        PrepareReceipt, WorktreePrepareHook, with_detached,
+    },
+};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+struct Probe<'a> {
+    name: &'static str,
+    events: &'a Mutex<Vec<String>>,
+    fail_detach: AtomicBool,
+    fail_restore: AtomicBool,
+}
+impl<'a> Probe<'a> {
+    fn new(name: &'static str, events: &'a Mutex<Vec<String>>) -> Self {
+        Self {
+            name,
+            events,
+            fail_detach: false.into(),
+            fail_restore: false.into(),
+        }
+    }
+    fn record(&self, step: &str) -> Result<(), E> {
+        self.events
+            .lock()
+            .map_err(|e| E::Conflict(e.to_string()))?
+            .push(format!("{step} {}", self.name));
+        Ok(())
+    }
+}
+impl WorktreePrepareHook for Probe<'_> {
+    fn id(&self) -> &'static str {
+        self.name
+    }
+    fn install(&self, ctx: &PrepareContext) -> Result<PrepareReceipt, E> {
+        assert_eq!(ctx.operation(), &PrepareOperation::Install);
+        Ok(PrepareReceipt {
+            hook_id: self.name.into(),
+            data: ctx.base_commit().into(),
+        })
+    }
+    fn detach(&self, ctx: &PrepareContext, receipt: &PrepareReceipt) -> Result<DetachedState, E> {
+        assert_eq!(receipt.data, ctx.base_commit());
+        assert_eq!(receipt.hook_id, self.name);
+        self.record("detach")?;
+        if self.fail_detach.load(Ordering::Relaxed) {
+            return Err(E::Conflict("detach fault".into()));
+        }
+        Ok(DetachedState::new(self.name.into()))
+    }
+    fn restore(&self, _: &PrepareContext, state: &DetachedState) -> Result<(), E> {
+        assert_eq!(state.data, self.name);
+        self.record("restore")?;
+        if self.fail_restore.load(Ordering::Relaxed) {
+            return Err(E::Conflict("restore fault".into()));
+        }
+        Ok(())
+    }
+}
+fn prepared(
+    root: &Path,
+    hooks: &[&dyn WorktreePrepareHook],
+) -> Result<(Worktree, PathBuf), Box<dyn Error>> {
+    seed(root)?;
+    let tree = Worktree::locate(root, &"slot".parse()?)?;
+    tree.create_with_hooks(None, hooks)?;
+    Ok((tree, root.join(".lockbay/worktrees/slot")))
+}
+fn ordered(events: &Mutex<Vec<String>>) -> Test {
+    let mut log = events.lock().map_err(|e| io::Error::other(e.to_string()))?;
+    assert_eq!(*log, ["detach b", "detach a", "restore a", "restore b"]);
+    log.clear();
+    Ok(())
+}
+
+#[test]
+fn hooks_wrap_snapshots_merges_and_already_merged_retries() -> Test {
+    let tmp = tempdir()?;
+    let repo = tmp.path();
+    let events = Mutex::default();
+    let a = Probe::new("a", &events);
+    let b = Probe::new("b", &events);
+    let hooks: &[&dyn WorktreePrepareHook] = &[&a, &NodeEnvGraftHook, &b];
+    let (t, w) = prepared(repo, hooks)?;
+    let base = t.complete_snapshot_with_hooks(hooks)?;
+    assert_eq!(base, git(repo, &["rev-parse", "HEAD"])?);
+    ordered(&events)?;
+    fs::write(w.join("note"), "new")?;
+    let tip = t.complete_snapshot_with_hooks(hooks)?;
+    assert_ne!(tip, base);
+    ordered(&events)?;
+    a.fail_restore.store(true, Ordering::Relaxed);
+    let failed = t
+        .merge_with_hooks(Some(&tip), hooks)
+        .err()
+        .ok_or("expected restore failure")?;
+    let head = git(repo, &["rev-parse", "HEAD"])?;
+    assert_ne!(base, head);
+    assert_eq!(
+        failed.state,
+        MergeState::Merged {
+            merged_oid: head.clone()
+        }
+    );
+    assert!(failed.to_string().contains("restore fault"));
+    ordered(&events)?;
+    a.fail_restore.store(false, Ordering::Relaxed);
+    let retry = t.merge_with_hooks(Some(&tip), hooks)?;
+    assert_eq!(
+        retry.state,
+        MergeState::AlreadyMerged { head: head.clone() }
+    );
+    assert_eq!(git(repo, &["rev-parse", "HEAD"])?, head);
+    ordered(&events)?;
+    fs::write(w.join("note"), "again")?;
+    assert!(t.merge_with_hooks(None, hooks)?.merged.merged);
+    ordered(&events)
+}
+
+#[test]
+fn hooks_restore_after_conflict_abort_and_git_failure() -> Test {
+    let tmp = tempdir()?;
+    let repo = tmp.path();
+    let events = Mutex::default();
+    let a = Probe::new("a", &events);
+    let b = Probe::new("b", &events);
+    let hooks: &[&dyn WorktreePrepareHook] = &[&a, &b, &NodeEnvGraftHook];
+    let (t, w) = prepared(repo, hooks)?;
+    fs::write(w.join("note"), "worker")?;
+    let admin = PathBuf::from(git(&w, &["rev-parse", "--absolute-git-dir"])?);
+    fs::write(admin.join("index.lock"), [])?;
+    assert!(matches!(
+        t.complete_snapshot_with_hooks(hooks),
+        Err(E::Git(_))
+    ));
+    ordered(&events)?;
+    fs::remove_file(admin.join("index.lock"))?;
+    let tip = t.complete_snapshot_with_hooks(hooks)?;
+    ordered(&events)?;
+    fs::write(repo.join(".git/index.lock"), [])?;
+    let failure = t
+        .merge_with_hooks(Some(&tip), hooks)
+        .err()
+        .ok_or("Git failure expected")?;
+    assert!(matches!(failure.source, E::Git(_)));
+    assert_eq!(failure.state, MergeState::NotMerged);
+    assert!(failure.to_string().contains("index.lock"));
+    assert!(repo.join(".git/index.lock").is_file());
+    assert!(!repo.join(".git/MERGE_HEAD").try_exists()?);
+    assert_eq!(fs::read(repo.join("note"))?, b"base");
+    ordered(&events)?;
+    fs::remove_file(repo.join(".git/index.lock"))?;
+    fs::write(repo.join("note"), "main")?;
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@local",
+            "commit",
+            "-am",
+            "diverge",
+        ],
+    )?;
+    let conflict = t.merge_with_hooks(Some(&tip), hooks)?;
+    assert_eq!(conflict.conflicts, ["note"]);
+    assert_eq!(conflict.state, MergeState::NotMerged);
+    assert!(!repo.join(".git/MERGE_HEAD").exists());
+    assert_eq!(fs::read(repo.join("note"))?, b"main");
+    ordered(&events)
+}
+
+#[test]
+fn partial_detach_dual_failure_and_ownership_loss() -> Test {
+    let tmp = tempdir()?;
+    let repo = tmp.path();
+    let events = Mutex::default();
+    let a = Probe::new("a", &events);
+    let b = Probe::new("b", &events);
+    let hooks: &[&dyn WorktreePrepareHook] = &[&a, &b, &NodeEnvGraftHook];
+    let (t, w) = prepared(repo, hooks)?;
+    a.fail_detach.store(true, Ordering::Relaxed);
+    let err = t
+        .complete_snapshot_with_hooks(hooks)
+        .err()
+        .ok_or("expected error")?;
+    assert!(err.to_string().contains("detach fault"));
+    assert_eq!(
+        events
+            .lock()
+            .map_err(|_| "lock")?
+            .drain(..)
+            .collect::<Vec<_>>(),
+        ["detach b", "detach a", "restore b"]
+    );
+    assert!(w.join("node_modules/keep").is_file());
+    a.fail_detach.store(false, Ordering::Relaxed);
+    b.fail_restore.store(true, Ordering::Relaxed);
+    let ctx = PrepareContext::new(&t, PrepareOperation::Snapshot)?;
+    let err = with_detached(hooks, &ctx, || -> Result<(), E> {
+        assert!(w.join("node_modules").symlink_metadata().is_err());
+        assert!(!w.join(".env.local").exists());
+        Err(E::Git("primary fault".into()))
+    })
+    .err()
+    .ok_or("expected error")?
+    .to_string();
+    assert!(err.contains("primary fault") && err.contains("restore fault"));
+    ordered(&events)?;
+    #[cfg(windows)]
+    assert!(junction::exists(w.join("node_modules"))?);
+    #[cfg(unix)]
+    assert!(w.join("node_modules").is_symlink());
+    assert_eq!(fs::read(w.join(".env.local"))?, b"fixture");
+    b.fail_restore.store(false, Ordering::Relaxed);
+    let ctx = PrepareContext::new(&t, PrepareOperation::Snapshot)?;
+    let marker = fs::read(w.join(".git"))?;
+    let err = with_detached(hooks, &ctx, || {
+        fs::write(w.join(".git"), "invalid")?;
+        Ok(())
+    })
+    .err()
+    .ok_or("expected error")?;
+    assert!(err.to_string().contains("unresolved"));
+    assert_eq!(
+        *events.lock().map_err(|_| "lock")?,
+        ["detach b", "detach a"]
+    );
+    assert!(!w.join(".env.local").exists());
+    let m: serde_json::Value =
+        serde_json::from_slice(&fs::read(repo.join(".lockbay/env-links/slot.json"))?)?;
+    assert_eq!(m["pending"]["unresolved"], true);
+    assert_eq!(m["pending"]["operation"], "Snapshot");
+    fs::write(w.join(".git"), marker)?;
+    assert!(t.complete_snapshot_with_hooks(hooks).is_err());
+    assert!(!w.join(".env.local").exists());
+    Ok(())
+}
+
+#[test]
+fn replaced_graft_is_never_followed_or_overwritten() -> Test {
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("repo");
+    let (t, w) = setup(&repo, "slot")?;
+    let external = tmp.path().join("external");
+    fs::create_dir(&external)?;
+    fs::write(external.join("sentinel"), b"unchanged")?;
+    let hooks = lockbay_runtime::worktrees::default_prepare_hooks();
+    let ctx = PrepareContext::new(&t, PrepareOperation::Snapshot)?;
+    let err = with_detached(hooks, &ctx, || {
+        link(&external, &w.join("node_modules"))?;
+        Ok(())
+    })
+    .err()
+    .ok_or("replaced destination should block recovery")?;
+    assert!(err.to_string().contains("unresolved"));
+    assert!(same_file::is_same_file(&external, w.join("node_modules"))?);
+    assert_eq!(fs::read(external.join("sentinel"))?, b"unchanged");
+    assert!(!w.join(".env.local").exists());
+    assert!(t.complete_snapshot_with_hooks(hooks).is_err());
+    unlink(&w.join("node_modules"))?;
+    Ok(())
+}

@@ -13,7 +13,7 @@ const RETAINED_CLAUSE: &str = "workspace_id = ?1 AND state IN (\
     'failed_retained','crash_retained','conflict_retained','cancelled_retained') \
     AND expires_at IS NOT NULL";
 
-fn revision_i64(value: u64) -> Result<i64, BoardError> {
+pub(super) fn revision_i64(value: u64) -> Result<i64, BoardError> {
     i64::try_from(value).map_err(|_| BoardError::Conflict("worktree revision out of range".into()))
 }
 
@@ -21,6 +21,16 @@ fn check_preconditions(
     existing: &WorktreeRecord,
     change: &WorktreeTransition,
 ) -> Result<(), BoardError> {
+    if matches!(
+        existing.state,
+        super::WorktreeRecordState::Merging
+            | super::WorktreeRecordState::Merged
+            | super::WorktreeRecordState::TearingDown
+    ) && change.operation_id.is_some()
+        && change.operation_id != existing.operation_id
+    {
+        return Err(BoardError::Conflict("worktree operation changed".into()));
+    }
     if !change.allowed_from.contains(&existing.state) {
         return Err(BoardError::Conflict(format!(
             "worktree transition to {} not allowed from {}",
@@ -67,7 +77,7 @@ impl Blackboard {
                  generation=COALESCE(?5,generation), branch=COALESCE(?6,branch), \
                  base_oid=COALESCE(?7,base_oid), snapshot_oid=COALESCE(?8,snapshot_oid), \
                  retained_at=?9, expires_at=?10, reason=COALESCE(?11,reason), \
-                 operation_id=COALESCE(?12,operation_id), last_error=COALESCE(?13,last_error), \
+                 operation_id=COALESCE(?12,operation_id), last_error=CASE WHEN ?1='removed' THEN NULL ELSE COALESCE(?13,last_error) END, \
                  updated_at=?14 WHERE workspace_id=?15 AND worktree_id=?16 AND revision=?17;",
                 params![
                     change.next_state.as_str(),

@@ -17,7 +17,9 @@ use axum::{
 };
 use lockbay_runtime::{
     ArtifactError, WorkspaceAccess,
-    kernel::{AuditPage, AuditQuery, AuditReadError, WorktreeLedger},
+    kernel::{
+        AuditPage, AuditQuery, AuditReadError, TeardownRequest, TeardownResponse, WorktreeLedger,
+    },
     mcp_hub::{HubSnapshot, McpError, ToolSnapshot},
     skills::{SkillDocument, SkillScope, validate_skill_id},
 };
@@ -33,6 +35,10 @@ pub(super) fn routes(app: App) -> Router<App> {
         .route("/api/mcp/hub/servers/{id}/tools", get(tools))
         .route("/api/mcp/hub/servers/{id}/probe", post(probe))
         .route("/api/workspaces/{ws_id}/worktrees", get(ledger))
+        .route(
+            "/api/workspaces/{ws_id}/worktrees/{id}/teardown",
+            post(teardown),
+        )
         .route("/api/audit/events", get(events))
         .layer(DefaultBodyLimit::max(4096))
         .merge(settings::routes())
@@ -156,6 +162,20 @@ async fn ledger(
                 _ => ApiError::internal(),
             })?;
         Ok(move |_: &mut WorkspaceAccess<'_>| Ok(Json(result)))
+    })
+    .await
+}
+async fn teardown(
+    State(app): State<App>,
+    Path((ws, raw)): Path<(String, String)>,
+    body: Result<Json<TeardownRequest>, JsonRejection>,
+) -> Result<Json<TeardownResponse>, ApiError> {
+    let Json(request) = body.map_err(|_| invalid())?;
+    let id = raw.parse().map_err(|_| invalid())?;
+    let kernel = app.kernel.clone();
+    app.on_worktrees(workspace_id(ws)?, move |root, hub| {
+        let response = kernel.prepare_worktree_teardown(root, hub, &id, request)?;
+        Ok(move |_: &mut WorkspaceAccess<'_>| Ok(Json(response)))
     })
     .await
 }

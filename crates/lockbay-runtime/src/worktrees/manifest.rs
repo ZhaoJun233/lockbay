@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub(super) struct Manifest {
     pub worktree_id: String,
@@ -21,6 +21,8 @@ pub(super) struct Manifest {
     pub branch_owned: bool,
     pub teardown_oid: String,
     pub links_known: bool,
+    pub receipts: Vec<super::PrepareReceipt>,
+    pub pending: Option<super::detached::Pending>,
 }
 impl Default for Manifest {
     fn default() -> Self {
@@ -32,6 +34,8 @@ impl Default for Manifest {
             branch_owned: false,
             teardown_oid: String::new(),
             links_known: true,
+            receipts: Vec::new(),
+            pending: None,
         }
     }
 }
@@ -61,6 +65,12 @@ fn safe_entry(s: &str) -> bool {
 }
 
 pub(super) fn load(t: &Worktree) -> Result<Option<Manifest>> {
+    read_manifest(t, true)
+}
+pub(super) fn load_checked(t: &Worktree) -> Result<Option<Manifest>> {
+    read_manifest(t, false)
+}
+fn read_manifest(t: &Worktree, legacy: bool) -> Result<Option<Manifest>> {
     if !layout::exists(&t.manifest_path())? {
         return Ok(None);
     }
@@ -75,10 +85,14 @@ pub(super) fn load(t: &Worktree) -> Result<Option<Manifest>> {
     f.take(65537).read_to_end(&mut raw)?;
     // A truncated legacy manifest carries no ownership evidence. Discover local grafts
     // conservatively; in particular it cannot authorize deletion of a leftover ref.
-    let m: Manifest = serde_json::from_slice(&raw).unwrap_or(Manifest {
-        links_known: false,
-        ..Default::default()
-    });
+    let m: Manifest = match serde_json::from_slice(&raw) {
+        Ok(m) => m,
+        Err(_) if legacy => Manifest {
+            links_known: false,
+            ..Default::default()
+        },
+        Err(e) => return Err(E::Conflict(format!("Invalid environment manifest: {e}"))),
+    };
     if (!m.worktree_id.is_empty() && m.worktree_id != t.id.to_string())
         || (!m.base_commit.is_empty() && !git::oid(&m.base_commit))
         || (!m.teardown_oid.is_empty() && !git::oid(&m.teardown_oid))
@@ -97,14 +111,19 @@ pub(super) fn save(t: &Worktree, m: &Manifest) -> Result<()> {
     let mut file = dir.open_with(&name, &opts)?;
     let result = (|| -> Result<()> {
         let bytes = serde_json::to_vec(m).map_err(io::Error::other)?;
+        if bytes.len() > 65536 {
+            return Err(E::Conflict("Environment manifest too large".into()));
+        }
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
         dir.rename(&name, &dir, format!("{}.json", t.id))?;
         Ok(())
     })();
-    if result.is_err() {
-        let _ = dir.remove_file(&name);
+    if let Err(primary) = &result
+        && let Err(e) = dir.remove_file(&name)
+    {
+        return Err(E::Conflict(format!("{primary}; manifest cleanup: {e}")));
     }
     result
 }

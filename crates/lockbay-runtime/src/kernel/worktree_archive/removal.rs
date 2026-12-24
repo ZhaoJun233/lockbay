@@ -1,14 +1,11 @@
-use super::prepared::ensure_record_for_key;
 use super::transition::{Step, TransitionFields, apply_step};
-use super::types::WorktreeKey;
-use super::{ArchiveContext, canonicalize_timestamp, deadline_after};
+use super::{ArchiveContext, retain_worktree_at};
 use crate::{
     artifacts::{ArtifactError as E, Result},
     tasks::map_board_err,
     worktrees::Worktree,
 };
-use lockbay_core::SafeId;
-use lockbay_store::WorktreeRecordState;
+use lockbay_store::{WorktreeRecord, WorktreeRecordState as State};
 
 pub(crate) fn verify_teardown_ownership(wt: &Worktree) -> Result<()> {
     match wt.planned_path().symlink_metadata() {
@@ -28,123 +25,96 @@ pub(crate) fn verify_teardown_ownership(wt: &Worktree) -> Result<()> {
     }
 }
 
-/// 仅在确认合并成功或无新提交后调用：merged -> tearing_down -> removed，失败落 last_error。
+/// A confirmed merge owns this exact reservation, even if cleanup fails.
 pub(crate) fn mark_worktree_merged_removed(
     ctx: &ArchiveContext<'_>,
-    worktree_id: &str,
+    reserved: &WorktreeRecord,
     reason: &str,
 ) -> Result<bool> {
-    let now = canonicalize_timestamp(ctx.now_rfc3339)?;
-    let deadline = deadline_after(&now, ctx.ttl_ms)?;
-    let key = WorktreeKey {
-        workspace_id: ctx.workspace_id,
-        worktree_id,
-    };
-    let initial = {
-        let board = crate::kernel::board_pool::checkout(ctx.db_path).map_err(map_board_err)?;
-        let record = ensure_record_for_key(&board, key, &now)?;
-        match record.state {
-            WorktreeRecordState::Removed => return Ok(false),
-            WorktreeRecordState::SnapshotReady
-            | WorktreeRecordState::Merging
-            | WorktreeRecordState::Merged
-            | WorktreeRecordState::TearingDown => record,
-            other => {
-                return Err(E::Conflict(format!(
-                    "cannot remove worktree from {}",
-                    other.as_str()
-                )));
-            }
-        }
-    };
-    let safe: SafeId = worktree_id
-        .parse()
-        .map_err(|_| E::Invalid(format!("invalid worktree id: {worktree_id}")))?;
-    let wt = Worktree::locate(ctx.repo_root, &safe)?;
-    let has_artifact = Worktree::has_owned_artifact(ctx.repo_root, &safe)?;
-    if has_artifact {
-        verify_teardown_ownership(&wt)?;
+    if reserved.state != State::Merging
+        || reserved.workspace_id != ctx.workspace_id
+        || reserved.operation_id.is_none()
+    {
+        return Err(E::Conflict("missing merge reservation".into()));
     }
+    let now = ctx.now_rfc3339;
     let tearing = {
         let board = crate::kernel::board_pool::checkout(ctx.db_path).map_err(map_board_err)?;
-        if initial.state == WorktreeRecordState::TearingDown {
-            initial
-        } else {
-            let merged = if initial.state == WorktreeRecordState::Merged {
-                initial
-            } else {
-                apply_step(
-                    &board,
-                    &initial,
-                    &Step {
-                        next: WorktreeRecordState::Merged,
-                        allowed_from: &[initial.state],
-                        expected_revision: Some(initial.revision),
-                        fields: TransitionFields::default(),
-                    },
-                    &now,
-                )?
-            };
-            apply_step(
-                &board,
-                &merged,
-                &Step {
-                    next: WorktreeRecordState::TearingDown,
-                    allowed_from: &[WorktreeRecordState::Merged],
-                    expected_revision: Some(merged.revision),
-                    fields: TransitionFields {
-                        reason: Some(reason),
-                        ..TransitionFields::default()
-                    },
+        let merged = apply_step(
+            &board,
+            reserved,
+            &Step {
+                next: State::Merged,
+                allowed_from: &[State::Merging],
+                expected_revision: Some(reserved.revision),
+                fields: TransitionFields {
+                    operation_id: reserved.operation_id.as_deref(),
+                    reason: Some(reason),
+                    ..Default::default()
                 },
-                &now,
-            )?
+            },
+            now,
+        )?;
+        apply_step(
+            &board,
+            &merged,
+            &Step {
+                next: State::TearingDown,
+                allowed_from: &[State::Merged],
+                expected_revision: Some(merged.revision),
+                fields: TransitionFields {
+                    operation_id: merged.operation_id.as_deref(),
+                    ..Default::default()
+                },
+            },
+            now,
+        )?
+    };
+    let outcome = (|| -> Result<bool> {
+        let (owner, current) = crate::kernel::gc_worktree::snapshot(ctx.repo_root)?
+            .worktree_owner(ctx.workspace_id, &tearing.worktree_id)
+            .map_err(map_board_err)?;
+        if owner != crate::kernel::WorktreeOwner::KernelManaged
+            || current.as_ref() != Some(&tearing)
+        {
+            return Err(E::Conflict("merge cleanup reservation changed".into()));
         }
-    };
-    let outcome = if has_artifact {
-        wt.remove_for_retry()
-    } else {
-        Ok(())
-    };
-    let board = crate::kernel::board_pool::checkout(ctx.db_path).map_err(map_board_err)?;
+        let (tree, present) = crate::kernel::worktree_arbiter::physical(ctx.repo_root, &tearing)?;
+        if present {
+            tree.remove_for_retry()?;
+        }
+        Ok(present)
+    })();
     match outcome {
-        Ok(()) => {
+        Ok(present) => {
+            let board = crate::kernel::board_pool::checkout(ctx.db_path).map_err(map_board_err)?;
             apply_step(
                 &board,
                 &tearing,
                 &Step {
-                    next: WorktreeRecordState::Removed,
-                    allowed_from: &[WorktreeRecordState::TearingDown],
-                    expected_revision: Some(tearing.revision),
-                    fields: TransitionFields::default(),
-                },
-                &now,
-            )?;
-            Ok(has_artifact)
-        }
-        Err(error) => {
-            let message = error.to_string();
-            let update = apply_step(
-                &board,
-                &tearing,
-                &Step {
-                    next: WorktreeRecordState::FailedRetained,
-                    allowed_from: &[WorktreeRecordState::TearingDown],
+                    next: State::Removed,
+                    allowed_from: &[State::TearingDown],
                     expected_revision: Some(tearing.revision),
                     fields: TransitionFields {
-                        retained_at: Some(&now),
-                        expires_at: Some(&deadline),
-                        reason: Some(reason),
-                        last_error: Some(&message),
-                        ..TransitionFields::default()
+                        operation_id: tearing.operation_id.as_deref(),
+                        ..Default::default()
                     },
                 },
-                &now,
-            );
-            match update {
-                Ok(_) => Err(error),
-                Err(archive) => Err(E::Conflict(format!("{error}; archive failed: {archive}"))),
-            }
+                now,
+            )?;
+            Ok(present)
         }
+        Err(error) => Err(
+            match retain_worktree_at(
+                ctx,
+                &tearing,
+                State::FailedRetained,
+                reason,
+                Some(&error.to_string()),
+            ) {
+                Ok(_) => error,
+                Err(archive) => E::Conflict(format!("{error}; archive failed: {archive}")),
+            },
+        ),
     }
 }

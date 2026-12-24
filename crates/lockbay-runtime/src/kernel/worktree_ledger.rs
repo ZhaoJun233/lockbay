@@ -1,4 +1,8 @@
-use super::{AgentOsKernel, DEFAULT_WORKTREE_TTL_SECS};
+use super::{
+    AgentOsKernel, DEFAULT_WORKTREE_TTL_SECS, WorktreeOwner,
+    gc_worktree::repo_workspace,
+    worktree_arbiter::{Action, admitted, physical},
+};
 use crate::{
     artifacts::{ArtifactError, Result},
     tasks::{logs::db_path, map_board_err},
@@ -25,6 +29,9 @@ struct Item {
     ownership: &'static str,
     goal_id: Option<String>,
     process_id: Option<String>,
+    revision: Option<u64>,
+    state: Option<&'static str>,
+    reason: Option<String>,
     status: &'static str,
     expires_at: Option<String>,
     retention_reason: &'static str,
@@ -40,12 +47,15 @@ impl Item {
             ownership: "unknown",
             goal_id: None,
             process_id: None,
+            revision: None,
+            state: None,
+            reason: None,
             status: "unknown",
             expires_at: None,
             retention_reason: "unknown",
             can_merge: false,
             can_teardown: false,
-            disabled_reason: "首版仅开放只读台账与可用的 Diff，合并与拆解由内核仲裁负责。",
+            disabled_reason: "当前工作树不可拆解。",
         }
     }
     fn classify(
@@ -89,7 +99,18 @@ impl Item {
 }
 impl AgentOsKernel {
     pub fn worktree_ledger(&self, root: &Path, ttl: Duration) -> Result<WorktreeLedger> {
-        let ids = inventory(root)?;
+        let _guard = self.inner.lock_worktree_arbiter()?;
+        let mut ids = inventory(root)?;
+        let ws = repo_workspace(root)?;
+        let reconciled = self
+            .inner
+            .workspace_leases
+            .lock()
+            .map_err(|_| ArtifactError::Conflict("workspace lease table poisoned".into()))?
+            .get(&ws)
+            .is_some_and(|entry| self.inner.reconcile_gate.is_reconciled(&ws, entry.0));
+        let trusted = self.inner.trusted_execs.list_workspace_records(&ws)?;
+        let execs = self.live_exec_keys()?;
         let live = self.live_process_ids()?;
         let path = db_path(root)?;
         let board = if path.try_exists()? {
@@ -100,18 +121,71 @@ impl AgentOsKernel {
         } else {
             None
         };
-        let tasks = board
-            .as_ref()
-            .map(Blackboard::task_worktree_ids)
-            .transpose()
-            .map_err(|e| ArtifactError::Conflict(e.to_string()))?
-            .unwrap_or_default();
+        if let Some(b) = &board {
+            for row in b.list_worktree_records(&ws).map_err(map_board_err)? {
+                ids.entry(row.worktree_id).or_insert(row.branch);
+            }
+        }
+        let mut checks = Vec::new();
         let mut items = Vec::with_capacity(ids.len());
         for (id, branch) in ids {
             let mut item = Item::new(id, branch);
-            identify(&mut item, board.as_ref(), &tasks, &live, ttl)?;
+            if let Some(b) = &board {
+                let (owner, row) = b
+                    .worktree_owner(&ws, &item.worktree_id)
+                    .map_err(map_board_err)?;
+                if let Some(row) = row {
+                    item.worktree_id = row.worktree_id.clone();
+                    item.branch = row.branch.clone();
+                    item.revision = Some(row.revision);
+                    item.state = Some(row.state.as_str());
+                    item.reason = row.reason.clone();
+                    item.status = row.state.as_str();
+                    item.retention_reason = row.state.as_str();
+                    item.goal_id = row.goal_id.clone();
+                    item.process_id = row.process_id.clone();
+                    item.expires_at = row.expires_at.clone();
+                    if owner == WorktreeOwner::KernelManaged {
+                        item.ownership = "process";
+                        if reconciled
+                            && !self.inner.is_shutting_down()
+                            && Action::Manual.admits(row.state, true, false)
+                            && !live.iter().any(|pid| pid.as_str() == row.worktree_id)
+                            && !trusted.iter().any(|rec| rec.process_id == row.worktree_id)
+                            && !execs.iter().any(|key| key.process_id == row.worktree_id)
+                            && admitted(b, root, &row, Action::Manual)?
+                        {
+                            checks.push((items.len(), row));
+                        }
+                    }
+                } else if owner == WorktreeOwner::TaskManaged {
+                    item.ownership = "task";
+                    item.retention_reason = "task";
+                    item.disabled_reason = "请在任务工作区管理任务工作树。";
+                } else {
+                    identify(&mut item, Some(b), &live, ttl)?;
+                }
+            } else {
+                identify(&mut item, None, &live, ttl)?;
+            }
             items.push(item);
         }
+        drop(board);
+        for (index, row) in checks {
+            match physical(root, &row) {
+                Ok((_, true)) => {
+                    items[index].can_teardown = true;
+                    items[index].disabled_reason = "";
+                }
+                Ok((_, false)) => items[index].disabled_reason = "工作树已不存在。",
+                Err(error) => {
+                    tracing::warn!(%error,worktree_id=%row.worktree_id,"worktree ownership unverified");
+                    items[index].disabled_reason = "无法验证 Git 归属。";
+                }
+            }
+        }
+        items.sort_by(|a, b| a.worktree_id.cmp(&b.worktree_id));
+        items.dedup_by(|a, b| a.worktree_id == b.worktree_id);
         Ok(WorktreeLedger {
             as_of: Utc::now().to_rfc3339(),
             effective_ttl_ms: u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
@@ -123,19 +197,10 @@ impl AgentOsKernel {
 fn identify(
     item: &mut Item,
     board: Option<&Blackboard>,
-    tasks: &HashSet<String>,
     live: &HashSet<ProcessId>,
     ttl: Duration,
 ) -> Result<()> {
     let id = &item.worktree_id;
-    if !id.starts_with("proc-") {
-        if tasks.contains(id) {
-            item.ownership = "task";
-            item.retention_reason = "task";
-            item.disabled_reason = "只读台账，请在任务工作区管理任务工作树。";
-        }
-        return Ok(());
-    }
     let Ok(pid) = id.parse::<ProcessId>() else {
         return Ok(());
     };

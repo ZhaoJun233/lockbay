@@ -1,8 +1,18 @@
+mod detached;
 mod diff;
 mod execution;
 mod git;
 mod graft;
 mod history;
+mod hooks;
+mod outcome;
+mod snapshot;
+pub use detached::with_detached;
+pub use hooks::{
+    DetachedState, NodeEnvGraftHook, PrepareContext, PrepareOperation, PrepareReceipt,
+    WorktreePrepareHook, default_prepare_hooks,
+};
+pub use outcome::{MergeFailure, MergeReport, MergeState};
 mod inventory;
 pub(crate) use inventory::inventory;
 mod layout;
@@ -21,11 +31,6 @@ use crate::artifacts::{ArtifactError as E, Result};
 use lockbay_core::SafeId;
 use std::path::{Path, PathBuf};
 pub use wire::{Diff, DiffFile, Merged, Removed};
-pub(crate) struct MergeReport {
-    pub merged: Merged,
-    pub conflicts: Vec<String>,
-}
-
 pub(crate) fn exclude_runtime(repo: &Path) -> Result<()> {
     if repo.join(".git").exists() {
         graft::exclude_at(repo, &[])?;
@@ -133,51 +138,16 @@ impl Worktree {
     }
 
     pub fn create(&self, base: Option<&str>) -> Result<()> {
-        layout::guard(self)?;
-        if layout::exists(&self.path)? {
-            return Err(E::Conflict(format!("Worktree already exists: {}", self.id)));
-        }
-        if self.zone != ".lockbay"
-            || ownership::registration(self)?.found
-            || ownership::branch_oid(self)?.is_some()
-            || manifest::load(self)?.is_some()
-        {
-            return Err(E::Conflict("Worktree or branch already exists".into()));
-        }
-        let commit = git::checked_oid(&self.repo, base.unwrap_or("HEAD"))?;
-        teardown::init_dirs(&self.repo, self.zone)?;
-        git::text(
-            &self.repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                &self.branch(),
-                self.path
-                    .to_str()
-                    .ok_or_else(|| E::Invalid("Invalid UTF-8 path".into()))?,
-                &commit,
-            ],
-        )?;
-        let result = graft::install(self, &commit);
-        if result.is_err() && ownership::branch_oid(self)?.as_deref() == Some(&commit) {
-            teardown::remove(self)?;
-        }
-        result
+        self.create_with_hooks(base, default_prepare_hooks())
     }
     pub fn diff(&self) -> Result<Diff> {
         self.require()?;
         diff::read(self)
     }
     pub fn merge(&self) -> Result<Merged> {
-        self.require()?;
-        let _guard = tasks::Tasks::guard(self, false)?;
-        merge::execute(self)
-    }
-    pub(crate) fn merge_commit_report(&self, commit: &str) -> Result<MergeReport> {
-        self.require()?;
-        let _guard = tasks::Tasks::guard(self, false)?;
-        merge::execute_detailed(self, Some(commit))
+        self.merge_with_hooks(None, default_prepare_hooks())
+            .map(|r| r.merged)
+            .map_err(Into::into)
     }
     pub fn remove(&self) -> Result<(Removed, Vec<serde_json::Value>)> {
         self.prepare_remove()?.publish()

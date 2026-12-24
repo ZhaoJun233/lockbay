@@ -2,10 +2,17 @@
 
 mod cas;
 mod model;
+mod owner;
+mod reserve;
 mod state;
 mod store;
 mod timestamp;
 mod validate;
 
 pub use model::{NewWorktreeRecord, WorktreeRecord, WorktreeTransition};
+pub use owner::WorktreeOwner;
+pub use reserve::WorktreeReservation;
 pub use state::WorktreeRecordState;
+
+#[cfg(test)]
+mod tests;

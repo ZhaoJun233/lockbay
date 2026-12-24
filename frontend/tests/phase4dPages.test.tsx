@@ -270,3 +270,110 @@ it("rejects non-wire fields, unsupported enums, imprecise amounts and write capa
     }).success,
   ).toBe(false);
 });
+
+const allowed = {
+  ...item,
+  can_teardown: true,
+  state: "failed_retained",
+  reason: "worker_failed",
+  status: "failed_retained",
+  retention_reason: "failed_retained",
+};
+const other = { ...allowed, worktree_id: "proc-b" };
+const teardownPath = `${workspace}/worktrees/proc-a/teardown`;
+const posts = () => requests.filter((r) => r.method === "POST");
+const ledgerReads = () => requests.filter((r) => r.path === `${workspace}/worktrees`);
+const actions = () =>
+  Array.from(host.querySelectorAll<HTMLButtonElement>("tbody button")).filter((b) =>
+    b.textContent?.includes("拆解"),
+  );
+function noMerge() {
+  expect(
+    Array.from(host.querySelectorAll("button")).some((b) =>
+      /merge|合并|合入/i.test(b.textContent ?? ""),
+    ),
+  ).toBe(false);
+}
+
+it.each([false, true])(
+  "locks only the confirmed row and closes only its current Diff (switch=%s)",
+  async (switchDiff) => {
+    const pending = deferred();
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    vi.stubGlobal("confirm", confirm);
+    route(({ pathname }) => {
+      if (pathname.endsWith("/worktrees"))
+        return Response.json({
+          ...trees,
+          items:
+            ledgerReads().length === 1
+              ? [allowed, other, { ...allowed, revision: null, worktree_id: "proc-c" }]
+              : [other],
+        });
+      if (pathname.endsWith("/diff"))
+        return Response.json({ ...diff, worktree_id: pathname.split("/").at(-2) });
+      if (pathname === teardownPath) return pending.promise;
+      return Response.json(audit);
+    });
+    await render(<WorktreesAuditPage {...props} />);
+    expect(actions()).toHaveLength(2);
+    noMerge();
+    await click("查看 Diff");
+    expect(find("aside").textContent).toContain("proc-a");
+    await click("拆解工作树");
+    expect(posts()).toHaveLength(0);
+    const button = find<HTMLButtonElement>("tbody tr:first-child button:last-child");
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(button.disabled).toBe(true);
+    expect(actions().at(1)?.disabled).toBe(false);
+    noMerge();
+    expect(posts()).toHaveLength(1);
+    expect(posts()[0]?.path).toBe(teardownPath);
+    const payload = JSON.parse(String(posts()[0]?.body));
+    expect(payload).toEqual({
+      expected_revision: item.revision,
+      operation_id: expect.stringMatching(/^teardown-[ -~]{1,119}$/),
+    });
+    if (switchDiff)
+      await act(async () => find<HTMLButtonElement>("tbody tr:nth-child(2) button").click());
+    await pending.deliver({
+      worktree_id: item.worktree_id,
+      operation_id: payload.operation_id,
+      state: "removed",
+      revision: 8,
+      already_removed: false,
+    });
+    expect(ledgerReads()).toHaveLength(2);
+    expect(actions()).toHaveLength(1);
+    if (switchDiff) expect(find("aside").textContent).toContain("proc-b");
+    else expect(host.querySelector("aside")).toBeNull();
+    noMerge();
+  },
+);
+
+it("refreshes stale revisions after 409 and exposes conflict details", async () => {
+  vi.stubGlobal("confirm", () => true);
+  route(({ pathname }) => {
+    if (pathname.endsWith("/worktrees"))
+      return Response.json({
+        ...trees,
+        items: [{ ...allowed, revision: ledgerReads().length + 6 }],
+      });
+    if (pathname === teardownPath)
+      return Response.json({ code: "CONFLICT", message: "stale revision" }, { status: 409 });
+    return Response.json(audit);
+  });
+  await render(<WorktreesAuditPage {...props} />);
+  await click("拆解工作树");
+  expect(ledgerReads()).toHaveLength(2);
+  expect(find('[role="alert"]').textContent).toMatch(/拆解冲突.*stale revision/);
+  await click("拆解工作树");
+  const bodies = posts().map((r) => JSON.parse(String(r.body)));
+  expect(bodies.map((b) => b.expected_revision)).toEqual([7, 8]);
+  expect(bodies[0].operation_id).not.toBe(bodies[1].operation_id);
+  noMerge();
+});

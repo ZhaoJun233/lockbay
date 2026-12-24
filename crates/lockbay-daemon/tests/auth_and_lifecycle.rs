@@ -345,14 +345,19 @@ async fn daemon_lock_env_overrides_and_schema_parity() -> TestResult {
     let _ = first.kill().await;
 
     // 校验 lockbayd --print-schema 导出的 DTO 字段与前端 Zod Schema 完全一致。
-    let schema = Command::new("node")
-        .args([
-            "scripts/check_lockbay_schema.mjs",
-            env!("CARGO_BIN_EXE_lockbayd"),
-        ])
-        .current_dir(repo_root())
-        .output()
-        .await?;
+    let daemon = std::path::Path::new(env!("CARGO_BIN_EXE_lockbayd"));
+    let profile = daemon.parent().ok_or("missing binary directory")?;
+    let mut check = Command::new("node");
+    check.arg("scripts/check_lockbay_schema.mjs");
+    if profile.ends_with("debug") {
+        check.env(
+            "CARGO_TARGET_DIR",
+            profile.parent().ok_or("missing target")?,
+        );
+    } else {
+        check.arg(daemon);
+    }
+    let schema = check.current_dir(repo_root()).output().await?;
     assert!(
         schema.status.success(),
         "{}{}",

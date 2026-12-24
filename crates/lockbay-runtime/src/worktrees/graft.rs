@@ -1,5 +1,5 @@
 use super::{
-    Worktree, git, layout,
+    DetachedState, PrepareContext, Worktree, git, layout,
     manifest::{self, Manifest},
 };
 use crate::artifacts::{ArtifactError as E, Result};
@@ -36,9 +36,6 @@ pub(super) fn matches(t: &Worktree, p: &Path) -> bool {
                 .is_some_and(|parent| same_file::is_same_file(parent, &t.repo).unwrap_or(false)))
 }
 
-pub(super) fn exclude(t: &Worktree, names: &[String]) -> Result<()> {
-    exclude_at(&t.repo, names)
-}
 pub(super) fn exclude_at(repo: &Path, names: &[String]) -> Result<()> {
     let common = git::common(repo)?;
     let common = Dir::open_ambient_dir(common, ambient_authority())?;
@@ -126,18 +123,7 @@ pub(super) fn install(t: &Worktree, base: &str) -> Result<()> {
             }
             continue;
         }
-        let mut input = OpenOptions::new();
-        input.read(true).follow(FollowSymlinks::No);
-        let mut source = repo.open_with(&name, &input)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use cap_fs_ext::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut output = wt.open_with(&name, &options)?;
-        io::copy(&mut source, &mut output)?;
+        copy_private(&repo, &wt, &name)?;
         copied.push(name);
     }
     copied.sort();
@@ -152,26 +138,100 @@ pub(super) fn install(t: &Worktree, base: &str) -> Result<()> {
     m.branch_owned = true;
     m.links_known = true;
     manifest::save(t, &m)?;
-    exclude(t, &manifest::exclusions(t, Some(&m))?)
+    exclude_at(&t.repo, &manifest::exclusions(t, Some(&m))?)
 }
 
-pub(super) fn detach_env(t: &Worktree, m: &Manifest) -> Result<()> {
-    let nm = t.path.join("node_modules");
-    if layout::exists(&nm)? && layout::link(&nm.symlink_metadata()?) && matches(t, &nm) {
-        super::pointers::unlink(&nm)?;
+fn copy_private(repo: &Dir, wt: &Dir, name: &str) -> Result<()> {
+    let mut input = OpenOptions::new();
+    input.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    cap_fs_ext::OpenOptionsExt::custom_flags(&mut input, libc::O_NONBLOCK);
+    let mut source = repo.open_with(name, &input)?;
+    if !source.metadata()?.is_file() {
+        return Err(E::Conflict("Invalid private environment source".into()));
     }
-    // A manifest is not authority to unlink arbitrary repository files.
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_fs_ext::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = wt.open_with(name, &options)?;
+    io::copy(&mut source, &mut output)?;
+    Ok(())
+}
+
+pub(super) fn detach_env(
+    ctx: &PrepareContext,
+    expected: Option<&Manifest>,
+) -> Result<DetachedState> {
+    let (t, m) = (ctx.tree, &ctx.baseline);
+    let nm = t.path.join("node_modules");
+    let link = layout::exists(&nm)? && layout::link(&nm.symlink_metadata()?);
+    if link && !matches(t, &nm) {
+        return Err(E::Conflict("Unmanaged node_modules pointer".into()));
+    }
+    let mut removed = DetachedState::default();
+    if m.pending.is_some() && !layout::exists(&nm)? && m.links.iter().any(|s| s == "node_modules") {
+        removed.link = true;
+    }
+    let mut files = Vec::new();
     for name in &m.copied_files {
-        if private_env(name) {
-            let p = t.path.join(name);
-            if layout::exists(&p)? {
-                if layout::link(&p.symlink_metadata()?) {
-                    super::pointers::unlink(&p)?
-                } else if p.is_file() {
-                    fs::remove_file(p)?;
-                }
-            }
+        if !private_env(name) {
+            return Err(E::Conflict("Invalid private environment entry".into()));
         }
+        let path = t.path.join(name);
+        if layout::exists(&path)? {
+            layout::plain(&path)?;
+            layout::plain(&t.repo.join(name))?;
+            if !path.is_file() || !t.repo.join(name).is_file() {
+                return Err(E::Conflict(format!("Cannot restore {name}")));
+            }
+            files.push(name.clone());
+        } else if m.pending.is_some() {
+            removed.files.push(name.clone());
+        }
+    }
+    let root = Dir::open_ambient_dir(&t.path, ambient_authority())?;
+    let result = (|| -> Result<()> {
+        if link {
+            super::pointers::unlink(&nm)?;
+            removed.link = true;
+        }
+        for name in files {
+            root.remove_file(&name)?;
+            removed.files.push(name);
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let recovery = ctx.verify(expected).and_then(|_| restore(t, &removed));
+        return match recovery {
+            Ok(()) => Err(e),
+            Err(r) => {
+                ctx.recovery_blocked.set(true);
+                Err(E::Conflict(format!("{e}; unresolved graft rollback: {r}")))
+            }
+        };
+    }
+    Ok(removed)
+}
+
+pub(super) fn restore(t: &Worktree, state: &DetachedState) -> Result<()> {
+    let repo = Dir::open_ambient_dir(&t.repo, ambient_authority())?;
+    let wt = Dir::open_ambient_dir(&t.path, ambient_authority())?;
+    if state.link {
+        let src = t.repo.join("node_modules");
+        let dest = t.path.join("node_modules");
+        layout::plain(&src)?;
+        #[cfg(windows)]
+        junction::create(&src, &dest)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&src, &dest)?;
+    }
+    for name in &state.files {
+        copy_private(&repo, &wt, name)?;
     }
     Ok(())
 }

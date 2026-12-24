@@ -14,6 +14,7 @@ use lockbay_core::SafeId;
 use lockbay_runtime::{
     WorkspaceAccess,
     files::{Edit, Files},
+    kernel::{AgentOsKernel, WorktreeOwner},
     worktrees::Worktree,
 };
 use serde::Deserialize;
@@ -69,7 +70,6 @@ impl App {
         .map_err(|_| ApiError::internal())?
     }
 }
-
 fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, msg)
 }
@@ -143,14 +143,32 @@ async fn read(
     .into_response())
 }
 
+fn check_legacy_write(
+    kernel: &AgentOsKernel,
+    root: &std::path::Path,
+    ws: &str,
+    id: &SafeId,
+) -> Result<(), ApiError> {
+    match kernel.classify_worktree_owner_at(root, ws, id.as_str())? {
+        WorktreeOwner::KernelManaged | WorktreeOwner::Unresolved => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Legacy writes are disabled for kernel-managed or unresolved worktrees",
+        )),
+        WorktreeOwner::TaskManaged | WorktreeOwner::Unknown => Ok(()),
+    }
+}
 async fn write(
     State(app): State<App>,
     Path(ws): Path<String>,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
-) -> Result<Response, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let Json(body) = body.map_err(|_| invalid("body: Invalid request payload"))?;
     let b = crate::edit_request::decode(body)?;
-    Ok(scope(app, ws, move |root| {
+    let kernel = app.kernel.clone();
+    scope(app, ws.clone(), move |root| {
+        if let Some(id) = &b.worktree {
+            check_legacy_write(&kernel, root, &ws, id)?;
+        }
         let path = b
             .path
             .parse()
@@ -164,22 +182,20 @@ async fn write(
             },
         )?)
     })
-    .await?
-    .into_response())
+    .await
 }
 
 async fn diff(
     State(app): State<App>,
     Path((ws, raw)): Path<(String, String)>,
-) -> Result<Response, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let wt = id(&raw, "path.worktree_id")?;
-    Ok(scope(
+    scope(
         app,
         ws,
         move |root| Ok(Worktree::locate(root, &wt)?.diff()?),
     )
-    .await?
-    .into_response())
+    .await
 }
 async fn merge(
     State(app): State<App>,
@@ -188,7 +204,9 @@ async fn merge(
     let wt = id(&raw, "path.worktree_id")?;
     let events = app.events.clone();
     let owner = ws.clone();
+    let kernel = app.kernel.clone();
     app.on_worktrees(workspace_id(ws)?, move |root, hub| {
+        check_legacy_write(&kernel, root, &owner, &wt)?;
         let result = Worktree::locate(root, &wt)?.inactive(hub)?.merge()?;
         Ok(move |s: &mut WorkspaceAccess<'_>| {
             if result.merged {
@@ -210,7 +228,9 @@ async fn remove(
     let notify = crate::manual::notifier(&app, &ws);
     let events = app.events.clone();
     let owner = ws.clone();
+    let kernel = app.kernel.clone();
     app.on_worktrees(workspace_id(ws)?, move |root, hub| {
+        check_legacy_write(&kernel, root, &owner, &wt)?;
         let removal = Worktree::locate(root, &wt)?.prepare_inactive_removal(hub, &notify)?;
         Ok(move |s: &mut WorkspaceAccess<'_>| {
             let (result, updates) = removal.publish().inspect_err(|_| {

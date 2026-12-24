@@ -1,15 +1,19 @@
-use super::{Worktree, git, graft, history, manifest, merge, ownership};
+use super::{
+    PrepareContext, PrepareOperation, Worktree, WorktreePrepareHook, default_prepare_hooks, git,
+    history, hooks, layout, manifest, ownership, teardown, with_detached,
+};
 use crate::artifacts::{ArtifactError as E, Result};
 use lockbay_store::TaskRecord;
 
-fn ancestor(t: &Worktree, left: &str, right: &str) -> Result<bool> {
-    match git::run(&t.repo, &["merge-base", "--is-ancestor", left, right])?
-        .status
-        .code()
-    {
+pub(super) fn ancestor(t: &Worktree, left: &str, right: &str) -> Result<bool> {
+    let output = git::run(&t.repo, &["merge-base", "--is-ancestor", left, right])?;
+    match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(E::Git("Cannot verify dependency ancestry".into())),
+        _ => Err(E::Git(format!(
+            "Cannot verify commit ancestry: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
     }
 }
 impl Worktree {
@@ -51,18 +55,66 @@ impl Worktree {
         Ok(None)
     }
     pub(crate) fn complete_snapshot(&self) -> Result<String> {
-        ownership::active(self, true)?;
-        let m = manifest::load(self)?
-            .ok_or_else(|| E::Conflict("Task worktree manifest missing".into()))?;
-        let extra = manifest::exclusions(self, Some(&m))?;
-        let result = (|| {
-            graft::detach_env(self, &m)?;
-            merge::snapshot(self, &extra)?;
+        self.complete_snapshot_with_hooks(default_prepare_hooks())
+    }
+    pub fn complete_snapshot_with_hooks(
+        &self,
+        hooks: &[&dyn WorktreePrepareHook],
+    ) -> Result<String> {
+        let ctx = PrepareContext::new(self, PrepareOperation::Snapshot)?;
+        let extra = manifest::exclusions(self, Some(&ctx.baseline))?;
+        with_detached(hooks, &ctx, || {
+            super::snapshot::snapshot(self, &extra)?;
             history::guard(self, &extra)?;
             git::checked_oid(&self.repo, &self.reference())
-        })();
-        ownership::active(self, true)?;
-        graft::install(self, &m.base_commit)?;
-        result
+        })
+    }
+    pub fn create_with_hooks(
+        &self,
+        base: Option<&str>,
+        hooks: &[&dyn WorktreePrepareHook],
+    ) -> Result<()> {
+        hooks::validate(hooks)?;
+        layout::guard(self)?;
+        if layout::exists(&self.path)? {
+            return Err(E::Conflict(format!("Worktree already exists: {}", self.id)));
+        }
+        if self.zone != ".lockbay"
+            || ownership::registration(self)?.found
+            || ownership::branch_oid(self)?.is_some()
+            || manifest::load(self)?.is_some()
+        {
+            return Err(E::Conflict("Worktree or branch already exists".into()));
+        }
+        let commit = git::checked_oid(&self.repo, base.unwrap_or("HEAD"))?;
+        teardown::init_dirs(&self.repo, self.zone)?;
+        git::text(
+            &self.repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &self.branch(),
+                self.path
+                    .to_str()
+                    .ok_or_else(|| E::Invalid("Invalid UTF-8 path".into()))?,
+                &commit,
+            ],
+        )?;
+        let result = hooks::install(self, &commit, hooks);
+        if let Err(install) = result {
+            let cleanup = ownership::branch_oid(self).and_then(|oid| {
+                if oid.as_deref() == Some(&commit) {
+                    teardown::remove(self)
+                } else {
+                    Err(E::Conflict("Creation branch changed".into()))
+                }
+            });
+            return match cleanup {
+                Ok(()) => Err(install),
+                Err(e) => Err(E::Conflict(format!("{install}; cleanup: {e}"))),
+            };
+        }
+        Ok(())
     }
 }

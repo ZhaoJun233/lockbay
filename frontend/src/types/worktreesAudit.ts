@@ -3,6 +3,23 @@ import { SafeIdSchema } from "./protocol";
 
 const timestamp = z.string().datetime({ offset: true });
 const count = z.number().int().safe().nonnegative();
+const revisionSchema = z.number().int().safe().min(1);
+const operationId = z.string().regex(/^[ -~]{1,128}$/);
+export const TeardownWorktreeRequestSchema = z
+  .object({ expected_revision: revisionSchema, operation_id: operationId })
+  .strict();
+export const TeardownWorktreeResponseSchema = z
+  .object({
+    worktree_id: SafeIdSchema,
+    state: z.literal("removed"),
+    revision: revisionSchema,
+    operation_id: operationId,
+    already_removed: z.boolean(),
+  })
+  .strict();
+export type TeardownWorktreeRequest = z.infer<typeof TeardownWorktreeRequestSchema>;
+export type TeardownWorktreeResponse = z.infer<typeof TeardownWorktreeResponseSchema>;
+
 const item = z
   .object({
     worktree_id: SafeIdSchema,
@@ -10,7 +27,47 @@ const item = z
     ownership: z.enum(["process", "task", "unknown"]),
     goal_id: z.string().nullable(),
     process_id: z.string().nullable(),
-    status: z.enum(["live", "unknown", "COMPLETED", "FAILED", "CANCELLED", "REAPED"]),
+    revision: revisionSchema.nullable(),
+    state: z
+      .enum([
+        "prepared",
+        "running",
+        "snapshot_ready",
+        "merging",
+        "merged",
+        "failed_retained",
+        "crash_retained",
+        "conflict_retained",
+        "cancelled_retained",
+        "gc_eligible",
+        "tearing_down",
+        "removed",
+        "unresolved",
+      ])
+      .nullable(),
+    reason: z.string().nullable(),
+    status: z.enum([
+      "prepared",
+      "running",
+      "snapshot_ready",
+      "merging",
+      "merged",
+      "failed_retained",
+      "crash_retained",
+      "conflict_retained",
+      "cancelled_retained",
+      "gc_eligible",
+      "tearing_down",
+      "removed",
+      "unresolved",
+      "task",
+      "live",
+      "unknown",
+      "COMPLETED",
+      "FAILED",
+      "CANCELLED",
+      "REAPED",
+    ]),
     expires_at: timestamp.nullable(),
     retention_reason: z.enum([
       "unknown",
@@ -19,12 +76,26 @@ const item = z
       "terminal_goal",
       "non_worker",
       "worker_ttl",
+      "prepared",
+      "running",
+      "snapshot_ready",
+      "merging",
+      "merged",
+      "failed_retained",
+      "crash_retained",
+      "conflict_retained",
+      "cancelled_retained",
+      "gc_eligible",
+      "tearing_down",
+      "removed",
+      "unresolved",
     ]),
     can_merge: z.literal(false),
-    can_teardown: z.literal(false),
+    can_teardown: z.boolean(),
     disabled_reason: z.string(),
   })
   .strict();
+export type WorktreeLedgerItem = z.infer<typeof item>;
 export const WorktreeLedgerSchema = z
   .object({
     as_of: timestamp,

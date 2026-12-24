@@ -4,6 +4,10 @@ import {
   type AuditCursor,
   type AuditFilter,
   AuditPageSchema,
+  type TeardownWorktreeRequest,
+  TeardownWorktreeRequestSchema,
+  type TeardownWorktreeResponse,
+  TeardownWorktreeResponseSchema,
   WorktreeLedgerSchema,
 } from "../types/worktreesAudit";
 import { ApiError } from "./apiErrors";
@@ -22,9 +26,22 @@ function auditQuery(filter: AuditFilter, before: AuditCursor | null, limit: numb
 }
 
 export function createWorktreesAuditApi(baseUrl: string) {
-  const { get } = createTransport(baseUrl);
-  const ledger = (ws: string) => `/api/workspaces/${SafeIdSchema.parse(ws)}/worktrees`;
+  const { get, post } = createTransport(baseUrl);
+  const ledger = (ws: string) =>
+    `/api/workspaces/${encodeURIComponent(SafeIdSchema.parse(ws))}/worktrees`;
   return {
+    teardownWorktree: (
+      ws: string,
+      id: string,
+      payload: TeardownWorktreeRequest,
+    ): Promise<TeardownWorktreeResponse> =>
+      post(
+        `${ledger(ws)}/${encodeURIComponent(SafeIdSchema.parse(id))}/teardown`,
+        TeardownWorktreeResponseSchema.refine(
+          (result) => result.worktree_id === id && result.operation_id === payload.operation_id,
+        ),
+        TeardownWorktreeRequestSchema.parse(payload),
+      ),
     worktrees: (ws: string) => get(ledger(ws), WorktreeLedgerSchema),
     diff: (ws: string, id: string) =>
       get(

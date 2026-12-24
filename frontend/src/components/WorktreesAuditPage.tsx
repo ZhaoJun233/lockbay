@@ -21,6 +21,14 @@ function WorktreeList({ view }: { readonly view: Ledger }) {
         </button>
       </h2>
       <RequestStatus request={ledger} />
+      {Object.entries(view.errors).map(
+        ([id, message]) =>
+          message && (
+            <p key={id} role="alert">
+              {message}
+            </p>
+          ),
+      )}
       {data && (
         <>
           <p>
@@ -28,18 +36,18 @@ function WorktreeList({ view }: { readonly view: Ledger }) {
             {data.effective_ttl_ms}ms
           </p>
           <p>
-            内核跳过活跃进程，删除前再次检查。仅非终态 Goal 的非活跃 Worker 按更新时间计算
-            TTL，预计时间不保证保留期限。合并、拆解与回收由内核仲裁。
+            失败、崩溃、合入冲突或取消的工作树按 TTL 归档保留。可查看只读
+            Diff，符合条件时可手动拆解，内核会再次核验。合入始终由内核串行仲裁。
           </p>
           <div className="secondary-table">
-            <table aria-label="只读工作树台账">
+            <table aria-label="工作树台账">
               <thead>
                 <tr>
                   <th>工作树 / 归属</th>
                   <th>分支 · Goal / 进程</th>
                   <th>状态 / 保留原因</th>
                   <th>预计到期</th>
-                  <th>只读</th>
+                  <th>操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -63,12 +71,22 @@ function WorktreeList({ view }: { readonly view: Ledger }) {
                     <td>
                       <button
                         type="button"
-                        title={item.disabled_reason}
                         aria-expanded={selected === item.worktree_id}
                         onClick={() => select(item.worktree_id)}
                       >
                         查看 Diff
                       </button>
+                      {item.can_teardown === true && item.revision !== null ? (
+                        <button
+                          type="button"
+                          disabled={view.pending.has(item.worktree_id)}
+                          onClick={() => void view.teardown(item)}
+                        >
+                          {view.pending.has(item.worktree_id) ? "拆解中…" : "拆解工作树"}
+                        </button>
+                      ) : (
+                        <p>{item.disabled_reason}</p>
+                      )}
                     </td>
                   </tr>
                 ))}

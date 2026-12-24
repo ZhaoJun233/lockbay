@@ -1118,12 +1118,32 @@ for _ in sys.stdin:
     )?;
     let wa_pid = wa["process_id"].as_str().ok_or("missing wa")?.to_owned();
     wait_proc_state(&daemon, &g1_id, &wa_pid, "REAPED").await?;
-    let merged_a = run_kernel_cli(
-        &daemon.origin,
-        &r1_pid,
-        &r1_tok,
-        &["merge", "--worker", &wa_pid],
-    )?;
+    let revision = worktree_records(&repo, &daemon.ws_id)?
+        .into_iter()
+        .find(|r| r["worktree_id"] == wa_pid)
+        .ok_or("missing snapshot")?["revision"]
+        .clone();
+    let url = format!(
+        "/api/workspaces/{}/worktrees/{wa_pid}/teardown",
+        daemon.ws_id
+    );
+    let body = json!({"operation_id":"merge-race","expected_revision":revision});
+    let merge = {
+        let (origin, root, token, worker) = (
+            daemon.origin.clone(),
+            r1_pid.clone(),
+            r1_tok.clone(),
+            wa_pid.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            run_kernel_cli(&origin, &root, &token, &["merge", "--worker", &worker])
+                .map_err(|e| e.to_string())
+        })
+    };
+    let (merged, teardown) = tokio::join!(merge, daemon.req("POST", &url, Some(body), &[]));
+    let merged_a = merged??;
+    let teardown = teardown?;
+    assert_eq!(teardown.status, 409, "{}", teardown.text);
     assert_eq!(merged_a["merged"], true, "{merged_a}");
     assert_eq!(merged_a["worktree_removed"], true);
     assert!(merged_a["conflicts"].as_array().is_some_and(Vec::is_empty));

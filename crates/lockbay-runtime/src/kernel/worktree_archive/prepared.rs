@@ -198,10 +198,11 @@ pub(crate) fn record_worker_spawned(
     workspace_id: &str,
     goal_id: &str,
     proc_id: &str,
-    repo_root: &std::path::Path,
+    worktree_path: &std::path::Path,
 ) -> Result<WorktreeRecord> {
     let now = now_utc_rfc3339()?;
-    let base = head_oid(repo_root)?;
+    let base = head_oid(worktree_path)?
+        .ok_or_else(|| E::Conflict("worker worktree HEAD missing".into()))?;
     let branch = format!("lockbay/{proc_id}");
     let board = crate::kernel::board_pool::checkout(db_path).map_err(map_board_err)?;
     record_prepared_worktree(
@@ -213,7 +214,7 @@ pub(crate) fn record_worker_spawned(
             goal_id: Some(goal_id),
             generation: Some(1),
             branch: Some(&branch),
-            base_oid: base.as_deref(),
+            base_oid: Some(&base),
             now_rfc3339: &now,
         },
     )?;

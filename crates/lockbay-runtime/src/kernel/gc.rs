@@ -41,9 +41,10 @@ impl AgentOsKernel {
         Ok(live)
     }
     pub fn gc_worktrees(&self, repo_root: &Path, ttl: Duration) -> Result<GcReport> {
+        let lease = self.inner.lease_for(&repo_workspace(repo_root)?)?;
         self.inner.ensure_reconciled_for_repo(repo_root)?;
         let now = now_utc_rfc3339()?;
-        let removed = self.gc_worktrees_internal_at(repo_root, ttl, &now)?;
+        let removed = gc_records::run_gc(self, repo_root, ttl, &now, Some(lease))?;
         Ok(GcReport {
             stale_processes_reaped: 0,
             worktrees_removed: removed,
@@ -56,8 +57,9 @@ impl AgentOsKernel {
         ttl: Duration,
         now_rfc3339: &str,
     ) -> Result<GcReport> {
+        let lease = self.inner.lease_for(&repo_workspace(repo_root)?)?;
         self.inner.ensure_reconciled_for_repo(repo_root)?;
-        let removed = self.gc_worktrees_internal_at(repo_root, ttl, now_rfc3339)?;
+        let removed = gc_records::run_gc(self, repo_root, ttl, now_rfc3339, Some(lease))?;
         Ok(GcReport {
             stale_processes_reaped: 0,
             worktrees_removed: removed,
@@ -70,7 +72,8 @@ impl AgentOsKernel {
         ttl: Duration,
         now_rfc3339: &str,
     ) -> Result<usize> {
-        gc_records::run_gc(self, repo_root, ttl, now_rfc3339)
+        // Only called inside reconcile_once after OS reconciliation, before the gate becomes ready.
+        gc_records::run_gc(self, repo_root, ttl, now_rfc3339, None)
     }
 
     /// 守护进程崩溃重启后的启动期孤儿扫盘：将库内无存活句柄的非终态进程置 `Failed -> Reaped` 并清扫孤儿 Worktree。
@@ -79,12 +82,18 @@ impl AgentOsKernel {
         repo_root: &Path,
         workspace_id: &str,
     ) -> Result<GcReport> {
+        let lease = self.inner.lease_for(workspace_id)?;
+        self.inner
+            .reconcile_gate
+            .wait_until_ready(workspace_id, lease)?;
         let stale_reaped = self.sweep_orphans_body(repo_root, workspace_id)?;
         let now = now_utc_rfc3339()?;
-        let removed = self.gc_worktrees_internal_at(
+        let removed = gc_records::run_gc(
+            self,
             repo_root,
             Duration::from_millis(effective_ttl_ms()?),
             &now,
+            Some(lease),
         )?;
         Ok(GcReport {
             stale_processes_reaped: stale_reaped,
@@ -191,6 +200,8 @@ impl AgentOsKernel {
 
 #[cfg(test)]
 mod tests {
+    mod arbitration;
+    mod teardown;
     use super::*;
     use lockbay_core::{GoalId, GoalState, ProcessKind};
     use std::fs;

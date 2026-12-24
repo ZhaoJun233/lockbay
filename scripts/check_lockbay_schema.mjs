@@ -7,11 +7,14 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(new URL("../frontend/package.json", import.meta.url));
 const ts = require("typescript");
-const schemas = JSON.parse(execFileSync(process.argv[2], ["--print-schema"], { encoding: "utf8" }));
+const target = process.env.CARGO_TARGET_DIR ?? fileURLToPath(new URL("../target/", import.meta.url));
+const daemon = process.argv[2] ?? resolve(target, "debug", process.platform === "win32" ? "lockbayd.exe" : "lockbayd");
+const schemas = JSON.parse(execFileSync(daemon, ["--print-schema"], { encoding: "utf8" }));
 assertSupportedSchemas(schemas);
 const registered = registeredKeys();
 const agentKeys = Object.values(AGENT_MAPPING).flatMap((roots) => Object.values(roots));

@@ -15,8 +15,7 @@ pub(crate) use retention::{
     RetainRequest, finish_spawn_rollback, retain_worktree_at, retain_worktree_once,
 };
 pub(crate) use states::{
-    mark_worktree_merging, mark_worktree_running, mark_worktree_snapshot_ready,
-    mark_worktree_unresolved,
+    mark_worktree_running, mark_worktree_snapshot_ready, mark_worktree_unresolved,
 };
 pub(crate) use transition::{Step, TransitionFields, apply_step};
 pub(crate) use types::{PreparedWorktreeSpec, UnresolvedSpec, WorktreeKey, branch_from_path};
@@ -484,15 +483,16 @@ mod tests {
         let wt = Worktree::locate(&root, pid.as_safe_id())?;
         wt.create(None)?;
         let path = wt.planned_path().to_path_buf();
-        let oid = "a".repeat(40);
+        let oid = head_oid(&path)?.ok_or("missing worktree HEAD")?;
         let board = Blackboard::new(&db)?;
         let key = WorktreeKey {
             workspace_id: &ws,
             worktree_id: pid.as_str(),
         };
         mark_worktree_running(&board, key, "2026-01-01T00:00:01Z")?;
-        mark_worktree_snapshot_ready(&board, key, &oid, "2026-01-01T00:00:02Z")?;
-        mark_worktree_merging(&board, key, &oid, "2026-01-01T00:00:03Z")?;
+        let row = mark_worktree_snapshot_ready(&board, key, &oid, "2026-01-01T00:00:02Z")?;
+        let reserved =
+            board.reserve_worktree_merge(&row, "merge-1", "2026-01-01T00:00:03Z", |_| Ok(()))?;
         drop(board);
         let now = "2026-01-01T00:00:04.000Z";
         let ctx = ArchiveContext {
@@ -502,7 +502,7 @@ mod tests {
             now_rfc3339: now,
             ttl_ms: 1_000,
         };
-        assert!(mark_worktree_merged_removed(&ctx, pid.as_str(), "merged")?);
+        assert!(mark_worktree_merged_removed(&ctx, &reserved, "merged")?);
         assert!(!path.exists());
         let branch = format!("refs/heads/lockbay/{}", pid.as_str());
         assert!(
@@ -530,11 +530,12 @@ mod tests {
             worktree_id: pid2.as_str(),
         };
         mark_worktree_running(&board, key2, "2026-01-01T00:00:05Z")?;
-        mark_worktree_snapshot_ready(&board, key2, &oid, "2026-01-01T00:00:06Z")?;
-        mark_worktree_merging(&board, key2, &oid, "2026-01-01T00:00:07Z")?;
+        let row = mark_worktree_snapshot_ready(&board, key2, &oid, "2026-01-01T00:00:06Z")?;
+        let reserved2 =
+            board.reserve_worktree_merge(&row, "merge-2", "2026-01-01T00:00:07Z", |_| Ok(()))?;
         drop(board);
         fs::remove_file(path2.join(".git"))?;
-        let error = mark_worktree_merged_removed(&ctx, pid2.as_str(), "merged")
+        let error = mark_worktree_merged_removed(&ctx, &reserved2, "merged")
             .err()
             .ok_or("ownership failure must error")?;
         assert!(
@@ -546,7 +547,8 @@ mod tests {
         let kept = board
             .get_worktree_record(&ws, pid2.as_str())?
             .ok_or("missing kept record")?;
-        assert_eq!(kept.state, WorktreeRecordState::Merging);
+        assert_eq!(kept.state, WorktreeRecordState::FailedRetained);
+        assert!(kept.last_error.is_some());
         Ok(())
     }
 

@@ -74,7 +74,12 @@ impl KernelInner {
     }
 
     /// 记录某工作区当前生效的租约代次；严禁回退到更旧代次。
-    pub(super) fn set_workspace_lease(&self, workspace_id: &str, lease_gen: u64) -> Result<()> {
+    pub(super) fn bind_workspace_lease(
+        &self,
+        workspace_id: &str,
+        lease_gen: u64,
+        root: &Path,
+    ) -> Result<()> {
         if workspace_id.trim().is_empty() {
             return Err(E::Invalid("workspace lease requires non-empty id".into()));
         }
@@ -82,14 +87,14 @@ impl KernelInner {
             .workspace_leases
             .lock()
             .map_err(|_| E::Conflict("workspace lease table poisoned".into()))?;
-        if let Some(current) = leases.get(workspace_id)
+        if let Some((current, _)) = leases.get(workspace_id)
             && *current > lease_gen
         {
             return Err(E::Conflict(format!(
                 "stale workspace lease generation {lease_gen} < {current} for {workspace_id}"
             )));
         }
-        leases.insert(workspace_id.to_owned(), lease_gen);
+        leases.insert(workspace_id.to_owned(), (lease_gen, root.to_owned()));
         Ok(())
     }
 
@@ -98,11 +103,14 @@ impl KernelInner {
             .workspace_leases
             .lock()
             .map_err(|_| E::Conflict("workspace lease table poisoned".into()))?;
-        leases.get(workspace_id).copied().ok_or_else(|| {
-            E::Conflict(format!(
-                "workspace {workspace_id} has no active reconciled lease"
-            ))
-        })
+        leases
+            .get(workspace_id)
+            .map(|entry| entry.0)
+            .ok_or_else(|| {
+                E::Conflict(format!(
+                    "workspace {workspace_id} has no active reconciled lease"
+                ))
+            })
     }
 
     pub(super) fn clear_workspace_lease(&self, workspace_id: &str) {
@@ -149,6 +157,9 @@ impl KernelInner {
 
 #[cfg(test)]
 impl KernelInner {
+    pub(super) fn set_workspace_lease(&self, ws: &str, generation: u64) -> Result<()> {
+        self.bind_workspace_lease(ws, generation, Path::new("."))
+    }
     /// 单测入口：不执行扫盘直接把工作区标记为当前租约已对账。
     pub(super) fn force_reconciled_for_test(&self, workspace_id: &str, lease_gen: u64) {
         let _ = self.set_workspace_lease(workspace_id, lease_gen);

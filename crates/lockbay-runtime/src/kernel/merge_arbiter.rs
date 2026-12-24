@@ -5,20 +5,40 @@ use super::{
     service::AgentOsKernel,
     token::ProcessClaims,
     worktree_archive::{
-        ArchiveContext, WorktreeKey, effective_ttl_ms, mark_worktree_merged_removed,
-        mark_worktree_merging, now_utc_rfc3339, retain_worktree_at,
+        ArchiveContext, effective_ttl_ms, mark_worktree_merged_removed, now_utc_rfc3339,
+        retain_worktree_at,
     },
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
+    kernel::worktree_arbiter::WorktreeProvisioner,
     manual::Terminals,
     tasks::{logs::db_path, map_board_err},
-    worktrees::Worktree,
+    worktrees::{MergeState, default_prepare_hooks},
 };
 use lockbay_core::{CapMask, ProcessId, ProcessKind};
 use lockbay_store::WorktreeRecordState;
 use serde_json::json;
 use std::path::Path;
+
+pub(super) fn archive_merge_failure(
+    ctx: &ArchiveContext<'_>,
+    reserved: &lockbay_store::WorktreeRecord,
+    failure: crate::worktrees::MergeFailure,
+) -> E {
+    let (state, reason) = match failure.state {
+        MergeState::HeadUnknown => (WorktreeRecordState::Unresolved, "merge_head_unknown"),
+        MergeState::Merged { .. } | MergeState::AlreadyMerged { .. } => {
+            (WorktreeRecordState::FailedRetained, "merged_restore_failed")
+        }
+        MergeState::NotMerged => (WorktreeRecordState::FailedRetained, "merge_failed"),
+    };
+    let error = E::from(failure);
+    match retain_worktree_at(ctx, reserved, state, reason, Some(&error.to_string())) {
+        Ok(_) => error,
+        Err(archive) => E::Conflict(format!("{error}; archive failed: {archive}")),
+    }
+}
 
 impl AgentOsKernel {
     /// 顺序合入指定 Worker 的冻结 `snapshot_commit`：
@@ -39,6 +59,14 @@ impl AgentOsKernel {
             .trim()
             .parse()
             .map_err(|err| E::Invalid(format!("invalid worker_process_id: {err}")))?;
+        let lease = self.inner.lease_for(&claims.workspace_id)?;
+        let provisioner =
+            WorktreeProvisioner::acquire(self, repo_root, &claims.workspace_id, Some(lease))?;
+        terminals.ensure_worktree_idle(worker_id.as_safe_id())?;
+        let cleanup = self.inner.coord.cleanup_lock(&claims.goal_id);
+        let cleanup_guard = cleanup
+            .lock()
+            .map_err(|_| E::Conflict("cleanup lock poisoned".into()))?;
         let db = db_path(repo_root)?;
         let board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
         let worker = board
@@ -80,21 +108,10 @@ impl AgentOsKernel {
             .to_owned();
         drop(board);
 
-        let _serial = self
-            .inner
-            .merge_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let now = now_utc_rfc3339()?;
         let ttl_ms = effective_ttl_ms()?;
-        let key = WorktreeKey {
-            workspace_id: &claims.workspace_id,
-            worktree_id: worker_id.as_str(),
-        };
-        {
-            let board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
-            mark_worktree_merging(&board, key, &snapshot_commit, &now)?;
-        }
+        let (wt, reserved) =
+            provisioner.prepare_merge(claims, &worker_id, &snapshot_commit, &now)?;
         let ctx = ArchiveContext {
             repo_root,
             db_path: &db,
@@ -102,48 +119,47 @@ impl AgentOsKernel {
             now_rfc3339: &now,
             ttl_ms,
         };
-        let (report, worktree_removed) = terminals.with_board(|| {
-            let wt = Worktree::locate(repo_root, worker_id.as_safe_id())?;
-            let report = match wt.merge_commit_report(&snapshot_commit) {
+        let (report, worktree_removed) = {
+            let report = match wt.merge_with_hooks(Some(&snapshot_commit), default_prepare_hooks())
+            {
                 Ok(report) => report,
-                Err(error) => {
-                    let archived = retain_worktree_at(
+                Err(failure) => return Err(archive_merge_failure(&ctx, &reserved, failure)),
+            };
+            let removed = match report.state {
+                MergeState::Merged { .. } | MergeState::AlreadyMerged { .. } => {
+                    mark_worktree_merged_removed(&ctx, &reserved, "merged")?
+                }
+                MergeState::NotMerged if !report.conflicts.is_empty() => {
+                    retain_worktree_at(
                         &ctx,
-                        worker_id.as_str(),
-                        WorktreeRecordState::FailedRetained,
+                        &reserved,
+                        WorktreeRecordState::ConflictRetained,
+                        "merge_conflict",
+                        None,
+                    )?;
+                    false
+                }
+                ref state => {
+                    let next = if *state == MergeState::HeadUnknown {
+                        WorktreeRecordState::Unresolved
+                    } else {
+                        WorktreeRecordState::FailedRetained
+                    };
+                    retain_worktree_at(
+                        &ctx,
+                        &reserved,
+                        next,
                         "merge_failed",
-                    );
-                    return Err(match archived {
-                        Ok(_) => error,
-                        Err(archive) => E::Conflict(format!("{error}; archive failed: {archive}")),
-                    });
+                        Some(&report.merged.detail),
+                    )?;
+                    false
                 }
             };
-            let conflicts = !report.conflicts.is_empty();
-            let clean = !conflicts
-                && (report.merged.merged || report.merged.detail == "No new commits to merge");
-            let removed = if clean {
-                mark_worktree_merged_removed(&ctx, worker_id.as_str(), "merged")?
-            } else if conflicts {
-                retain_worktree_at(
-                    &ctx,
-                    worker_id.as_str(),
-                    WorktreeRecordState::ConflictRetained,
-                    "merge_conflict",
-                )?;
-                false
-            } else {
-                retain_worktree_at(
-                    &ctx,
-                    worker_id.as_str(),
-                    WorktreeRecordState::FailedRetained,
-                    "merge_failed",
-                )?;
-                false
-            };
-            Ok::<_, E>((report, removed))
-        })?;
+            (report, removed)
+        };
 
+        drop(cleanup_guard);
+        drop(provisioner);
         let response = MergeWorkerResponse {
             worker_process_id: worker_id.to_string(),
             merged: report.merged.merged,

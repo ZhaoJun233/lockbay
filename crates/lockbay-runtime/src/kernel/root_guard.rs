@@ -67,6 +67,7 @@ pub(super) fn spawn_root(
         .spawning
         .reserve_root(proc_id.clone(), cfg.goal_id.clone())?;
     authorize_root_cfg(&cfg)?;
+    let reservation = (cfg.isolation_mode == IsolationMode::Worktree).then(|| inner.lock_worktree_arbiter()).transpose()?;
     let (cwd, worktree_path, created_wt) =
         if let Some(existing) = preserved_worktree.filter(|p| p.is_dir()) {
             (
@@ -77,6 +78,12 @@ pub(super) fn spawn_root(
         } else {
             prepare_cwd(&cfg, &proc_id)?
         };
+    let base = if let Some(tree) = &created_wt {
+        let head = super::worktree_archive::head_oid(tree.planned_path())
+            .and_then(|oid| oid.ok_or_else(|| E::Conflict("root worktree HEAD missing".into())))
+            .map_err(|err| rollback_error(err, cleanup_worktree(created_wt.as_ref())))?;
+        Some(head)
+    } else { None };
     let mut board = match crate::kernel::board_pool::checkout(&cfg.db_path) {
         Ok(board) => board,
         Err(err) => {
@@ -127,8 +134,8 @@ pub(super) fn spawn_root(
             return Err(rollback_error(err, rollback));
         }
     };
-    if created_wt.is_some()
-        && let Err(err) = record_root_worktree(&board, &cfg, &proc_id, generation)
+    if let Some(base) = base
+        && let Err(err) = record_root_worktree(&board, &cfg, &proc_id, generation, &base)
     {
         drop(board);
         let rollback =
@@ -136,6 +143,7 @@ pub(super) fn spawn_root(
         return Err(rollback_error(err, rollback));
     }
     drop(board);
+    drop(reservation);
     inner.coord.register_process(&proc_id, &cfg.goal_id);
     if let Err(err) =
         super::session_meta::ensure_creation_meta(&cfg.db_path, &cfg.goal_id, &proc_id, &cfg)

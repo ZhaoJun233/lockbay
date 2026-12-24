@@ -78,6 +78,8 @@ pub(super) fn print() -> Result<(), Box<dyn Error>> {
     put_ser::<mcp_hub::HubSnapshot>(&mut map, &generator, "mcp_hub_servers")?;
     put_ser::<mcp_hub::ToolSnapshot>(&mut map, &generator, "mcp_hub_tools")?;
     put_de::<crate::secondary::ProbeRequest>(&mut map, "mcp_hub_probe")?;
+    put_de::<kernel::TeardownRequest>(&mut map, "teardown_request")?;
+    put_ser::<kernel::TeardownResponse>(&mut map, &generator, "teardown_response")?;
     put_ser::<kernel::WorktreeLedger>(&mut map, &generator, "worktree_ledger")?;
     put_ser::<kernel::UsageSummary>(&mut map, &generator, "usage_summary")?;
     put_de::<kernel::UsageQuery>(&mut map, "usage_query")?;
