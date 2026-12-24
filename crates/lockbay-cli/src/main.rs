@@ -6,7 +6,9 @@ mod kernel_p2b;
 mod panic_hook;
 
 use clap::{Parser, Subcommand};
-use client::{http_agent, origin, resolve_data_dir, resolve_token, write_json};
+use client::{
+    DESKTOP_CLIENT_HEADER, http_agent, origin, resolve_data_dir, resolve_token, write_json,
+};
 use std::{
     env,
     error::Error,
@@ -88,7 +90,7 @@ fn run_authed(base: &str, data_dir: Option<&Path>, command: Command) -> Result<(
     let is_discover = route == "agents/discover";
     let mut request = http_agent()
         .get(format!("{base}/api/{route}"))
-        .header("X-Lockbay-Client", "desktop-ui");
+        .header("X-Lockbay-Client", DESKTOP_CLIENT_HEADER);
     if let Some(bearer) = token {
         request = request.header("Authorization", format!("Bearer {bearer}"));
     }

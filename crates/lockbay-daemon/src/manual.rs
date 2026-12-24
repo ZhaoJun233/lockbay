@@ -120,8 +120,16 @@ async fn pending(
     Path(ws): Path<String>,
 ) -> Result<Json<Vec<Approval>>, ApiError> {
     let ws = workspace_id(ws)?;
-    app.access(move |r| Ok(Json(r.scope(ws)?.terminals().pending())))
-        .await
+    let ws_str = ws.to_string();
+    let terminals = app.access(move |r| Ok(r.scope(ws)?.terminals())).await?;
+    let mut list = terminals.pending();
+    list.extend(
+        app.kernel
+            .pending_policy_approvals(&ws_str)
+            .into_iter()
+            .map(crate::policy_approvals::to_approval),
+    );
+    Ok(Json(list))
 }
 async fn decide(
     State(app): State<App>,
@@ -130,8 +138,19 @@ async fn decide(
 ) -> Result<Json<Approval>, ApiError> {
     let req = id(&raw, "path.request_id")?;
     let ws = workspace_id(ws)?;
+    let ws_str = ws.to_string();
     let Json(d) =
         body.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "body: Invalid request payload"))?;
-    app.access(move |r| Ok(Json(r.scope(ws)?.terminals().decide(&req, d)?)))
-        .await
+    let kernel = app.kernel.clone();
+    app.access(move |r| {
+        let scope = r.scope(ws)?;
+        match kernel.decide_policy_approval(&ws_str, req.as_str(), d.approved) {
+            Ok(approval) => Ok(Json(crate::policy_approvals::to_approval(approval))),
+            Err(lockbay_runtime::kernel::PolicyError::NotFound(_)) => {
+                Ok(Json(scope.terminals().decide(&req, d)?))
+            }
+            Err(err) => Err(crate::policy_approvals::map_error(err)),
+        }
+    })
+    .await
 }

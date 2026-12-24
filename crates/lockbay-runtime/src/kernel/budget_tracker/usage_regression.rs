@@ -378,6 +378,8 @@ mod tests {
             kind: ProcessKind::Root,
             cap_mask: CapMask::for_kind(ProcessKind::Root),
             depth: 0,
+            generation: 1,
+            exec_seq: 1,
             issued_at: chrono::Utc::now(),
         };
         let root = f.temp.path();

@@ -182,11 +182,30 @@ impl PolicyGate {
             if token.starts_with(['~', '\\']) || token.starts_with("//") {
                 return Some(self.sandbox_denial("Command references path outside sandbox"));
             }
-            if !looks_like_path(token) {
-                continue;
-            }
             let p = Path::new(token);
-            let Some(real) = resolve_physical(&cwd.join(p)) else {
+            let candidate = cwd.join(p);
+            let bare = !looks_like_path(token);
+            let real = if bare {
+                if idx == 0 || token.is_empty() {
+                    continue;
+                }
+                // 仅缺失的裸名可视作普通参数。悬空链接不能回退到父目录。
+                let result = match std::fs::symlink_metadata(&candidate) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => Err(err),
+                    Ok(_) => dunce::canonicalize(&candidate),
+                };
+                match result {
+                    Ok(real) => real,
+                    Err(err) => {
+                        return Some(GateDecision::Blocked {
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            } else if let Some(real) = resolve_physical(&candidate) {
+                real
+            } else {
                 return Some(self.sandbox_denial("Command references unresolvable path"));
             };
             if idx == 0 && is_known_executable(p, &real) {
@@ -201,7 +220,14 @@ impl PolicyGate {
                 });
             }
             if !self.ctx.scope.can_read(&real) {
-                return Some(self.sandbox_denial("Command accesses path outside active sandbox"));
+                let reason = "Command accesses path outside active sandbox";
+                return Some(if bare {
+                    GateDecision::Blocked {
+                        reason: reason.into(),
+                    }
+                } else {
+                    self.sandbox_denial(reason)
+                });
             }
         }
         None

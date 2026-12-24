@@ -42,65 +42,11 @@ impl From<GitExecError> for ArtifactError {
         }
     }
 }
-#[cfg(windows)]
+/// 兼容旧 Git/MCP 调用方的薄重导出；实现统一位于 `kernel::runner::process_tree`。
 pub(crate) mod tree {
-    use std::os::windows::{io::*, process::CommandExt};
-    use std::{ffi::c_void, mem::size_of_val, process::*, ptr::null};
-    use windows_sys::Win32::System::JobObjects::*;
-    pub(crate) struct Guard(Option<OwnedHandle>);
-    pub(crate) fn prepare(cmd: &mut Command) {
-        cmd.creation_flags(0x0800_0000);
-    }
-    pub(crate) fn attach(child: &Child) -> Guard {
-        let raw = unsafe { CreateJobObjectW(null(), null()) };
-        if raw.is_null() {
-            return Guard(None);
-        }
-        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = unsafe {
-            SetInformationJobObject(
-                raw,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast::<c_void>(),
-                size_of_val(&limits) as u32,
-            )
-        };
-        if ok == 0 || unsafe { AssignProcessToJobObject(raw, child.as_raw_handle()) } == 0 {
-            return Guard(None);
-        }
-        Guard(Some(job))
-    }
-    pub(crate) fn kill(child: &mut Child, guard: &mut Guard) {
-        if let Some(job) = guard.0.take() {
-            unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    pub(crate) use crate::kernel::runner::process_tree::{Guard, attach, kill, prepare};
 }
-#[cfg(unix)]
-pub(crate) mod tree {
-    use nix::{sys::signal::*, unistd::*};
-    use std::{io, os::unix::process::CommandExt, process::*};
-    pub(crate) struct Guard;
-    pub(crate) fn prepare(cmd: &mut Command) {
-        unsafe {
-            cmd.pre_exec(|| setpgid(Pid::from_raw(0), Pid::from_raw(0)).map_err(io::Error::from));
-        }
-    }
-    pub(crate) fn attach(_child: &Child) -> Guard {
-        Guard
-    }
-    pub(crate) fn kill(child: &mut Child, _guard: &mut Guard) {
-        if let Ok(pid) = i32::try_from(child.id()) {
-            let _ = nix::sys::signal::kill(Pid::from_raw(-pid), Signal::SIGKILL);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
+use crate::kernel::runner::process_tree;
 fn read_pipe(
     mut pipe: impl Read,
     limit: usize,
@@ -130,16 +76,16 @@ pub(crate) fn run(cmd: &mut Command, policy: GitPolicy<'_>) -> Result<Output, Gi
     if is_cancelled() {
         return Err(GitExecError::Cancelled);
     }
-    tree::prepare(cmd);
+    process_tree::prepare(cmd);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(GitExecError::Io)?;
-    let mut guard = tree::attach(&child);
+    let mut guard = process_tree::attach(&child);
     let (Some(out_p), Some(err_p)) = (child.stdout.take(), child.stderr.take()) else {
-        tree::kill(&mut child, &mut guard);
+        process_tree::kill(&mut child, &mut guard);
         return Err(GitExecError::Io(io::Error::other("missing child pipes")));
     };
     let overflow = Arc::new(AtomicBool::new(false));
@@ -168,7 +114,7 @@ pub(crate) fn run(cmd: &mut Command, policy: GitPolicy<'_>) -> Result<Output, Gi
         thread::sleep(POLL.min(left));
     };
     if status.is_err() {
-        tree::kill(&mut child, &mut guard);
+        process_tree::kill(&mut child, &mut guard);
     }
     #[cfg_attr(not(windows), allow(clippy::drop_non_drop))]
     drop(guard);

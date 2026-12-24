@@ -16,13 +16,12 @@ use super::{
     root_guard::RootConfig,
     service::KernelInner,
     stdio_pump::{PumpItem, StdioPump},
-    token::NewTokenClaims,
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
     manual::Terminals,
 };
-use lockbay_core::{CapMask, EndReason, ExecKey, GoalId, ProcessId, ProcessKind};
+use lockbay_core::{EndReason, ExecKey, GoalId, ProcessId, ProcessKind};
 use lockbay_store::ProcessExecState;
 use std::{
     io::Read,
@@ -74,10 +73,6 @@ pub(super) fn spawn_exec_child(bp: &ExecBlueprint<'_>) -> Result<StartedExec> {
     let cfg = bp.cfg;
     inner.ensure_reconciled(&cfg.workspace_id)?;
     let resume_session = super::session_meta::provider_session_for(&cfg.db_path, &cfg.goal_id).map_err(crate::tasks::map_board_err)?;
-    let token = inner.tokens.issue(NewTokenClaims {
-        workspace_id: cfg.workspace_id.clone(), goal_id: cfg.goal_id.clone(), process_id: bp.proc_id.clone(),
-        kind: ProcessKind::Root, cap_mask: CapMask::for_kind(ProcessKind::Root), depth: 0,
-    }).map_err(|err| E::Invalid(err.to_string()))?;
     let input = LaunchInput {
         preset_id: cfg.preset_id.clone(), repo_root: cfg.repo_root.clone(), model_name: cfg.model_name.clone(),
         reasoning_effort: cfg.reasoning_effort.clone(), custom_cmd: cfg.custom_cmd.clone(),
@@ -86,7 +81,7 @@ pub(super) fn spawn_exec_child(bp: &ExecBlueprint<'_>) -> Result<StartedExec> {
     };
     let args = LaunchArgs {
         input, goal_id: &cfg.goal_id, process_id: bp.proc_id, cwd: bp.cwd, generation: bp.generation,
-        exec_seq: bp.exec_seq, proc_token: Some(token.expose().clone()),
+        exec_seq: bp.exec_seq, depth: 0,
         env: build_root_env(inner.api_port, cfg, bp.proc_id),
         workspace_id: &cfg.workspace_id, db_path: &cfg.db_path,
     };

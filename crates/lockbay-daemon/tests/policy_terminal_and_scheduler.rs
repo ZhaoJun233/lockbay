@@ -60,6 +60,18 @@ async fn policy_hook_decision_and_disconnect_revocation() -> TestResult {
         .status,
         403
     );
+    // 退掉 desktop-ui 别名后，旧桌面头访问 hook 一律 403。
+    assert_eq!(
+        d.req(
+            "POST",
+            "/api/policy/check",
+            Some(json!({"agent_id": "agent-1", "cwd": repo, "command": "git status"})),
+            &[("x-lockbay-client", "desktop-ui")]
+        )
+        .await?
+        .status,
+        403
+    );
     let safe = d
         .req(
             "POST",

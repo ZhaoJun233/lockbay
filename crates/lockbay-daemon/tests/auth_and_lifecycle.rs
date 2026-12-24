@@ -134,7 +134,7 @@ async fn bearer_auth_ws_ticket_single_use_origin_and_cli() -> TestResult {
         401
     );
 
-    // 正确 Bearer Token 搭配新旧 Client Header 均可放行。
+    // 桌面控制面仍兼容旧 Client Header；/api/policy/check 仅接受严格 X-Lockbay-Client 身份域。
     assert_eq!(
         d.req("GET", "/api/workspaces", None, &[]).await?.status,
         200
@@ -168,15 +168,23 @@ async fn bearer_auth_ws_ticket_single_use_origin_and_cli() -> TestResult {
             &[("x-harness-client", "cli-hook")],
         )
         .await?;
-    assert_eq!(legacy.status, 200);
-    assert_eq!(legacy.json()?["allowed"], true);
+    assert_eq!(legacy.status, 400);
+    let desktop_alias = d
+        .req(
+            "POST",
+            "/api/policy/check",
+            Some(json!({"agent_id": "agent-1", "cwd": repo, "command": "git status"})),
+            &[("x-lockbay-client", "desktop-ui")],
+        )
+        .await?;
+    assert_eq!(desktop_alias.status, 403);
     let denied = d
         .req(
             "POST",
             "/api/policy/check",
             Some(json!({"agent_id": "agent-1", "cwd": repo, "command": "git status"})),
             &[
-                ("x-harness-client", "cli-hook"),
+                ("x-lockbay-client", "cli-hook"),
                 ("authorization", "Bearer invalid"),
             ],
         )

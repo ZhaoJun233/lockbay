@@ -1,4 +1,6 @@
-use crate::client::{http_agent, http_agent_timeout, read_json_body, write_json};
+use crate::client::{
+    KERNEL_CLIENT_HEADER, http_agent, http_agent_timeout, read_json_body, write_json,
+};
 use clap::Args;
 use lockbay_core::ProcessId;
 use serde_json::{Value, json};
@@ -78,7 +80,7 @@ pub(crate) fn post_spawn(
     let raw = serde_json::to_vec(&spawn_body(args))?;
     let resp = http_agent()
         .post(format!("{base}/api/kernel/processes/{proc_id}/{endpoint}"))
-        .header("X-Lockbay-Client", "agent-kernel")
+        .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
         .header("Authorization", auth)
         .header("Content-Type", "application/json")
         .send(raw.as_slice())?;
@@ -106,7 +108,7 @@ pub(crate) fn run_await(
     let raw = serde_json::to_vec(&body)?;
     let resp = http_agent_timeout(Duration::from_secs(http_wait_secs))
         .post(format!("{base}/api/kernel/processes/{proc_id}/await"))
-        .header("X-Lockbay-Client", "agent-kernel")
+        .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
         .header("Authorization", auth)
         .header("Content-Type", "application/json")
         .send(raw.as_slice())?;
@@ -125,7 +127,7 @@ pub(crate) fn run_ask(
     }))?;
     let resp = http_agent()
         .post(format!("{base}/api/kernel/processes/{proc_id}/ask"))
-        .header("X-Lockbay-Client", "agent-kernel")
+        .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
         .header("Authorization", auth)
         .header("Content-Type", "application/json")
         .send(raw.as_slice())?;
@@ -150,7 +152,7 @@ pub(crate) fn run_reply(
     let raw = serde_json::to_vec(&body)?;
     let resp = http_agent()
         .post(format!("{base}/api/kernel/processes/{proc_id}/reply"))
-        .header("X-Lockbay-Client", "agent-kernel")
+        .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
         .header("Authorization", auth)
         .header("Content-Type", "application/json")
         .send(raw.as_slice())?;

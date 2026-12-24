@@ -1,5 +1,5 @@
 use crate::{
-    client::{http_agent, read_json_body, write_json},
+    client::{KERNEL_CLIENT_HEADER, http_agent, read_json_body, write_json},
     kernel_p2::{
         AskArgs, AwaitArgs, ReplyArgs, SpawnChildArgs, post_spawn, run_ask, run_await, run_reply,
     },
@@ -123,7 +123,7 @@ pub(crate) fn run(base: &str, args: KernelArgs) -> Result<(), Box<dyn Error>> {
                 .get(format!(
                     "{base}/api/kernel/processes/{proc_id}/skills/{sid}"
                 ))
-                .header("X-Lockbay-Client", "agent-kernel")
+                .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
                 .header("Authorization", &auth)
                 .call()?
         }
@@ -133,7 +133,7 @@ pub(crate) fn run(base: &str, args: KernelArgs) -> Result<(), Box<dyn Error>> {
             let raw = serde_json::to_vec(&json!({ "server_id": server }))?;
             agent
                 .post(format!("{base}/api/kernel/processes/{proc_id}/mcp/list"))
-                .header("X-Lockbay-Client", "agent-kernel")
+                .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
                 .header("Authorization", &auth)
                 .header("Content-Type", "application/json")
                 .send(raw.as_slice())?
@@ -157,7 +157,7 @@ pub(crate) fn run(base: &str, args: KernelArgs) -> Result<(), Box<dyn Error>> {
             }))?;
             agent
                 .post(format!("{base}/api/kernel/processes/{proc_id}/mcp/call"))
-                .header("X-Lockbay-Client", "agent-kernel")
+                .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
                 .header("Authorization", &auth)
                 .header("Content-Type", "application/json")
                 .send(raw.as_slice())?
@@ -169,7 +169,7 @@ pub(crate) fn run(base: &str, args: KernelArgs) -> Result<(), Box<dyn Error>> {
             }))?;
             agent
                 .post(format!("{base}/api/kernel/processes/{proc_id}/reap"))
-                .header("X-Lockbay-Client", "agent-kernel")
+                .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
                 .header("Authorization", &auth)
                 .header("Content-Type", "application/json")
                 .send(raw.as_slice())?
@@ -177,4 +177,29 @@ pub(crate) fn run(base: &str, args: KernelArgs) -> Result<(), Box<dyn Error>> {
     };
     let payload = read_json_body(response)?;
     write_json(&payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_id_validation_rejects_paths_and_blank() {
+        assert_eq!(
+            validate_skill_id(" lockbay.kernel ").ok(),
+            Some("lockbay.kernel")
+        );
+        for bad in ["", " ", "a/b", "a\\b", "..", "a..b"] {
+            assert!(validate_skill_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn explicit_process_id_is_trimmed_and_validated() -> Result<(), Box<dyn Error>> {
+        let pid = resolve_proc_id(Some(" proc-abc123 ".into()))?;
+        assert_eq!(pid.as_str(), "proc-abc123");
+        assert!(resolve_proc_id(Some("bad/id".into())).is_err());
+        assert!(resolve_proc_id(Some("   ".into())).is_err());
+        Ok(())
+    }
 }

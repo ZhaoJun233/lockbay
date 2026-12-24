@@ -20,7 +20,21 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 /// Agent OS 通知不再广播至旧 `/ws/events`；控制面事件统一由 SQLite 事件流与会话唤醒投递。
 pub(super) fn make_kernel(data_dir: PathBuf, api_port: u16) -> Arc<AgentOsKernel> {
-    Arc::new(AgentOsKernel::new(data_dir, api_port, None))
+    let kernel = AgentOsKernel::new(data_dir, api_port, None);
+    let disabled = std::env::var("LOCKBAY_POLICY_APPROVAL_CHANNEL").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "off" | "disabled" | "none" | "0"
+        )
+    });
+    let timeout = std::env::var("LOCKBAY_POLICY_APPROVAL_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(3600));
+    kernel.configure_policy_approvals(!disabled, timeout);
+    Arc::new(kernel)
 }
 pub(super) fn desktop_routes() -> Router<App> {
     Router::new()

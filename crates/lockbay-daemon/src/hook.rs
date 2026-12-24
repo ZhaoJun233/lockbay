@@ -1,13 +1,17 @@
 use crate::{
     api::App,
+    hook_headers::{HookClient, bearer_token, client_domain},
+    hook_kernel, hook_request,
     manual::{id, notifier},
     security::{self, ApiError},
     task_request::non_blank_str,
 };
 use axum::{
     Json,
-    extract::{State, rejection::JsonRejection},
+    body::Bytes,
+    extract::{State, rejection::BytesRejection},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
 };
 use lockbay_core::SafeId;
 use lockbay_runtime::manual::CheckResult;
@@ -17,6 +21,7 @@ use std::path::Path;
 fn bad(s: &str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, s)
 }
+
 fn optional(raw: Option<&Value>, field: &str) -> Result<Option<SafeId>, ApiError> {
     match raw {
         None | Some(Value::Null) => Ok(None),
@@ -25,28 +30,48 @@ fn optional(raw: Option<&Value>, field: &str) -> Result<Option<SafeId>, ApiError
         _ => Err(bad(&format!("{field}: Input should be a valid string"))),
     }
 }
+
+/// `/api/policy/check` 按 `X-Lockbay-Client` 身份域硬分流：cli-hook 走冻结旧轨，agent-kernel 走内核策略。
 pub(super) async fn check(
     State(app): State<App>,
     headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
-) -> Result<Json<CheckResult>, ApiError> {
-    security::bearer(&headers, &app.auth)?;
-    if !matches!(
-        security::client_header(&headers),
-        Some("cli-hook" | "desktop-ui")
-    ) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "Missing or invalid X-Lockbay-Client header",
-        ));
-    }
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let client = client_domain(&headers)?;
+    bearer_token(&headers)?;
     if *app.stopping.borrow() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "Workspace session is closing",
         ));
     }
-    let Json(v) = body.map_err(|_| bad("body: Invalid request payload"))?;
+    let bytes = body.map_err(|_| bad("body: Invalid request payload"))?;
+    match client {
+        HookClient::CliHook => cli_hook(app, &headers, &bytes)
+            .await
+            .map(IntoResponse::into_response),
+        HookClient::AgentKernel => {
+            // 身份域交叉拒绝先于请求体解析：桌面令牌不得进入内核策略域。
+            if app.auth.verify_bearer(&headers) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Desktop daemon token is forbidden on kernel endpoints",
+                ));
+            }
+            let req = hook_request::parse_kernel_policy(&bytes)?;
+            hook_kernel::handle(app, headers, req).await
+        }
+    }
+}
+
+async fn cli_hook(
+    app: App,
+    headers: &HeaderMap,
+    bytes: &[u8],
+) -> Result<Json<CheckResult>, ApiError> {
+    security::bearer(headers, &app.auth)?;
+    let v: Value =
+        serde_json::from_slice(bytes).map_err(|_| bad("body: Invalid request payload"))?;
     let o = v
         .as_object()
         .ok_or_else(|| bad("body: Invalid request payload"))?;

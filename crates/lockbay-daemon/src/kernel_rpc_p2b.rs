@@ -41,7 +41,7 @@ async fn spawn_review(
     body: Result<Json<SpawnReviewRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ProcessView>), ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::REVIEW)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::REVIEW).await?;
     let Json(req) = body.map_err(bad_body)?;
     let ws = parse_ws_claim(&claims.workspace_id)?;
     let (root, terminals) = workspace_root_and_terminals(&app, ws).await?;
@@ -60,7 +60,7 @@ async fn submit_verdict(
     body: Result<Json<SubmitVerdictRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<VerdictView>), ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::VERDICT)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::VERDICT).await?;
     let Json(req) = body.map_err(bad_body)?;
     let ws = parse_ws_claim(&claims.workspace_id)?;
     let (root, _) = workspace_root_and_terminals(&app, ws).await?;
@@ -78,7 +78,7 @@ async fn merge_worker(
     body: Result<Json<MergeWorkerRequest>, JsonRejection>,
 ) -> Result<Json<MergeWorkerResponse>, ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::MERGE)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::MERGE).await?;
     let Json(req) = body.map_err(bad_body)?;
     let ws = parse_ws_claim(&claims.workspace_id)?;
     let (root, terminals) = workspace_root_and_terminals(&app, ws).await?;

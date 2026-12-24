@@ -1,8 +1,8 @@
 use super::{
     ExecIdentity, ExecStreams, ExecutionRunner, ExitFacts, OsIdentityToken,
     OsProcessIdentityVerifier, ProcessIdentityVerifier, RunningExec, SpawnSpec,
+    process_tree::{self, Guard as TreeGuard},
     spawn_env::{apply_command, build_process_env},
-    spawn_platform,
 };
 use crate::artifacts::{ArtifactError as E, Result};
 use std::{
@@ -24,26 +24,26 @@ impl ExecutionRunner for OsProcessRunner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        spawn_platform::prepare_command(&mut cmd);
+        process_tree::prepare_suspended(&mut cmd);
         let mut child = cmd.spawn().map_err(E::Io)?;
-        let mut guard = match spawn_platform::attach_suspended(&child) {
+        let mut guard = match process_tree::attach_suspended(&child) {
             Ok(guard) => guard,
             Err(err) => {
-                spawn_platform::kill_unattached(&mut child);
+                process_tree::kill_unattached(&mut child);
                 return Err(err);
             }
         };
         let identity = match OsProcessIdentityVerifier::new().capture(child.id()) {
             Ok(identity) => identity,
             Err(err) => {
-                spawn_platform::kill_tree(&mut child, &mut guard);
+                process_tree::kill(&mut child, &mut guard);
                 return Err(err);
             }
         };
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
-            spawn_platform::kill_tree(&mut child, &mut guard);
+            process_tree::kill(&mut child, &mut guard);
             return Err(E::Io(std::io::Error::other("missing child stdio pipes")));
         };
         Ok(Box::new(OsProcessExec {
@@ -62,7 +62,7 @@ impl ExecutionRunner for OsProcessRunner {
 
 struct OsProcessExec {
     child: Child,
-    guard: spawn_platform::TreeGuard,
+    guard: TreeGuard,
     identity: OsIdentityToken,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
@@ -91,8 +91,8 @@ impl RunningExec for OsProcessExec {
             return Err(E::Conflict("process streams already activated".into()));
         }
         if self.resume_pending {
-            if let Err(err) = spawn_platform::resume(&self.child) {
-                spawn_platform::kill_tree(&mut self.child, &mut self.guard);
+            if let Err(err) = process_tree::resume(&self.child) {
+                process_tree::kill(&mut self.child, &mut self.guard);
                 self.stdin.take();
                 self.stdout.take();
                 self.stderr.take();
@@ -124,6 +124,7 @@ impl RunningExec for OsProcessExec {
                 exit_code: status.code(),
                 success: status.success(),
             };
+            process_tree::finish_group(&mut self.guard).map_err(std::io::Error::other)?;
             self.exited = Some(facts.clone());
             return Ok(Some(facts));
         }
@@ -131,10 +132,10 @@ impl RunningExec for OsProcessExec {
     }
 
     fn terminate_and_wait(&mut self) -> Result<ExitFacts> {
+        process_tree::finish_group(&mut self.guard).map_err(std::io::Error::other)?;
         if let Some(facts) = &self.exited {
             return Ok(facts.clone());
         }
-        spawn_platform::kill_tree(&mut self.child, &mut self.guard);
         let status = self.child.wait().map_err(E::Io)?;
         let facts = ExitFacts {
             exit_code: status.code(),
@@ -151,7 +152,7 @@ impl RunningExec for OsProcessExec {
 impl Drop for OsProcessExec {
     fn drop(&mut self) {
         if self.exited.is_none() {
-            spawn_platform::kill_tree(&mut self.child, &mut self.guard);
+            process_tree::kill(&mut self.child, &mut self.guard);
         }
     }
 }
@@ -236,6 +237,105 @@ mod tests {
         let mut bad_tail = spec();
         bad_tail.raw_tail = Some("/c \"x\"\n".into());
         assert!(apply_command(&mut Command::new("x"), &bad_tail).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn natural_exit_reclaims_job_before_drop() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        use std::{
+            io::{BufRead, BufReader, Read},
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            sync::mpsc,
+            thread,
+            time::Duration,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        fn open(pid: u32) -> std::io::Result<OwnedHandle> {
+            let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if raw.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+        }
+
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("leader.py"),
+            r#"import subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])
+print(child.pid)
+sys.stdin.readline()
+"#,
+        )?;
+        for poll_first in [true, false] {
+            let mut input = spec();
+            input.program = crate::discovery::find_executable("python")
+                .or_else(|| crate::discovery::find_executable("python3"))
+                .ok_or("python not found")?;
+            input.cwd = dir.path().to_owned();
+            input.argv = vec!["-u".into(), "leader.py".into()];
+            let mut exec = OsProcessRunner.spawn(input)?;
+            let leader = open(exec.identity()?.pid)?;
+            let mut streams = exec.activate()?;
+            let mut stdout = BufReader::new(streams.stdout);
+            let mut line = String::new();
+            stdout.read_line(&mut line)?;
+            let descendant = open(line.trim().parse()?)?;
+            let (tx, rx) = mpsc::channel();
+            let reader = thread::spawn(move || tx.send(stdout.read(&mut [0])));
+            drop(streams.stdin.take());
+            assert_eq!(
+                unsafe { WaitForSingleObject(leader.as_raw_handle(), 5000) },
+                0
+            );
+            assert!(rx.try_recv().is_err(), "descendant should hold stdout open");
+            let facts = if poll_first {
+                exec.try_wait()?.ok_or("leader should have exited")?
+            } else {
+                exec.terminate_and_wait()?
+            };
+            assert!(facts.success);
+            assert_eq!(
+                unsafe { WaitForSingleObject(descendant.as_raw_handle(), 0) },
+                0
+            );
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2))??, 0);
+            assert_eq!(exec.terminate_and_wait()?, facts);
+            assert_eq!(exec.try_wait()?, Some(facts));
+            assert!(reader.join().is_ok_and(|r| r.is_ok()));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn natural_exit_closes_descendant_pipe() -> Result<()> {
+        use std::{io::Read, time::Duration};
+        let mut input = spec();
+        input.program = "/bin/sh".into();
+        input.argv = vec!["-c".into(), "sleep 15 & read line".into()];
+        let mut exec = OsProcessRunner.spawn(input)?;
+        let mut streams = exec.activate()?;
+        drop(streams.stdin.take());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || tx.send(streams.stdout.read(&mut [0])));
+        for _ in 0..200 {
+            if exec.try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .map_err(std::io::Error::other)??,
+            0
+        );
+        assert!(reader.join().is_ok_and(|r| r.is_ok()));
+        Ok(())
     }
 
     #[test]

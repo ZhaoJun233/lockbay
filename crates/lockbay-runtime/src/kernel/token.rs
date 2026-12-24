@@ -29,6 +29,8 @@ pub struct NewTokenClaims {
     pub kind: ProcessKind,
     pub cap_mask: CapMask,
     pub depth: u32,
+    pub generation: u32,
+    pub exec_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +41,8 @@ pub struct ProcessClaims {
     pub kind: ProcessKind,
     pub cap_mask: CapMask,
     pub depth: u32,
+    pub generation: u32,
+    pub exec_seq: u64,
     pub issued_at: DateTime<Utc>,
 }
 
@@ -90,6 +94,11 @@ impl ProcessTokenRegistry {
                 spec.kind
             )));
         }
+        if spec.generation == 0 || spec.exec_seq == 0 || u32::try_from(spec.exec_seq).is_err() {
+            return Err(TokenError::InvalidClaims(
+                "generation and exec_seq must be >= 1 and fit process_execs".into(),
+            ));
+        }
         let secret = generate_token();
         let digest = sha256_bytes(secret.expose());
         let claims = ProcessClaims {
@@ -99,6 +108,8 @@ impl ProcessTokenRegistry {
             kind: spec.kind,
             cap_mask: spec.cap_mask,
             depth: spec.depth,
+            generation: spec.generation,
+            exec_seq: spec.exec_seq,
             issued_at: Utc::now(),
         };
         let mut guard = self
@@ -184,6 +195,19 @@ impl ProcessTokenRegistry {
     }
 }
 
+impl ProcessTokenRegistry {
+    /// 核验令牌登记项仍与给定 `(generation, exec_seq)` 声明完全一致且未被撤销/替换。
+    pub fn is_active(&self, claims: &ProcessClaims) -> bool {
+        let Ok(guard) = self.state.read() else {
+            return false;
+        };
+        guard
+            .by_process
+            .get(&claims.process_id)
+            .is_some_and(|entry| entry.claims == *claims)
+    }
+}
+
 /// 构造派生子进程环境：继承 `child_env` 严格白名单，仅注入单进程 `LOCKBAY_PROC_TOKEN`，绝不透传 `LOCKBAY_TOKEN`。
 pub fn child_process_env(token: &RedactedSecret<String>) -> BTreeMap<OsString, OsString> {
     let mut env = child_env::inherited();
@@ -193,4 +217,61 @@ pub fn child_process_env(token: &RedactedSecret<String>) -> BTreeMap<OsString, O
         OsString::from(token.expose()),
     );
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(generation: u32, exec_seq: u64) -> NewTokenClaims {
+        NewTokenClaims {
+            workspace_id: "ws-token01".into(),
+            goal_id: "goal-token01".parse().unwrap_or_else(|e| panic!("{e}")),
+            process_id: "proc-token01".parse().unwrap_or_else(|e| panic!("{e}")),
+            kind: ProcessKind::Root,
+            cap_mask: CapMask::for_kind(ProcessKind::Root),
+            depth: 0,
+            generation,
+            exec_seq,
+        }
+    }
+
+    #[test]
+    fn token_claims_bind_generation_and_exec_seq_and_reject_invalid_values() {
+        let registry = ProcessTokenRegistry::new();
+        for (generation, exec_seq) in [(0, 1), (1, 0), (1, u64::from(u32::MAX) + 1)] {
+            assert!(matches!(
+                registry.issue(claims(generation, exec_seq)),
+                Err(TokenError::InvalidClaims(_))
+            ));
+        }
+        let tok = registry
+            .issue(claims(1, 2))
+            .unwrap_or_else(|e| panic!("issue: {e}"));
+        let stored = registry
+            .authenticate(tok.expose())
+            .unwrap_or_else(|e| panic!("auth: {e}"));
+        assert_eq!(stored.generation, 1);
+        assert_eq!(stored.exec_seq, 2);
+        assert!(registry.is_active(&stored));
+
+        let mut wrong = stored.clone();
+        wrong.exec_seq = 1;
+        assert!(!registry.is_active(&wrong));
+        wrong.exec_seq = 2;
+        wrong.generation = 2;
+        assert!(!registry.is_active(&wrong));
+
+        // Re-issue for same process replaces old execution claims and invalidates old claims.
+        let next = registry
+            .issue(claims(1, 3))
+            .unwrap_or_else(|e| panic!("reissue: {e}"));
+        assert!(!registry.is_active(&stored));
+        let next_claims = registry
+            .authenticate(next.expose())
+            .unwrap_or_else(|e| panic!("auth next: {e}"));
+        assert!(registry.is_active(&next_claims));
+        assert!(registry.revoke_process(&stored.process_id));
+        assert!(!registry.is_active(&next_claims));
+    }
 }

@@ -1,5 +1,6 @@
 use crate::{
-    api::App, goals::workspace_root_and_terminals, processes::parse_process_id, security::ApiError,
+    api::App, goals::workspace_root_and_terminals, hook_headers::kernel_bearer_token,
+    processes::parse_process_id, security::ApiError,
 };
 use axum::{
     Json, Router,
@@ -8,7 +9,7 @@ use axum::{
         Path, State,
         rejection::{BytesRejection, JsonRejection},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use lockbay_core::{CapMask, ProcessId, SafeId};
@@ -34,7 +35,28 @@ pub(super) fn public_routes() -> Router<App> {
 
 /// 严格校验内核进程令牌：要求 `X-Lockbay-Client: agent-kernel`，显式拒绝桌面 `daemon.token`，
 /// 并绑定 `CapMask` 与路径 `{proc_id}` 归属。
-pub(super) fn authenticate_kernel(
+pub(super) async fn authenticate_kernel(
+    headers: &HeaderMap,
+    app: &App,
+    target_proc: &ProcessId,
+    required_cap: CapMask,
+) -> Result<ProcessClaims, ApiError> {
+    let claims = authenticate_kernel_token(headers, app, target_proc, required_cap)?;
+    let ws: SafeId = claims
+        .workspace_id
+        .parse()
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid workspace_id claim"))?;
+    let (root, _) = workspace_root_and_terminals(app, ws).await?;
+    let kernel = app.kernel.clone();
+    let verify_claims = claims.clone();
+    tokio::task::spawn_blocking(move || kernel.verify_process_claims(&verify_claims, &root))
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map_err(crate::policy_approvals::map_error)?;
+    Ok(claims)
+}
+
+fn authenticate_kernel_token(
     headers: &HeaderMap,
     app: &App,
     target_proc: &ProcessId,
@@ -46,33 +68,13 @@ pub(super) fn authenticate_kernel(
             "Workspace session is closing",
         ));
     }
-    let client = headers
-        .get("x-lockbay-client")
-        .and_then(|v| v.to_str().ok());
-    if client != Some("agent-kernel") {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "Missing or invalid X-Lockbay-Client header",
-        ));
-    }
+    let raw_token = kernel_bearer_token(headers)?;
     if app.auth.verify_bearer(headers) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "Desktop daemon token is forbidden on kernel endpoints",
         ));
     }
-    let raw_token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "Missing or invalid Authorization Bearer process token",
-            )
-        })?;
     let claims = app
         .kernel
         .tokens()
@@ -108,7 +110,7 @@ async fn read_skill(
     headers: HeaderMap,
 ) -> Result<Json<SkillDocument>, ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::SKILLS)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::SKILLS).await?;
     let ws: SafeId = claims
         .workspace_id
         .parse()
@@ -128,7 +130,7 @@ async fn mcp_list(
     body: Result<Json<McpListRequest>, JsonRejection>,
 ) -> Result<Json<Vec<McpToolInfo>>, ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::MCP_RO)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::MCP_RO).await?;
     let Json(req) =
         body.map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, format!("body: {err}")))?;
     let hub = app.kernel.mcp_hub();
@@ -147,7 +149,7 @@ async fn mcp_call(
     body: Result<Json<McpCallBody>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::MCP_RO)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::MCP_RO).await?;
     let Json(req) =
         body.map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, format!("body: {err}")))?;
     let hub = app.kernel.mcp_hub();
@@ -171,7 +173,7 @@ async fn reap_process(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<ProcessView>, ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::REAP)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::REAP).await?;
     let bytes =
         body.map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, format!("body: {err}")))?;
     let req = if bytes.is_empty() {
@@ -202,6 +204,45 @@ mod tests {
     use lockbay_core::{CapMask, GoalId, ProcessId, ProcessKind};
     use lockbay_runtime::{Directory, Registry, kernel::NewTokenClaims, personal::Personal};
     use std::fs;
+
+    #[test]
+    fn kernel_credentials_require_unique_headers_and_exact_bearer_syntax()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::http::HeaderValue;
+        let mut headers = Request::builder()
+            .header("x-lockbay-client", "agent-kernel")
+            .header("authorization", "Bearer token")
+            .body(())?
+            .into_parts()
+            .0
+            .headers;
+        assert_eq!(super::kernel_bearer_token(&headers).ok(), Some("token"));
+        for name in ["x-lockbay-client", "authorization"] {
+            let mut dup = headers.clone();
+            dup.append(name, headers[name].clone());
+            assert!(super::kernel_bearer_token(&dup).is_err());
+            for bytes in [&b""[..], b" \t", b"\x80"] {
+                let mut invalid = headers.clone();
+                invalid.insert(name, HeaderValue::from_bytes(bytes)?);
+                assert!(super::kernel_bearer_token(&invalid).is_err());
+            }
+            let mut missing = headers.clone();
+            missing.remove(name);
+            assert!(super::kernel_bearer_token(&missing).is_err());
+        }
+        for raw in [
+            " Bearer token",
+            "Bearer  token",
+            "Bearer token ",
+            "Bearer \ttoken",
+            "Bearer token\t",
+            "Bearer to ken",
+        ] {
+            headers.insert("authorization", HeaderValue::from_static(raw));
+            assert!(super::kernel_bearer_token(&headers).is_err());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn kernel_rpc_rejects_daemon_token_and_unauthorized_cap_mask()
@@ -248,6 +289,8 @@ mod tests {
             kind: ProcessKind::Probe,
             cap_mask: CapMask::for_kind(ProcessKind::Probe),
             depth: 1,
+            generation: 1,
+            exec_seq: 1,
         })?;
 
         // 1) daemon.token on kernel RPC -> 403 FORBIDDEN
@@ -289,7 +332,7 @@ mod tests {
         let resp = hyper::service::Service::call(&service, req_mcp_write).await?;
         assert_eq!(resp.status(), 403);
 
-        // 4) Probe token has SKILLS -> skill read succeeds (200)
+        // 4) Unregistered/stale process token is rejected even with SKILLS capability (403)
         let req_skill = Request::builder()
             .method("GET")
             .uri(format!(
@@ -300,7 +343,7 @@ mod tests {
             .header("authorization", format!("Bearer {}", probe_token.expose()))
             .body(Body::empty())?;
         let resp = hyper::service::Service::call(&service, req_skill).await?;
-        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.status(), 403);
         Ok(())
     }
 }

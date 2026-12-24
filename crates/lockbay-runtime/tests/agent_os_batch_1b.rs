@@ -377,6 +377,8 @@ fn process_tokens_enforce_capabilities_redaction_and_scoped_revocation() -> Test
             kind: ProcessKind::Probe,
             cap_mask: CapMask::for_kind(ProcessKind::Probe) | CapMask::WRITE,
             depth: 1,
+            generation: 1,
+            exec_seq: 1,
         }),
         Err(TokenError::InvalidClaims(_))
     ));
@@ -388,6 +390,8 @@ fn process_tokens_enforce_capabilities_redaction_and_scoped_revocation() -> Test
         kind: ProcessKind::Root,
         cap_mask: CapMask::for_kind(ProcessKind::Root),
         depth: 0,
+        generation: 1,
+        exec_seq: 1,
     })?;
     let worker_tok = registry.issue(NewTokenClaims {
         workspace_id: "ws-1".into(),
@@ -396,6 +400,8 @@ fn process_tokens_enforce_capabilities_redaction_and_scoped_revocation() -> Test
         kind: ProcessKind::Worker,
         cap_mask: CapMask::for_kind(ProcessKind::Worker),
         depth: 1,
+        generation: 1,
+        exec_seq: 1,
     })?;
     let probe_tok = registry.issue(NewTokenClaims {
         workspace_id: "ws-1".into(),
@@ -404,6 +410,8 @@ fn process_tokens_enforce_capabilities_redaction_and_scoped_revocation() -> Test
         kind: ProcessKind::Probe,
         cap_mask: CapMask::for_kind(ProcessKind::Probe),
         depth: 1,
+        generation: 1,
+        exec_seq: 1,
     })?;
     let other_tok = registry.issue(NewTokenClaims {
         workspace_id: "ws-1".into(),
@@ -412,6 +420,8 @@ fn process_tokens_enforce_capabilities_redaction_and_scoped_revocation() -> Test
         kind: ProcessKind::Root,
         cap_mask: CapMask::for_kind(ProcessKind::Root),
         depth: 0,
+        generation: 1,
+        exec_seq: 1,
     })?;
 
     assert_eq!(format!("{root_tok}"), "[REDACTED]");

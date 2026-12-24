@@ -65,6 +65,20 @@ impl Blackboard {
         Ok(updated)
     }
 
+    /// 新执行即使已收敛，也不能让旧执行恢复授权。
+    pub fn is_current_process_exec(&self, key: &ExecRecordKey) -> Result<bool, BoardError> {
+        validate_key(key)?;
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM processes p JOIN process_execs e USING(process_id) \
+             WHERE p.process_id=?1 AND p.generation=?2 AND p.active_exec_seq=?3 \
+             AND e.generation=?2 AND e.exec_seq=?3 AND e.state='active' \
+             AND NOT EXISTS(SELECT 1 FROM process_execs x WHERE x.process_id=p.process_id \
+             AND (x.generation>?2 OR (x.generation=?2 AND x.exec_seq>?3) \
+             OR (x.state IN ('launching','active','unresolved') AND (x.generation<>?2 OR x.exec_seq<>?3)))))",
+            params![key.process_id, key.generation, key.exec_seq], |row| row.get(0),
+        ).map_err(StoreError::from).map_err(BoardError::from)
+    }
+
     pub fn get_process_exec(
         &self,
         key: &ExecRecordKey,

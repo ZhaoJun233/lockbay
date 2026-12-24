@@ -42,6 +42,7 @@ pub(super) struct KernelInner {
     pub active_exec_keys: Mutex<std::collections::HashSet<super::runner::ExecIdentityKey>>,
     pub wakeups: broadcast::Sender<super::control_events::WorkspaceEventWakeup>,
     pub metrics: super::control_events::EventStreamMetrics,
+    pub policy_approvals: super::policy::PolicyApprovals,
 }
 
 #[rustfmt::skip]
@@ -61,6 +62,12 @@ pub struct AgentOsKernel {
 }
 
 impl AgentOsKernel {
+    /// 普通 App 析构只封锁所属内核，显式全局停机仍由 begin_shutdown 负责。
+    pub fn begin_instance_shutdown(&self) {
+        self.inner.spawning.block();
+        self.inner.policy_approvals.cancel_all();
+    }
+
     pub fn new(data_dir: PathBuf, api_port: u16, notify: Option<KernelNotify>) -> Self {
         let mcp_hub = McpHub::from_data_dir(&data_dir).unwrap_or_else(|_| McpHub::new(Vec::new()));
         let trusted_execs = Arc::new(super::runner::TrustedExecStore::new(&data_dir));
@@ -88,6 +95,7 @@ impl AgentOsKernel {
                 active_exec_keys: Mutex::new(Default::default()),
                 wakeups: broadcast::channel(1024).0,
                 metrics: super::control_events::EventStreamMetrics::default(),
+                policy_approvals: super::policy::PolicyApprovals::new(),
             }),
         }
     }

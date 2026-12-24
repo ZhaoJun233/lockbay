@@ -48,7 +48,11 @@ pub struct ShutdownTarget { pub workspace_id: String, pub repo_root: PathBuf, pu
 #[rustfmt::skip]
 impl KernelInner {
     pub(super) fn is_shutting_down(&self) -> bool { self.spawning.is_blocked() }
-    fn begin_shutdown_block(&self) { GLOBAL_SHUTDOWN.store(true, Ordering::Release); self.spawning.block(); }
+    fn begin_shutdown_block(&self) {
+        GLOBAL_SHUTDOWN.store(true, Ordering::Release);
+        self.spawning.block();
+        self.policy_approvals.cancel_all();
+    }
 }
 
 #[rustfmt::skip]
@@ -184,6 +188,7 @@ impl AgentOsKernel {
                 None => extra_failed.push(entry),
             }
         }
+        self.inner.policy_approvals.cancel_all();
         let stopped_goals = workspaces.iter().map(|w| w.stopped_goals).sum();
         let stopped_slots = workspaces.iter().map(|w| w.stopped_slots).sum();
         let per_ws_remaining: usize = workspaces.iter().map(|w| w.remaining).sum();

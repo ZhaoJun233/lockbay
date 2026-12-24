@@ -57,6 +57,8 @@ impl App {
     }
     pub(super) async fn shutdown(&self) {
         self.stopping.send_replace(true);
+        // 停机封锁同步置位，确保挂起审批的批准后复核立即感知守护进程已停机。
+        self.kernel.begin_instance_shutdown();
         let reg = self.registry.clone();
         let prv = self.preview.clone();
         let krn = self.kernel.clone();

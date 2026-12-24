@@ -44,7 +44,7 @@ async fn fork_worker(
     body: Result<Json<ForkWorkerRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ProcessView>), ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::FORK)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::FORK).await?;
     let Json(req) = body.map_err(bad_body)?;
     let ws = parse_ws_claim(&claims.workspace_id)?;
     let (root, terminals) = workspace_root_and_terminals(&app, ws).await?;
@@ -68,7 +68,7 @@ async fn spawn_probe(
     body: Result<Json<SpawnProbeRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ProcessView>), ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::PROBE)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::PROBE).await?;
     let Json(req) = body.map_err(bad_body)?;
     let ws = parse_ws_claim(&claims.workspace_id)?;
     let (root, terminals) = workspace_root_and_terminals(&app, ws).await?;
@@ -87,7 +87,7 @@ async fn await_processes(
     body: Result<Json<AwaitProcessesRequest>, JsonRejection>,
 ) -> Result<Json<AwaitProcessesResponse>, ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::AWAIT)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::AWAIT).await?;
     let Json(req) = body.map_err(bad_body)?;
     let ws = parse_ws_claim(&claims.workspace_id)?;
     let (root, _) = workspace_root_and_terminals(&app, ws).await?;
@@ -105,7 +105,7 @@ async fn ask_parent(
     body: Result<Json<AskParentRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ProcessAskView>), ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::ASK_PARENT)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::ASK_PARENT).await?;
     let Json(req) = body.map_err(bad_body)?;
     let ws = parse_ws_claim(&claims.workspace_id)?;
     let (root, _) = workspace_root_and_terminals(&app, ws).await?;
@@ -123,7 +123,7 @@ async fn reply_ask(
     body: Result<Json<ReplyAskRequest>, JsonRejection>,
 ) -> Result<Json<ProcessAskView>, ApiError> {
     let pid = parse_process_id(raw_proc)?;
-    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::REPLY)?;
+    let claims = authenticate_kernel(&headers, &app, &pid, CapMask::REPLY).await?;
     let Json(req) = body.map_err(bad_body)?;
     let ws = parse_ws_claim(&claims.workspace_id)?;
     let (root, _) = workspace_root_and_terminals(&app, ws).await?;

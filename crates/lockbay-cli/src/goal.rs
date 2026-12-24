@@ -1,4 +1,4 @@
-use crate::client::{http_agent, read_json_body, write_json};
+use crate::client::{DESKTOP_CLIENT_HEADER, http_agent, read_json_body, write_json};
 use clap::{Args, Subcommand};
 use lockbay_core::{GoalId, SafeId};
 use serde_json::{Value, json};
@@ -96,7 +96,7 @@ pub(crate) fn run(base: &str, token: Option<&str>, args: GoalArgs) -> Result<(),
             let raw = serde_json::to_vec(&body)?;
             agent
                 .post(format!("{base}/api/workspaces/{ws}/goals"))
-                .header("X-Lockbay-Client", "desktop-ui")
+                .header("X-Lockbay-Client", DESKTOP_CLIENT_HEADER)
                 .header("Authorization", &auth)
                 .header("Content-Type", "application/json")
                 .send(raw.as_slice())?
@@ -105,7 +105,7 @@ pub(crate) fn run(base: &str, token: Option<&str>, args: GoalArgs) -> Result<(),
             let ws: SafeId = workspace.parse()?;
             agent
                 .get(format!("{base}/api/workspaces/{ws}/goals"))
-                .header("X-Lockbay-Client", "desktop-ui")
+                .header("X-Lockbay-Client", DESKTOP_CLIENT_HEADER)
                 .header("Authorization", &auth)
                 .call()?
         }
@@ -119,7 +119,7 @@ pub(crate) fn run(base: &str, token: Option<&str>, args: GoalArgs) -> Result<(),
             let raw = serde_json::to_vec(&json!({ "content": content }))?;
             agent
                 .post(format!("{base}/api/workspaces/{ws}/goals/{gid}/message"))
-                .header("X-Lockbay-Client", "desktop-ui")
+                .header("X-Lockbay-Client", DESKTOP_CLIENT_HEADER)
                 .header("Authorization", &auth)
                 .header("Content-Type", "application/json")
                 .send(raw.as_slice())?
@@ -129,7 +129,7 @@ pub(crate) fn run(base: &str, token: Option<&str>, args: GoalArgs) -> Result<(),
             let gid: GoalId = goal.parse()?;
             agent
                 .post(format!("{base}/api/workspaces/{ws}/goals/{gid}/cancel"))
-                .header("X-Lockbay-Client", "desktop-ui")
+                .header("X-Lockbay-Client", DESKTOP_CLIENT_HEADER)
                 .header("Authorization", &auth)
                 .send(&[][..])?
         }

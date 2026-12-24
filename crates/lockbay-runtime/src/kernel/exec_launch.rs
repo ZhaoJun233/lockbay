@@ -6,9 +6,10 @@ use super::{
     provider,
     runner::{ExecIdentity, ExecStreams, ExecutionRunner, RunningExec, SpawnSpec},
     service::KernelInner,
+    token::NewTokenClaims,
 };
 use crate::artifacts::{ArtifactError as E, Result};
-use lockbay_core::{ExecKey, GoalId, ProcessId};
+use lockbay_core::{CapMask, ExecKey, GoalId, ProcessId};
 use lockbay_store::ProcessExecState;
 use std::{path::Path, sync::Arc};
 
@@ -20,7 +21,7 @@ pub(super) struct LaunchArgs<'a> {
     pub cwd: &'a Path,
     pub generation: u32,
     pub exec_seq: u64,
-    pub proc_token: Option<String>,
+    pub depth: u32,
     pub env: Vec<(String, String)>,
     pub workspace_id: &'a str,
     pub db_path: &'a Path,
@@ -30,6 +31,15 @@ pub(super) struct LaunchArgs<'a> {
 pub(super) struct LaunchedExec {
     pub exec: Box<dyn RunningExec>,
     pub streams: ExecStreams,
+    pub identity: ExecIdentity,
+    pub driver: Arc<dyn AgentDriver>,
+    pub exec_key: ExecKey,
+    pub target: ExecTarget,
+}
+
+/// 已登记并提交身份、尚未 `activate()` 的执行实例；供 Root/Child 在激活前完成各自登记。
+pub(super) struct PreparedExec {
+    pub exec: Box<dyn RunningExec>,
     pub identity: ExecIdentity,
     pub driver: Arc<dyn AgentDriver>,
     pub exec_key: ExecKey,
@@ -64,70 +74,119 @@ pub(super) fn launch_exec(
     launch_with_driver(inner, runner, driver, args, register)
 }
 
-/// 注入式启动入口：测试可注入 MockDriver 与 InMemoryRunner，序列与生产完全一致。
-pub(super) fn launch_with_driver(
+fn rollback_launch_error(inner: &KernelInner, target: &ExecTarget, err: E) -> E {
+    inner.tokens.revoke_process(&target.process_id);
+    match rollback_failed_launch(inner, target, ProcessExecState::Terminated) {
+        Ok(()) => err,
+        Err(cleanup) => E::Conflict(format!("{err}; exec record rollback failed: {cleanup}")),
+    }
+}
+
+fn fail_launch_error(
+    inner: &KernelInner,
+    target: &ExecTarget,
+    exec: &mut dyn RunningExec,
+    err: E,
+) -> E {
+    inner.tokens.revoke_process(&target.process_id);
+    fail_and_rollback(inner, target, exec, err)
+}
+
+/// 统一启动准备序列：`begin -> 令牌签发 -> spawn -> 身份绑定 -> register -> commit`，任一步失败立即回收回滚。
+pub(super) fn prepare_launch(
     inner: &Arc<KernelInner>,
     runner: &dyn ExecutionRunner,
     driver: Arc<dyn AgentDriver>,
     args: LaunchArgs<'_>,
     register: impl FnOnce(&ExecIdentity) -> Result<()>,
-) -> Result<LaunchedExec> {
+) -> Result<PreparedExec> {
     let plan = driver.plan(&args.input)?;
-    let mut spec = SpawnSpec::from_plan(
-        &plan,
-        args.cwd.to_path_buf(),
-        args.proc_token.clone(),
-        args.process_id.to_string(),
-    );
-    spec.env = args.env.clone();
-    spec.same_package_dir = provider::same_package_dir();
-    let target = exec_target(&args);
-    begin_exec(inner, &target)?;
-    let mut exec = match runner.spawn(spec) {
-        Ok(exec) => exec,
-        Err(err) => {
-            return Err(
-                match rollback_failed_launch(inner, &target, ProcessExecState::Terminated) {
-                    Ok(()) => err,
-                    Err(cleanup) => {
-                        E::Conflict(format!("{err}; exec record rollback failed: {cleanup}"))
-                    }
-                },
-            );
-        }
-    };
-    let identity = match exec.identity() {
-        Ok(identity) => identity,
-        Err(err) => return Err(fail_and_rollback(inner, &target, exec.as_mut(), err)),
-    };
-    let token = match exec.identity_token() {
-        Ok(Some(token)) if token.os_pid == identity.pid => token,
-        Ok(Some(_)) => {
-            let err = E::Conflict("runner identity token does not match pid".into());
-            return Err(fail_and_rollback(inner, &target, exec.as_mut(), err));
-        }
-        Ok(None) => {
-            let err = E::Conflict("runner did not provide OS identity token".into());
-            return Err(fail_and_rollback(inner, &target, exec.as_mut(), err));
-        }
-        Err(err) => return Err(fail_and_rollback(inner, &target, exec.as_mut(), err)),
-    };
-    if let Err(err) = register(&identity) {
-        return Err(fail_and_rollback(inner, &target, exec.as_mut(), err));
-    }
-    if let Err(err) = commit_exec(inner, &target, &token) {
-        return Err(fail_and_rollback(inner, &target, exec.as_mut(), err));
-    }
-    let streams = match exec.activate() {
-        Ok(streams) => streams,
-        Err(err) => return Err(fail_and_rollback(inner, &target, exec.as_mut(), err)),
-    };
     let exec_key = ExecKey::new(
         args.goal_id.clone(),
         args.process_id.clone(),
         args.generation,
         args.exec_seq,
     );
+    let target = exec_target(&args);
+    begin_exec(inner, &target)?;
+    let proc_token = match inner.tokens.issue(NewTokenClaims {
+        workspace_id: args.workspace_id.to_owned(),
+        goal_id: args.goal_id.clone(),
+        process_id: args.process_id.clone(),
+        kind: args.input.role,
+        cap_mask: CapMask::for_kind(args.input.role),
+        depth: args.depth,
+        generation: args.generation,
+        exec_seq: args.exec_seq,
+    }) {
+        Ok(token) => token,
+        Err(err) => {
+            return Err(rollback_launch_error(
+                inner,
+                &target,
+                E::Invalid(err.to_string()),
+            ));
+        }
+    };
+    let mut spec = SpawnSpec::from_plan(
+        &plan,
+        args.cwd.to_path_buf(),
+        Some(proc_token.expose().clone()),
+        args.process_id.to_string(),
+    );
+    spec.env = args.env;
+    spec.same_package_dir = provider::same_package_dir();
+    let mut exec = match runner.spawn(spec) {
+        Ok(exec) => exec,
+        Err(err) => return Err(rollback_launch_error(inner, &target, err)),
+    };
+    let identity = match exec.identity() {
+        Ok(identity) => identity,
+        Err(err) => return Err(fail_launch_error(inner, &target, exec.as_mut(), err)),
+    };
+    let token = match exec.identity_token() {
+        Ok(Some(token)) if token.os_pid == identity.pid => token,
+        Ok(Some(_)) => {
+            let err = E::Conflict("runner identity token does not match pid".into());
+            return Err(fail_launch_error(inner, &target, exec.as_mut(), err));
+        }
+        Ok(None) => {
+            let err = E::Conflict("runner did not provide OS identity token".into());
+            return Err(fail_launch_error(inner, &target, exec.as_mut(), err));
+        }
+        Err(err) => return Err(fail_launch_error(inner, &target, exec.as_mut(), err)),
+    };
+    if let Err(err) = register(&identity) {
+        return Err(fail_launch_error(inner, &target, exec.as_mut(), err));
+    }
+    if let Err(err) = commit_exec(inner, &target, &token) {
+        return Err(fail_launch_error(inner, &target, exec.as_mut(), err));
+    }
+    Ok(PreparedExec {
+        exec,
+        identity,
+        driver,
+        exec_key,
+        target,
+    })
+}
+
+/// 激活已准备执行；失败同样立即回收并回滚执行记录。
+pub(super) fn activate_prepared(
+    inner: &Arc<KernelInner>,
+    prepared: PreparedExec,
+) -> Result<LaunchedExec> {
+    let PreparedExec {
+        mut exec,
+        identity,
+        driver,
+        exec_key,
+        target,
+    } = prepared;
+    let streams = match exec.activate() {
+        Ok(streams) => streams,
+        Err(err) => return Err(fail_launch_error(inner, &target, exec.as_mut(), err)),
+    };
     Ok(LaunchedExec {
         exec,
         streams,
@@ -136,6 +195,18 @@ pub(super) fn launch_with_driver(
         exec_key,
         target,
     })
+}
+
+/// 注入式启动入口：测试可注入 MockDriver 与 InMemoryRunner，序列与生产完全一致。
+pub(super) fn launch_with_driver(
+    inner: &Arc<KernelInner>,
+    runner: &dyn ExecutionRunner,
+    driver: Arc<dyn AgentDriver>,
+    args: LaunchArgs<'_>,
+    register: impl FnOnce(&ExecIdentity) -> Result<()>,
+) -> Result<LaunchedExec> {
+    let prepared = prepare_launch(inner, runner, driver, args, register)?;
+    activate_prepared(inner, prepared)
 }
 
 #[cfg(test)]
@@ -167,7 +238,7 @@ mod tests {
             cwd: Path::new("."),
             generation: 1,
             exec_seq: 1,
-            proc_token: Some("lbp_test".into()),
+            depth: 0,
             env: Vec::new(),
             workspace_id: "ws-exec-launch",
             db_path: Path::new("unused"),

@@ -4,9 +4,9 @@ use super::{
 };
 use crate::artifacts::{ArtifactError as E, Result};
 use std::{
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -20,17 +20,64 @@ struct RunnerStats {
     terminated: usize,
 }
 
+struct IoGate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl IoGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn release(&self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        *open = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_until_open(&self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        while !*open {
+            open = self.cv.wait(open).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct GateReader(Arc<IoGate>);
+
+impl Read for GateReader {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.wait_until_open();
+        Ok(0)
+    }
+}
+
 /// 最小内存 Runner 替身：记录 spawn/activate/terminate 计数与回收状态。
 pub(crate) struct InMemoryRunner {
     stats: Arc<Mutex<RunnerStats>>,
     next_pid: AtomicUsize,
+    block_io: bool,
 }
 
 impl InMemoryRunner {
     pub(crate) fn new() -> Self {
+        Self::with_io(false)
+    }
+
+    /// 阻塞 stdout/stderr 直至句柄被 `terminate_and_wait` 回收，供多线程监控测试确定性等待。
+    pub(crate) fn blocking() -> Self {
+        Self::with_io(true)
+    }
+
+    fn with_io(block_io: bool) -> Self {
         Self {
             stats: Arc::new(Mutex::new(RunnerStats::default())),
             next_pid: AtomicUsize::new(1000),
+            block_io,
         }
     }
 
@@ -70,6 +117,7 @@ impl ExecutionRunner for InMemoryRunner {
                 exit_code: None,
                 success: false,
             },
+            gate: self.block_io.then(IoGate::new),
         }))
     }
 }
@@ -80,6 +128,7 @@ struct InMemoryExec {
     activated: bool,
     terminated: bool,
     exit: ExitFacts,
+    gate: Option<Arc<IoGate>>,
 }
 
 impl RunningExec for InMemoryExec {
@@ -99,10 +148,20 @@ impl RunningExec for InMemoryExec {
             return Err(E::Conflict("process streams already activated".into()));
         }
         self.activated = true;
+        let (stdout, stderr): (Box<dyn Read + Send>, Box<dyn Read + Send>) = match &self.gate {
+            Some(gate) => (
+                Box::new(GateReader(Arc::clone(gate))),
+                Box::new(GateReader(Arc::clone(gate))),
+            ),
+            None => (
+                Box::new(Cursor::new(Vec::new())),
+                Box::new(Cursor::new(Vec::new())),
+            ),
+        };
         Ok(ExecStreams {
             stdin: Some(Box::new(MemoryWriter) as Box<dyn Write + Send>),
-            stdout: Box::new(Cursor::new(Vec::new())),
-            stderr: Box::new(Cursor::new(Vec::new())),
+            stdout,
+            stderr,
         })
     }
 
@@ -118,10 +177,21 @@ impl RunningExec for InMemoryExec {
             return Ok(self.exit.clone());
         }
         self.terminated = true;
+        if let Some(gate) = &self.gate {
+            gate.release();
+        }
         let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.active = stats.active.saturating_sub(1);
         stats.terminated += 1;
         Ok(self.exit.clone())
+    }
+}
+
+impl Drop for InMemoryExec {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.gate {
+            gate.release();
+        }
     }
 }
 

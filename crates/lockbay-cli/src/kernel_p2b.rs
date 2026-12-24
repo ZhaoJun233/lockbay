@@ -1,4 +1,6 @@
-use crate::client::{http_agent, http_agent_timeout, read_json_body, write_json};
+use crate::client::{
+    KERNEL_CLIENT_HEADER, http_agent, http_agent_timeout, read_json_body, write_json,
+};
 use clap::Args;
 use lockbay_core::ProcessId;
 use serde_json::{Value, json};
@@ -77,7 +79,7 @@ pub(crate) fn run_review(
     let raw = serde_json::to_vec(&body)?;
     let resp = http_agent_timeout(Duration::from_secs(60))
         .post(format!("{base}/api/kernel/processes/{proc_id}/review"))
-        .header("X-Lockbay-Client", "agent-kernel")
+        .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
         .header("Authorization", auth)
         .header("Content-Type", "application/json")
         .send(raw.as_slice())?;
@@ -117,7 +119,7 @@ pub(crate) fn run_verdict(
     let raw = serde_json::to_vec(&body)?;
     let resp = http_agent()
         .post(format!("{base}/api/kernel/processes/{proc_id}/verdict"))
-        .header("X-Lockbay-Client", "agent-kernel")
+        .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
         .header("Authorization", auth)
         .header("Content-Type", "application/json")
         .send(raw.as_slice())?;
@@ -134,7 +136,7 @@ pub(crate) fn run_merge(
     let raw = serde_json::to_vec(&json!({ "worker_process_id": worker_id.to_string() }))?;
     let resp = http_agent_timeout(Duration::from_secs(60))
         .post(format!("{base}/api/kernel/processes/{proc_id}/merge"))
-        .header("X-Lockbay-Client", "agent-kernel")
+        .header("X-Lockbay-Client", KERNEL_CLIENT_HEADER)
         .header("Authorization", auth)
         .header("Content-Type", "application/json")
         .send(raw.as_slice())?;

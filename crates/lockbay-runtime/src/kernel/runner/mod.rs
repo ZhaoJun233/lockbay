@@ -11,6 +11,7 @@ mod os_identity_linux;
 mod os_identity_win;
 mod os_runner;
 mod output_pipeline;
+pub(crate) mod process_tree;
 mod reconcile;
 mod reconcile_execs;
 mod reconcile_gate;
@@ -19,11 +20,6 @@ mod reconcile_orphans;
 mod reconcile_types;
 mod reconcile_worktree;
 mod spawn_env;
-mod spawn_platform;
-#[cfg(unix)]
-mod spawn_unix;
-#[cfg(windows)]
-mod spawn_win;
 
 pub use exec_records::{ExecIdentityKey, TrustedExecRecord, TrustedExecStore, TrustedExecTarget};
 pub use os_identity::{

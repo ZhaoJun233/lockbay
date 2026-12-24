@@ -8,6 +8,11 @@ use std::{
 };
 use ureq::{Agent, http::Uri};
 
+/// 桌面控制面身份头；仅用于 daemon.token 鉴权的桌面端点。
+pub(crate) const DESKTOP_CLIENT_HEADER: &str = "desktop-ui";
+/// 内核 RPC 身份头；仅用于 LOCKBAY_PROC_TOKEN 鉴权的内核端点。
+pub(crate) const KERNEL_CLIENT_HEADER: &str = "agent-kernel";
+
 pub(crate) fn origin(raw: &str) -> Result<String, Box<dyn Error>> {
     let uri = raw.parse::<Uri>()?;
     let authority = uri
@@ -80,7 +85,8 @@ fn in_process_context() -> bool {
         || ["LOCKBAY_CLIENT_HEADER", "HARNESS_CLIENT_HEADER"]
             .iter()
             .any(|key| {
-                env::var(key).is_ok_and(|value| value.trim().eq_ignore_ascii_case("agent-kernel"))
+                env::var(key)
+                    .is_ok_and(|value| value.trim().eq_ignore_ascii_case(KERNEL_CLIENT_HEADER))
             })
 }
 
@@ -138,6 +144,13 @@ pub(crate) fn write_json(payload: &serde_json::Value) -> Result<(), Box<dyn Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_headers_stay_disjoint() {
+        assert_eq!(DESKTOP_CLIENT_HEADER, "desktop-ui");
+        assert_eq!(KERNEL_CLIENT_HEADER, "agent-kernel");
+        assert_ne!(DESKTOP_CLIENT_HEADER, KERNEL_CLIENT_HEADER);
+    }
 
     #[test]
     fn only_accepts_direct_loopback_origins() -> Result<(), Box<dyn Error>> {

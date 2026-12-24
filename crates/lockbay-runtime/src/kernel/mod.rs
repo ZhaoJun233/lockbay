@@ -46,6 +46,7 @@ pub mod paths;
 mod permission;
 pub mod phase2_wire;
 pub mod phase2b_wire;
+pub mod policy;
 pub mod policy_gate;
 mod process_log;
 mod provider;
@@ -102,6 +103,11 @@ pub use phase2_wire::{
 pub use phase2b_wire::{
     GcReport, MergeWorkerRequest, MergeWorkerResponse, ReviewFindingDto, ReviewVerdictView,
     SpawnReviewRequest, SubmitVerdictRequest, VerdictView,
+};
+pub use policy::{
+    ApprovalResolution, ApprovalTicket, CommandClass, PolicyApproval, PolicyApprovalEvent,
+    PolicyApprovalNotify, PolicyDecision, PolicyDecisionKind, PolicyEngine, PolicyError,
+    PolicyRequest,
 };
 pub use policy_gate::{GateDecision, PolicyContext, PolicyGate, PolicyGateError};
 pub use process_log::{ProcessLogBinding, ProcessLogLimits, ProcessLogStore};

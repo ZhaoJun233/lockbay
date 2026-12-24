@@ -179,6 +179,7 @@ impl AgentOsKernel {
     /// 关闭单个工作区时停止所属活跃 Root 进程树、吊销令牌并回收对应 Transcript 通道。
     pub fn close_workspace(&self, workspace_id: &str) {
         self.invalidate_workspace_reconcile(workspace_id);
+        self.inner.policy_approvals.cancel_workspace(workspace_id);
         self.inner
             .children
             .kill_workspace_children(&self.inner.tokens, workspace_id);

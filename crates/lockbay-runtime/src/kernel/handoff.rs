@@ -231,3 +231,109 @@ pub(super) fn perform_handoff_locked(
     });
     Ok(Some(new_proc))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::{
+        exec_handle::RootState,
+        runner::in_memory::InMemoryRunner,
+        service::AgentOsKernel,
+        wire::{CreateGoalRequest, GoalMessageRequest},
+    };
+    use std::sync::Arc;
+
+    fn custom_cmd() -> String {
+        let exe = dunce::canonicalize(
+            std::env::current_exe().unwrap_or_else(|e| panic!("current exe: {e}")),
+        )
+        .unwrap_or_else(|e| panic!("canonicalize exe: {e}"));
+        format!("\"{}\"", exe.display())
+    }
+
+    #[test]
+    fn turn_limit_handoff_replaces_root_through_execution_runner() {
+        let temp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let repo = dunce::canonicalize(temp.path()).unwrap_or_else(|e| panic!("{e}"));
+        let data = repo.join("data");
+        std::fs::create_dir_all(&data).unwrap_or_else(|e| panic!("{e}"));
+        let ws = lockbay_core::WorkspaceId::for_resolved_root(
+            repo.to_str().unwrap_or_else(|| panic!("non-utf8 repo")),
+        )
+        .to_string();
+        let mut kernel = AgentOsKernel::new(data, 0, None);
+        kernel.inner.force_reconciled_for_test(&ws, 1);
+        let runner = Arc::new(InMemoryRunner::blocking());
+        Arc::get_mut(&mut kernel.inner)
+            .unwrap_or_else(|| panic!("kernel inner not unique"))
+            .runner = runner.clone();
+        let created = kernel
+            .create_goal(
+                &ws,
+                &repo,
+                crate::manual::Terminals::default(),
+                CreateGoalRequest {
+                    title: "handoff-runner".into(),
+                    prompt: "initial".into(),
+                    preset_id: "custom".into(),
+                    model_name: None,
+                    reasoning_effort: None,
+                    custom_cmd: Some(custom_cmd()),
+                    permission_mode: "auto".into(),
+                    isolation_mode: "shared_read_write".into(),
+                    reference_dirs: Vec::new(),
+                    usage_limits: None,
+                    max_turns: Some(1),
+                    context_threshold_pct: None,
+                    max_exec_ms: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("create goal failed: {e}"));
+        let goal_id: GoalId = created.goal_id.parse().unwrap_or_else(|e| panic!("{e}"));
+        let old_pid: ProcessId = created
+            .root_process_id
+            .as_deref()
+            .unwrap_or_else(|| panic!("missing root pid"))
+            .parse()
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(runner.spawned_count(), 1);
+        assert_eq!(runner.active_count(), 1);
+        assert_eq!(runner.terminated_count(), 0);
+
+        let updated = kernel
+            .send_goal_message(
+                &repo,
+                &goal_id,
+                GoalMessageRequest {
+                    content: "trigger handoff".into(),
+                },
+            )
+            .unwrap_or_else(|e| panic!("handoff send failed: {e}"));
+        assert_eq!(updated.generation, 2);
+        assert_eq!(runner.spawned_count(), 2, "handoff must spawn via runner");
+        assert_eq!(runner.terminated_count(), 1, "old root must be reclaimed");
+        assert_eq!(runner.active_count(), 1);
+        let arc = kernel
+            .inner
+            .roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&goal_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing successor root"));
+        {
+            let live = arc.lock().unwrap_or_else(|e| e.into_inner());
+            assert_ne!(live.process_id, old_pid);
+            assert_eq!(live.generation, 2);
+            assert_eq!(live.exec_seq, 1);
+            assert_eq!(live.state, RootState::Running);
+            assert_eq!(live.turns, 2);
+        }
+        {
+            let mut live = arc.lock().unwrap_or_else(|e| e.into_inner());
+            live.kill_tree();
+        }
+        assert_eq!(runner.terminated_count(), 2);
+        assert_eq!(runner.active_count(), 0);
+    }
+}

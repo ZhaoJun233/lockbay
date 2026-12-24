@@ -1,23 +1,21 @@
 use super::{
     child_monitor::{ChildMeta, ChildMonitorSpec, spawn_child_monitors},
     child_prep::{
-        ChildLaunchRequest, SpawnRollback, allocate_process_id, build_child_env, cleanup_worktree,
-        compose_prompt, ensure_skills_index, prepare_child_cwd, resolve_child_spec,
-        rollback_child_spawn, rollback_error,
+        ChildLaunchRequest, SpawnRollback, allocate_process_id, build_child_env, compose_prompt,
+        ensure_skills_index, prepare_child_cwd, resolve_child_spec, rollback_child_spawn,
+        rollback_error,
     },
     child_proc::{ExecClock, LiveChild},
     drivers::{AgentDriver, LaunchInput},
-    exec_launch::LaunchArgs,
-    exec_lifecycle::{
-        ExecRecordGuard, begin_exec, commit_exec, fail_and_rollback, rollback_failed_launch,
-    },
+    exec_launch::{LaunchArgs, PreparedExec, prepare_launch},
+    exec_lifecycle::{ExecRecordGuard, fail_and_rollback},
     fork::{MAX_CONCURRENT_CHILDREN_PER_GOAL, validate_fork_limits},
     input_queue::{InputQueue, StartupGate},
     provider,
     rpc_wire::KernelNotice,
-    runner::{ExecStreams, ExecutionRunner, RunningExec, SpawnSpec},
+    runner::{ExecStreams, ExecutionRunner, RunningExec},
     service::KernelInner,
-    token::{NewTokenClaims, ProcessClaims},
+    token::ProcessClaims,
     wire::ProcessView,
 };
 use crate::{
@@ -26,7 +24,7 @@ use crate::{
     tasks::{logs::db_path, map_board_err},
 };
 use lockbay_core::{CapMask, ExecKey, IsolationMode, ProcessId, ProcessKind, ProcessState};
-use lockbay_store::{NewProcess, ProcessExecState, ProcessStatePatch};
+use lockbay_store::{NewProcess, ProcessStatePatch};
 use std::{
     path::Path,
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -57,63 +55,15 @@ fn launch_child_registered(
     args: LaunchArgs<'_>,
     build_live: impl FnOnce(Box<dyn RunningExec>, ExecRecordGuard) -> LiveChild,
 ) -> Result<(Arc<Mutex<LiveChild>>, ExecStreams, ExecKey)> {
-    let LaunchArgs {
-        input,
-        goal_id,
-        process_id,
-        cwd,
-        generation,
-        exec_seq,
-        proc_token,
-        env,
-        workspace_id,
-        db_path,
-    } = args;
-    let target = super::exec_lifecycle::ExecTarget {
-        workspace_id: workspace_id.to_owned(),
-        db_path: db_path.to_path_buf(),
-        process_id: process_id.clone(),
-        generation,
-        exec_seq,
-    };
-    let plan = driver.plan(&input)?;
-    let mut spawn =
-        SpawnSpec::from_plan(&plan, cwd.to_path_buf(), proc_token, process_id.to_string());
-    spawn.env = env;
-    spawn.same_package_dir = provider::same_package_dir();
-    begin_exec(inner, &target)?;
-    let mut exec = match runner.spawn(spawn) {
-        Ok(exec) => exec,
-        Err(err) => {
-            return Err(
-                match rollback_failed_launch(inner, &target, ProcessExecState::Terminated) {
-                    Ok(()) => err,
-                    Err(cleanup) => {
-                        E::Conflict(format!("{err}; exec record rollback failed: {cleanup}"))
-                    }
-                },
-            );
-        }
-    };
-    let identity = match exec.identity() {
-        Ok(identity) => identity,
-        Err(err) => return Err(fail_and_rollback(inner, &target, exec.as_mut(), err)),
-    };
-    let token = match exec.identity_token() {
-        Ok(Some(token)) if token.os_pid == identity.pid => token,
-        Ok(Some(_)) => {
-            let err = E::Conflict("runner identity token does not match pid".into());
-            return Err(fail_and_rollback(inner, &target, exec.as_mut(), err));
-        }
-        Ok(None) => {
-            let err = E::Conflict("runner did not provide OS identity token".into());
-            return Err(fail_and_rollback(inner, &target, exec.as_mut(), err));
-        }
-        Err(err) => return Err(fail_and_rollback(inner, &target, exec.as_mut(), err)),
-    };
-    if let Err(err) = commit_exec(inner, &target, &token) {
-        return Err(fail_and_rollback(inner, &target, exec.as_mut(), err));
-    }
+    let process_id = args.process_id.clone();
+    let prepared = prepare_launch(inner, runner, driver, args, |_| Ok(()))?;
+    let PreparedExec {
+        exec,
+        identity,
+        exec_key,
+        target,
+        ..
+    } = prepared;
     tracing::debug!(
         pid = identity.pid,
         "child execution identity registered before activation"
@@ -128,16 +78,12 @@ fn launch_child_registered(
             Err(err) => {
                 let err = fail_and_rollback(inner, &target, child.handle.as_mut(), err);
                 drop(child);
-                inner.children.remove(process_id);
+                inner.children.remove(&process_id);
                 return Err(err);
             }
         }
     };
-    Ok((
-        live,
-        streams,
-        ExecKey::new(goal_id.clone(), process_id.clone(), generation, exec_seq),
-    ))
+    Ok((live, streams, exec_key))
 }
 
 #[rustfmt::skip]
@@ -173,10 +119,6 @@ pub(super) fn spawn_child_locked(
         let target = SpawnRollback { db: &db, ws_id: &claims.workspace_id, goal_id: &claims.goal_id, proc_id: &proc_id, wt: created_wt.as_ref() };
         rollback_error(err, rollback_child_spawn(inner, target))
     };
-    let token = inner.tokens.issue(NewTokenClaims {
-        workspace_id: claims.workspace_id.clone(), goal_id: claims.goal_id.clone(), process_id: proc_id.clone(),
-        kind: input.kind, cap_mask, depth: next_depth,
-    }).map_err(|err| rollback_error(E::Invalid(err.to_string()), cleanup_worktree(created_wt.as_ref())))?;
     inner.coord.register_process(&proc_id, &claims.goal_id);
     let mut board = crate::kernel::board_pool::checkout(&db).map_err(map_board_err)?;
     super::control_events::create_process(inner, &mut board, &claims.workspace_id, &NewProcess {
@@ -203,7 +145,7 @@ pub(super) fn spawn_child_locked(
             isolation: isolation_mode, session_id: None, extra_env: input.extra_env.clone(),
         },
         goal_id: &claims.goal_id, process_id: &proc_id, cwd: &cwd, generation: 1, exec_seq: 1,
-        proc_token: Some(token.expose().clone()), env,
+        depth: next_depth, env,
         workspace_id: &claims.workspace_id, db_path: &db,
     };
     let (live_arc, streams, exec_key) = launch_child_registered(inner, inner.runner.as_ref(), Arc::clone(&driver), launch_args, |exec, record| LiveChild {
@@ -251,7 +193,8 @@ mod tests {
         drivers::{AgentDriver, LaunchInput},
         runner::{
             ExecIdentity, ExecStreams, ExecutionRunner, ExitFacts, OsIdentityToken,
-            PlatformFingerprint, RunningExec, SpawnSpec, in_memory::MockDriver,
+            PlatformFingerprint, RunningExec, SpawnSpec,
+            in_memory::{InMemoryRunner, MockDriver},
         },
         service::{AgentOsKernel, KernelInner},
     };
@@ -403,7 +346,7 @@ mod tests {
             cwd: Path::new("."),
             generation: 1,
             exec_seq: 1,
-            proc_token: Some("lbp_test".into()),
+            depth: 1,
             env: Vec::new(),
             workspace_id: "ws-0123456789ab",
             db_path: &db,
@@ -601,6 +544,8 @@ mod tests {
             kind: ProcessKind::Root,
             cap_mask: CapMask::for_kind(ProcessKind::Root),
             depth: 0,
+            generation: 1,
+            exec_seq: 1,
             issued_at: chrono::Utc::now(),
         };
         let result = spawn_child_locked(
@@ -656,6 +601,178 @@ mod tests {
         assert!(!branch_status.success(), "worktree branch must be cleaned");
         let child_id: ProcessId = child_pid.parse().map_err(|_| "invalid child pid")?;
         assert!(kernel.inner.children.get(&child_id).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_probe_and_reviewer_spawn_and_reclaim_through_execution_runner()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::kernel::{
+            phase2_wire::{ForkWorkerRequest, SpawnProbeRequest},
+            phase2b_wire::SpawnReviewRequest,
+        };
+        use lockbay_store::{Blackboard, NewGoal, NewProcess, ProcessStatePatch};
+
+        let temp = tempdir()?;
+        let root = dunce::canonicalize(temp.path())?;
+        let data = root.join("data");
+        std::fs::create_dir_all(&data)?;
+        let git = |args: &[&str]| -> std::result::Result<(), Box<dyn std::error::Error>> {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()?;
+            if !out.status.success() {
+                return Err(
+                    format!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into(),
+                );
+            }
+            Ok(())
+        };
+        git(&["init", "-b", "main"])?;
+        git(&["config", "user.name", "Test"])?;
+        git(&["config", "user.email", "t@local"])?;
+        git(&["commit", "--allow-empty", "-m", "base"])?;
+        let db = root.join(".harness/blackboard.db");
+        let ws = lockbay_core::WorkspaceId::for_resolved_root(&root.to_string_lossy()).to_string();
+        let gid: GoalId = "goal-childrun1".parse()?;
+        let parent_id: ProcessId = "proc-parentrun1".parse()?;
+        {
+            let mut board = Blackboard::new(&db)?;
+            board.create_goal(&NewGoal {
+                goal_id: gid.clone(),
+                workspace_id: ws.clone(),
+                title: "T".into(),
+                prompt: "P".into(),
+                permission_mode: PermissionMode::Auto,
+                isolation_mode: IsolationMode::Worktree,
+                model_name: None,
+                reasoning_effort: None,
+                reference_dirs: vec![],
+                usage_limits: lockbay_store::usage::Limits::default(),
+            })?;
+            board.create_process(&NewProcess {
+                process_id: parent_id.clone(),
+                goal_id: gid.clone(),
+                parent_id: None,
+                kind: ProcessKind::Root,
+                isolation_mode: IsolationMode::Worktree,
+                context_mode: lockbay_core::ContextMode::Persistent,
+                cap_mask: CapMask::for_kind(ProcessKind::Root),
+                depth: 0,
+                generation: 1,
+                preset_id: "custom".into(),
+                model_name: None,
+                reasoning_effort: None,
+                worktree_path: None,
+            })?;
+            board.update_process_state(
+                &parent_id,
+                &ProcessStatePatch {
+                    next_state: ProcessState::Running,
+                    worktree_path: None,
+                    snapshot_commit: None,
+                    exit_summary: None,
+                },
+            )?;
+        }
+        let mut kernel = AgentOsKernel::new(data, 0, None);
+        kernel.inner.force_reconciled_for_test(&ws, 1);
+        let runner = Arc::new(InMemoryRunner::blocking());
+        Arc::get_mut(&mut kernel.inner)
+            .ok_or("kernel inner not unique")?
+            .runner = runner.clone();
+        let exe = dunce::canonicalize(std::env::current_exe()?)?;
+        let _env = TrustedScriptEnv::set(&exe);
+        let custom_cmd = format!("\"{}\"", exe.to_string_lossy().replace('\\', "/"));
+        let claims = ProcessClaims {
+            workspace_id: ws.clone(),
+            goal_id: gid.clone(),
+            process_id: parent_id.clone(),
+            kind: ProcessKind::Root,
+            cap_mask: CapMask::for_kind(ProcessKind::Root),
+            depth: 0,
+            generation: 1,
+            exec_seq: 1,
+            issued_at: chrono::Utc::now(),
+        };
+
+        let worker = kernel.fork_worker(
+            &claims,
+            &root,
+            Terminals::default(),
+            ForkWorkerRequest {
+                prompt: "work".into(),
+                preset_id: Some("custom".into()),
+                model_name: None,
+                reasoning_effort: None,
+                custom_cmd: Some(custom_cmd.clone()),
+                summary_context: None,
+                max_exec_ms: None,
+            },
+        )?;
+        assert_eq!(worker.kind, "worker");
+        assert_eq!(runner.spawned_count(), 1);
+        assert_eq!(runner.active_count(), 1);
+        reclaim_child(&kernel, &runner, &worker.process_id.parse()?, 1)?;
+
+        let probe = kernel.spawn_probe(
+            &claims,
+            &root,
+            Terminals::default(),
+            SpawnProbeRequest {
+                prompt: "probe".into(),
+                preset_id: Some("custom".into()),
+                model_name: None,
+                reasoning_effort: None,
+                custom_cmd: Some(custom_cmd.clone()),
+                summary_context: None,
+                max_exec_ms: None,
+            },
+        )?;
+        assert_eq!(probe.kind, "probe");
+        assert_eq!(runner.spawned_count(), 2);
+        assert_eq!(runner.active_count(), 1);
+        reclaim_child(&kernel, &runner, &probe.process_id.parse()?, 2)?;
+
+        let reviewer = kernel.spawn_review(
+            &claims,
+            &root,
+            Terminals::default(),
+            SpawnReviewRequest {
+                target_process_id: None,
+                verify_cmd: None,
+                preset_id: Some("custom".into()),
+                model_name: None,
+                reasoning_effort: None,
+                custom_cmd: Some(custom_cmd),
+            },
+        )?;
+        assert_eq!(reviewer.kind, "reviewer");
+        assert_eq!(runner.spawned_count(), 3);
+        assert_eq!(runner.active_count(), 1);
+        reclaim_child(&kernel, &runner, &reviewer.process_id.parse()?, 3)?;
+        assert_eq!(runner.active_count(), 0);
+        Ok(())
+    }
+
+    fn reclaim_child(
+        kernel: &AgentOsKernel,
+        runner: &InMemoryRunner,
+        pid: &ProcessId,
+        expected_terminated: usize,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let arc = kernel
+            .inner
+            .children
+            .remove(pid)
+            .ok_or("child missing from registry")?;
+        {
+            let mut live = arc.lock().unwrap_or_else(|e| e.into_inner());
+            live.kill_tree();
+        }
+        assert_eq!(runner.terminated_count(), expected_terminated);
+        assert_eq!(runner.active_count(), 0);
         Ok(())
     }
 }

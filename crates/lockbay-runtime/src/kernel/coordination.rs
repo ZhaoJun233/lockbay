@@ -65,6 +65,16 @@ impl GoalCoordinator {
             .is_none_or(|(gid, epoch)| gid == goal_id && *epoch == current)
     }
 
+    /// 严格登记检查：仅在当前 epoch 下存在该进程登记时返回 true。
+    pub(super) fn is_registered(&self, proc_id: &ProcessId, goal_id: &GoalId) -> bool {
+        let current = self.current_epoch(goal_id);
+        self.process_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(proc_id)
+            .is_some_and(|(gid, epoch)| gid == goal_id && *epoch == current)
+    }
+
     pub(super) fn forget_process(&self, proc_id: &ProcessId) {
         self.process_epochs
             .lock()

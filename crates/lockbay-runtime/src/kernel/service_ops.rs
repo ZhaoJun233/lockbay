@@ -113,6 +113,7 @@ impl AgentOsKernel {
     }
 
     pub fn shutdown(&self) {
+        self.inner.policy_approvals.cancel_all();
         self.inner.children.kill_all(&self.inner.tokens);
         let drained: Vec<_> = self
             .inner
