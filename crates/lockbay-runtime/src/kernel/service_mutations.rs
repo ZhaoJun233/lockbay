@@ -12,17 +12,23 @@ use crate::{
 };
 use lockbay_core::{GoalId, ProcessState};
 use lockbay_store::WorktreeRecordState;
-
 use serde_json::json;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
 
-#[rustfmt::skip]
+mod workspace;
+
 impl AgentOsKernel {
     fn root_arc(&self, goal_id: &GoalId) -> Result<Arc<Mutex<LiveRoot>>> {
-        self.inner.roots.lock().unwrap_or_else(|e| e.into_inner()).get(goal_id).cloned().ok_or_else(|| E::Conflict(format!("No active Root process for goal {goal_id}")))
+        self.inner
+            .roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(goal_id)
+            .cloned()
+            .ok_or_else(|| E::Conflict(format!("No active Root process for goal {goal_id}")))
     }
 
     pub fn send_goal_message(
@@ -31,7 +37,9 @@ impl AgentOsKernel {
         goal_id: &GoalId,
         req: GoalMessageRequest,
     ) -> Result<GoalView> {
-        if self.inner.is_shutting_down() { return Err(E::Conflict("Daemon is shutting down".into())); }
+        if self.inner.is_shutting_down() {
+            return Err(E::Conflict("Daemon is shutting down".into()));
+        }
         let content = req.content.trim();
         if content.is_empty() {
             return Err(E::Invalid("message content must be non-empty".into()));
@@ -101,11 +109,7 @@ impl AgentOsKernel {
             .get_goal(goal_id)
             .map_err(map_board_err)?
             .ok_or_else(|| E::Missing(format!("Goal not found: {goal_id}")))?;
-        super::session_meta::goal_view_with_meta(
-            &board,
-            updated,
-            Some(proc_id.to_string()),
-        )
+        super::session_meta::goal_view_with_meta(&board, updated, Some(proc_id.to_string()))
     }
 
     pub fn cancel_goal(&self, repo_root: &Path, goal_id: &GoalId) -> Result<GoalView> {
@@ -149,15 +153,32 @@ impl AgentOsKernel {
 
         let mut board = self.inner.boards.checkout(&db).map_err(map_board_err)?;
         let mut ws = String::new();
-        if let Some(proc_id)=&killed_pid {
-        let goal=board.get_goal(goal_id).map_err(map_board_err)?.ok_or_else(||E::Missing(goal_id.to_string()))?;
-        ws = goal.workspace_id.clone();
-        super::handoff::reap_in_db(&self.inner,&mut board,&ws,proc_id,(ProcessState::Cancelled,"Cancelled by user".into()))?;
+        if let Some(proc_id) = &killed_pid {
+            let goal = board
+                .get_goal(goal_id)
+                .map_err(map_board_err)?
+                .ok_or_else(|| E::Missing(goal_id.to_string()))?;
+            ws = goal.workspace_id.clone();
+            super::handoff::reap_in_db(
+                &self.inner,
+                &mut board,
+                &ws,
+                proc_id,
+                (ProcessState::Cancelled, "Cancelled by user".into()),
+            )?;
         }
-        let updated = super::control_events::cancel_goal_with_session_meta(&self.inner, &mut board, goal_id)?;
-        if ws.is_empty() { ws = updated.workspace_id.clone(); }
+        let updated =
+            super::control_events::cancel_goal_with_session_meta(&self.inner, &mut board, goal_id)?;
+        if ws.is_empty() {
+            ws = updated.workspace_id.clone();
+        }
         drop(board);
-        archive_goal_worktrees(repo_root, goal_id, WorktreeRecordState::CancelledRetained, "cancelled_by_user")?;
+        archive_goal_worktrees(
+            repo_root,
+            goal_id,
+            WorktreeRecordState::CancelledRetained,
+            "cancelled_by_user",
+        )?;
         self.inner.budgets.clear_goal(goal_id);
         self.inner.prune_transcript_if_idle(goal_id);
         if let Some(pid) = killed_pid {
@@ -174,58 +195,6 @@ impl AgentOsKernel {
             payload: view.clone(),
         });
         Ok(view)
-    }
-
-    /// 关闭单个工作区时停止所属活跃 Root 进程树、吊销令牌并回收对应 Transcript 通道。
-    pub fn close_workspace(&self, workspace_id: &str) {
-        self.invalidate_workspace_reconcile(workspace_id);
-        self.inner.policy_approvals.cancel_workspace(workspace_id);
-        self.inner
-            .children
-            .kill_workspace_children(&self.inner.tokens, workspace_id);
-        let snapshot: Vec<(GoalId, Arc<Mutex<LiveRoot>>)> = {
-            let roots = self.inner.roots.lock().unwrap_or_else(|e| e.into_inner());
-            roots
-                .iter()
-                .map(|(gid, arc)| (gid.clone(), Arc::clone(arc)))
-                .collect()
-        };
-        let mut victims = Vec::new();
-        for (gid, arc) in snapshot {
-            let matches = arc
-                .lock()
-                .ok()
-                .is_some_and(|live| live.config.workspace_id == workspace_id);
-            if !matches {
-                continue;
-            }
-            let removed = {
-                let mut roots = self.inner.roots.lock().unwrap_or_else(|e| e.into_inner());
-                match roots.get(&gid) {
-                    Some(cur) if Arc::ptr_eq(cur, &arc) => roots.remove(&gid),
-                    _ => None,
-                }
-            };
-            if let Some(removed_arc) = removed {
-                victims.push((gid, removed_arc));
-            }
-        }
-        self.inner.boards.evict(workspace_id);
-        let mut tx_guard = self
-            .inner
-            .transcripts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for (gid, arc) in victims {
-            tx_guard.remove(&gid);
-            if let Ok(mut live) = arc.lock() {
-                self.inner.tokens.revoke_process(&live.process_id);
-                live.kill_tree();
-                live.config
-                    .terminals
-                    .mark_process_channel_ended(live.process_id.as_safe_id());
-            }
-        }
     }
 }
 

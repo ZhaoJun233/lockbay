@@ -3,6 +3,7 @@ mod budgets;
 mod contracts;
 mod gates;
 mod parity;
+mod production;
 mod shell;
 
 use std::{env, error::Error, path::Path, process::ExitCode};

@@ -1,3 +1,5 @@
+mod syntax;
+
 use crate::Result;
 use cargo_metadata::{DependencyKind, MetadataCommand};
 use regex::Regex;
@@ -5,7 +7,17 @@ use serde_json::Value;
 use std::{collections::BTreeSet, fs, path::Path};
 use walkdir::WalkDir;
 
-const ALLOWED_RUST_FILES: &[&str] = &["lib.rs", "main.rs", "daemon_bootstrap.rs"];
+const ALLOWED_RUST_FILES: &[&str] = &[
+    "lib.rs",
+    "main.rs",
+    "daemon_bootstrap.rs",
+    "ownership.rs",
+    "http_codec.rs",
+    "shutdown_receipt.rs",
+    "shell_state.rs",
+    "sidecar.rs",
+    "tray.rs",
+];
 const ALLOWED_DEPS: &[&str] = &[
     "tauri",
     "tauri-plugin-shell",
@@ -156,43 +168,23 @@ fn check_tauri_conf(tauri_dir: &Path) -> Result {
 }
 
 fn check_rust_source(name: &str, raw: &str) -> Result {
-    // 仅允许 daemon_bootstrap.rs 执行读取令牌与本地端口探活两处最小 IO。
-    let content = if name == "daemon_bootstrap.rs" {
-        let exempt = Regex::new(r"\bstd::(?:fs::read_to_string|net::TcpStream)\b")?;
-        exempt.replace_all(raw, "bootstrap_io").into_owned()
-    } else {
-        raw.to_owned()
-    };
-    if content.lines().count() > MAX_LINES {
+    if raw.lines().count() > MAX_LINES {
         return Err(format!("src-tauri/{name}: exceeds {MAX_LINES} lines").into());
     }
-    if name == "lib.rs"
-        && (content.contains("debug_assertions") || !content.contains("tauri::is_dev()"))
-    {
+    syntax::check(name, raw).map_err(|error| format!("src-tauri/{name}:{error}"))?;
+    if name == "lib.rs" && (raw.contains("debug_assertions") || !raw.contains("tauri::is_dev()")) {
         return Err(
             "src-tauri/src/lib.rs: must use tauri::is_dev() instead of debug_assertions".into(),
         );
     }
-    let proc_id = Regex::new(r"\bstd\s*::\s*process\s*::\s*id\s*\(\s*\)")?;
-    let sanitized = proc_id.replace_all(&content, "allowed_pid");
-    let any_std_proc = Regex::new(r"\bstd\s*::\s*process\b")?;
-    if any_std_proc.is_match(&sanitized) {
-        return Err(format!(
-            "src-tauri/{name}: disallowed std::process usage (only std::process::id() is allowed)"
-        )
-        .into());
-    }
     let forbidden = [
         r"#\[\s*(?:tauri\s*::\s*)?command\b",
         r"\b(?:invoke_handler|generate_handler)\b",
-        r"\b(?:std|tokio)\s*::\s*(?:fs|net)\b",
-        r"\btokio\s*::\s*process\b",
-        r"\buse\s+(?:::\s*)?(?:std|tokio)\s*::\s*\{[^}]*\b(?:fs|net|process)\b",
         r"\b(?:rusqlite|sqlx|portable_pty|reqwest|axum|tonic|warp|ptyprocess)\b",
         r"(?is)\bSELECT\s+.+?\s+FROM\b",
     ];
     for pat in forbidden {
-        if Regex::new(pat)?.is_match(&content) {
+        if Regex::new(pat)?.is_match(raw) {
             return Err(
                 format!("src-tauri/{name}: matches forbidden thin-shell pattern `{pat}`").into(),
             );
@@ -207,22 +199,7 @@ pub(super) fn check(root: &Path) -> Result {
     check_cargo_deps(&tauri_dir)?;
     check_capabilities(&tauri_dir)?;
     check_tauri_conf(&tauri_dir)?;
-    let src_dir = tauri_dir.join("src");
-    for entry in WalkDir::new(&src_dir) {
-        let entry = entry?;
-        if !entry.file_type().is_file() || entry.path().extension().is_none_or(|e| e != "rs") {
-            continue;
-        }
-        let rel = entry
-            .path()
-            .strip_prefix(&src_dir)?
-            .to_string_lossy()
-            .replace('\\', "/");
-        if !ALLOWED_RUST_FILES.contains(&rel.as_str()) {
-            return Err(format!("src-tauri/src: disallowed Rust file `{rel}`").into());
-        }
-        check_rust_source(&rel, &fs::read_to_string(entry.path())?)?;
-    }
+    check_sources(&tauri_dir.join("src"))?;
     let build_rs = tauri_dir.join("build.rs");
     if build_rs.is_file() {
         check_rust_source("build.rs", &fs::read_to_string(&build_rs)?)?;
@@ -230,71 +207,20 @@ pub(super) fn check(root: &Path) -> Result {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn enforces_thin_shell_patterns_and_bootstrap_exemption() {
-        assert!(
-            check_rust_source(
-                "lib.rs",
-                "fn f() { let _ = (tauri::is_dev(), std::process::id()); }"
-            )
-            .is_ok()
-        );
-        assert!(check_rust_source("lib.rs", "fn f() { let _ = cfg!(debug_assertions); }").is_err());
-        assert!(
-            check_rust_source(
-                "lib.rs",
-                "fn f() { let _ = std::process::Command::new(\"x\"); }"
-            )
-            .is_err()
-        );
-        assert!(
-            check_rust_source(
-                "lib.rs",
-                "fn f() { let _ = std::fs::read_to_string(\"x\"); }"
-            )
-            .is_err()
-        );
-        assert!(check_rust_source("daemon_bootstrap.rs", "fn f() { let _ = std::fs::read_to_string(\"x\"); let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }").is_ok());
-        assert!(
-            check_rust_source(
-                "daemon_bootstrap.rs",
-                "fn f() { let _ = std::fs::write(\"x\", \"y\"); }"
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn allows_single_instance_plugin_and_rejects_any_other_dependency() {
-        assert!(allowed_dep(
-            "tauri-plugin-single-instance",
-            DependencyKind::Normal
-        ));
-        assert!(allowed_dep("tauri", DependencyKind::Normal));
-        assert!(allowed_dep("tauri-plugin-shell", DependencyKind::Normal));
-        for rejected in [
-            "tauri-plugin-store",
-            "tauri-plugin-deep-link",
-            "reqwest",
-            "serde",
-            "serde_json",
-            "tokio",
-            "windows-sys",
-            "tokio-tungstenite",
-            "single-instance",
-            "zbus",
-        ] {
-            assert!(
-                !allowed_dep(rejected, DependencyKind::Normal),
-                "unexpected allowed dependency `{rejected}`"
-            );
+fn check_sources(src_dir: &Path) -> Result {
+    for entry in WalkDir::new(src_dir) {
+        let entry = entry?;
+        if !entry.file_type().is_file() || entry.path().extension().is_none_or(|e| e != "rs") {
+            continue;
         }
-        assert!(allowed_dep("tauri-build", DependencyKind::Build));
-        assert!(!allowed_dep("reqwest", DependencyKind::Build));
-        assert!(!allowed_dep("tauri", DependencyKind::Build));
+        let rel = entry.path().strip_prefix(src_dir)?.to_string_lossy();
+        if !ALLOWED_RUST_FILES.contains(&rel.as_ref()) {
+            return Err(format!("src-tauri/src: disallowed Rust file `{rel}`").into());
+        }
+        check_rust_source(&rel, &fs::read_to_string(entry.path())?)?;
     }
+    Ok(())
 }
+
+#[cfg(test)]
+mod tests;

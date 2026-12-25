@@ -53,7 +53,6 @@ pub(super) fn allocate_root_id() -> Result<ProcessId> {
         .map_err(|_| E::Invalid("failed to allocate process_id".into()))
 }
 
-#[rustfmt::skip]
 pub(super) fn spawn_root(
     inner: &Arc<KernelInner>,
     cfg: RootConfig,
@@ -61,13 +60,17 @@ pub(super) fn spawn_root(
     initial_input: &str,
     preserved_worktree: Option<&Path>,
 ) -> Result<(Arc<Mutex<LiveRoot>>, ProcessView)> {
-    if inner.is_shutting_down() { return Err(E::Conflict("Daemon is shutting down".into())); }
+    if inner.is_shutting_down() {
+        return Err(E::Conflict("Daemon is shutting down".into()));
+    }
     inner.ensure_reconciled(&cfg.workspace_id)?;
     let _spawn_guard = inner
         .spawning
         .reserve_root(proc_id.clone(), cfg.goal_id.clone())?;
     authorize_root_cfg(&cfg)?;
-    let reservation = (cfg.isolation_mode == IsolationMode::Worktree).then(|| inner.lock_worktree_arbiter()).transpose()?;
+    let reservation = (cfg.isolation_mode == IsolationMode::Worktree)
+        .then(|| inner.lock_worktree_arbiter())
+        .transpose()?;
     let (cwd, worktree_path, created_wt) =
         if let Some(existing) = preserved_worktree.filter(|p| p.is_dir()) {
             (
@@ -83,7 +86,9 @@ pub(super) fn spawn_root(
             .and_then(|oid| oid.ok_or_else(|| E::Conflict("root worktree HEAD missing".into())))
             .map_err(|err| rollback_error(err, cleanup_worktree(created_wt.as_ref())))?;
         Some(head)
-    } else { None };
+    } else {
+        None
+    };
     let mut board = match crate::kernel::board_pool::checkout(&cfg.db_path) {
         Ok(board) => board,
         Err(err) => {
@@ -114,10 +119,7 @@ pub(super) fn spawn_root(
         },
     ) {
         drop(board);
-        return Err(rollback_error(
-            err,
-            cleanup_worktree(created_wt.as_ref()),
-        ));
+        return Err(rollback_error(err, cleanup_worktree(created_wt.as_ref())));
     }
     let running = match super::control_events::update_process_state(
         inner,
@@ -138,8 +140,13 @@ pub(super) fn spawn_root(
         && let Err(err) = record_root_worktree(&board, &cfg, &proc_id, generation, &base)
     {
         drop(board);
-        let rollback =
-            rollback_failed_spawn(inner, &cfg, &proc_id, created_wt.as_ref(), "worktree record");
+        let rollback = rollback_failed_spawn(
+            inner,
+            &cfg,
+            &proc_id,
+            created_wt.as_ref(),
+            "worktree record",
+        );
         return Err(rollback_error(err, rollback));
     }
     drop(board);
@@ -153,13 +160,8 @@ pub(super) fn spawn_root(
         return Err(rollback_error(err, rollback));
     }
     if let Err(err) = cfg.terminals.open_process_channel(proc_id.as_safe_id()) {
-        let rollback = rollback_failed_spawn(
-            inner,
-            &cfg,
-            &proc_id,
-            created_wt.as_ref(),
-            &err.to_string(),
-        );
+        let rollback =
+            rollback_failed_spawn(inner, &cfg, &proc_id, created_wt.as_ref(), &err.to_string());
         return Err(rollback_error(err, rollback));
     }
     let exec_seq = 1u64;
@@ -174,13 +176,8 @@ pub(super) fn spawn_root(
     }) {
         Ok(started) => started,
         Err(err) => {
-            let rollback = rollback_failed_spawn(
-                inner,
-                &cfg,
-                &proc_id,
-                created_wt.as_ref(),
-                &err.to_string(),
-            );
+            let rollback =
+                rollback_failed_spawn(inner, &cfg, &proc_id, created_wt.as_ref(), &err.to_string());
             return Err(rollback_error(err, rollback));
         }
     };

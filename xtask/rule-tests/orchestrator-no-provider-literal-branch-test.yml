@@ -1,0 +1,43 @@
+id: orchestrator-no-provider-literal-branch
+valid:
+  - 'fn check() { id.eq("claude-code"); id.eq_ignore_ascii_case("other"); }'
+  - 'fn check() { id.eq(lookup("claude")); eq("codex"); id.starts_with("gemini"); }'
+  - '#[cfg(test)] fn sample() { id.eq("claude"); id.eq_ignore_ascii_case("codex"); }'
+  - 'fn launch() { AgentDriver::plan(input); ExecutionRunner::spawn(spec); }'
+  - 'fn make() { SomeType::new("claude"); driver_for("codex"); }'
+  - 'const PROVIDERS: &[&str] = &["claude", "codex", "gemini", "shell", "custom"];'
+  - 'fn log() { tracing::info!(provider = "gemini"); bail!("could not launch claude"); }'
+  - 'fn label() { match state { Ready => "shell", _ => "custom" }; }'
+  - 'fn log() { match state { Ready if enabled("claude") => log("codex"), _ => {} } }'
+  - 'fn check() { if preset == "claude-code" || state != "idle" {} }'
+  - 'fn check() { if name == description("claude") {} if let Some(v) = lookup("shell") {} }'
+  - 'fn check() { matches!("shell", DEFAULT_ID); matches!(lookup("gemini"), Some(_)); }'
+  - 'fn check() { matches!(state, Active if enabled("custom")); assert_eq!(id, "claude"); }'
+  - '#[cfg(test)] mod fixtures { fn sample() { if preset == "claude" {} } }'
+  - '#[test] fn sample() { assert!(matches!(id, "codex")); }'
+  - 'mod fixtures { #![cfg(test)] fn choose() { if id != "shell" {} } }'
+invalid:
+  - 'fn choose() { if id.eq("claude") {} }'
+  - 'fn choose() { if ctx.preset.as_str().eq_ignore_ascii_case("codex") {} }'
+  - 'fn choose() { id.eq(&"gemini"); }'
+  - 'fn choose() { id.eq_ignore_ascii_case(r#"claude"#); }'
+  - 'fn choose() { if "gemini".eq(id) {} }'
+  - 'fn choose() { ensure!(matches!(id, "claude")); }'
+  - 'fn choose() { matches!(value, Some(id) if id == "shell"); }'
+  - 'fn choose() { match preset { "claude" => a(), "codex" => b(), _ => c() } }'
+  - 'fn choose() { match preset.as_str() { "other" | "shell" => a(), _ => b() } }'
+  - 'fn choose() { match preset { Some("custom") if ready() => a(), _ => b() } }'
+  - 'fn choose() { if preset == "gemini" { launch(); } }'
+  - 'fn choose() { if ctx.preset_id.as_str() != "codex" { skip(); } }'
+  - 'fn choose() { if "claude" == id || busy() {} }'
+  - 'fn choose() { let selected = "shell" != id; }'
+  - 'fn choose() { if let Some("gemini") = preset {} }'
+  - 'fn choose() { matches!(id, "shell" | "custom"); }'
+  - 'fn choose() { matches!(id.as_str(), "gemini"); }'
+  - 'fn choose() { std::matches!(id, "other" | "codex" if ready()); }'
+  - 'fn choose() { matches!(preset, Some("claude")); }'
+  - 'fn choose() { if preset == r#"custom"# {} }'
+  - |
+    #[cfg(test)]
+    mod tests {}
+    fn production() { if preset == "codex" {} }

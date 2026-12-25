@@ -1,5 +1,7 @@
 id: retired-control-plane
 language: Rust
+# Migration tests deliberately exercise removed routes, flags and client identifiers.
+ignores: ['**/crates/lockbay-daemon/tests/**']
 severity: error
 message: Use authenticated Lockbay routes and a single health fingerprint.
 rule:
@@ -15,6 +17,7 @@ rule:
 ---
 id: retired-dev-option
 language: Python
+ignores: ['**/tests/loopback/**']
 severity: error
 message: Development requires the same daemon authentication as desktop.
 rule:
@@ -26,6 +29,7 @@ rule:
 ---
 id: retired-client
 language: TypeScript
+ignores: ['**/frontend/tests/**/*.test.ts']
 severity: error
 message: Use Lockbay identifiers, desktop events and fingerprint.
 rule:
@@ -38,6 +42,7 @@ rule:
 ---
 id: retired-view
 language: Tsx
+ignores: ['**/frontend/tests/**/*.test.tsx']
 severity: error
 message: Use Lockbay identifiers and UI copy.
 rule:

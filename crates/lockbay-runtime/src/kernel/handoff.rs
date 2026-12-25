@@ -81,14 +81,15 @@ pub(super) fn preserve_worktree_path(
     Ok(Some(path))
 }
 
-#[rustfmt::skip]
 pub(super) fn perform_handoff_locked(
     inner: &Arc<KernelInner>,
     goal_id: &GoalId,
     expected_proc: &ProcessId,
     reason: &str,
 ) -> Result<Option<ProcessView>> {
-    if inner.is_shutting_down() { return Err(E::Conflict("Daemon is shutting down".into())); }
+    if inner.is_shutting_down() {
+        return Err(E::Conflict("Daemon is shutting down".into()));
+    }
     let existing = inner
         .roots
         .lock()
@@ -224,7 +225,8 @@ pub(super) fn perform_handoff_locked(
         );
     }
     let new_root_pid = Some(new_proc.process_id.clone());
-    let view = super::session_meta::goal_view_with_meta_db(&cfg.db_path, updated_goal, new_root_pid)?;
+    let view =
+        super::session_meta::goal_view_with_meta_db(&cfg.db_path, updated_goal, new_root_pid)?;
     inner.emit(KernelNotice::GoalUpdated {
         workspace_id: cfg.workspace_id,
         payload: view,

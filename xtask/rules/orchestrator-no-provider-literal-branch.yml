@@ -1,0 +1,83 @@
+id: orchestrator-no-provider-literal-branch
+language: rust
+severity: error
+message: Delegate provider-specific decisions to AgentDriver.
+# Keep the current launch and lifecycle modules covered during the move to orchestrator/.
+files:
+  - '**/crates/lockbay-daemon/src/goals.rs'
+  - '**/crates/lockbay-runtime/src/kernel/orchestrator/**/*.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{orchestrator,child_*,exec_*,root_*,exit_merge*}.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{coordination,fork,handoff,model,permission,resume,reviewer,spawning,token}.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{ask_deliver,input_queue,input_queue_gate,intervention,intervention_cancel,ipc}.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{finalize,monitor_io,reap,reconcile_api,session_meta,shutdown,stdio_pump}.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{kernel_inner,service,service_mutations,service_ops}.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{child_monitor,child_spawn,exec_lifecycle,resume,root_monitor,service,service_mutations,shutdown}/**/*.rs'
+ignores:
+  - '**/kernel/**/{drivers,runner,provider,policy,worktrees,worktree_arbiter,worktree_archive,manual,tasks,pty,tests}/**'
+  - '**/kernel/**/{git_exec,gc_worktree,review_bundle,verify_cmd,provider_version,provider_probe}*.rs'
+  - '**/kernel/**/{tests,*_tests}.rs'
+utils:
+  equality-method:
+    kind: field_expression
+    has: {field: field, regex: '^(r#)?(eq|eq_ignore_ascii_case)$'}
+    inside: {kind: call_expression, field: function}
+  # Rust represents macro arguments as token trees, including nested matches! calls.
+  matches-args:
+    kind: token_tree
+    any:
+      - inside:
+          kind: macro_invocation
+          has: {field: macro, regex: '(^|::\s*)matches$'}
+      - follows:
+          regex: '^!$'
+          follows: {regex: '^matches$'}
+  matches-pattern:
+    inside: {matches: matches-args}
+    follows:
+      regex: '^,$'
+      stopBy: {regex: '^if$'}
+rule:
+  all:
+    - any:
+        - kind: string_literal
+        - kind: raw_string_literal
+    - regex: '^(r#*)?"(claude|codex|gemini|shell|custom)"#*$'
+    - any:
+        - inside:
+            any:
+              - pattern: $A == $B
+              - pattern: $A != $B
+            stopBy: {not: {kind: parenthesized_expression}}
+        - inside: {field: value, matches: equality-method}
+        - inside:
+            kind: arguments
+            inside:
+              kind: call_expression
+              has: {matches: equality-method}
+            stopBy:
+              not: {any: [{kind: parenthesized_expression}, {kind: reference_expression}]}
+        - inside:
+            kind: match_pattern
+            stopBy:
+              inside: {kind: match_pattern, field: condition}
+        - inside: {kind: let_condition, field: pattern, stopBy: end}
+        - inside: {matches: matches-args}
+          any:
+            - follows: {regex: '^(==|!=)$'}
+            - precedes: {regex: '^(==|!=)$'}
+        - matches: matches-pattern
+        - inside: {kind: token_tree, matches: matches-pattern, stopBy: end}
+  # Outer attributes are siblings of the item they annotate. Inner attributes cover its body.
+  not:
+    inside:
+      stopBy: end
+      any:
+        - follows:
+            kind: attribute_item
+            regex: '^#\[\s*(cfg\s*\(\s*test\s*\)|(\w+::)?test(\(.*\))?)\s*\]$'
+            stopBy:
+              not:
+                any: [{kind: attribute_item}, {kind: line_comment}, {kind: block_comment}]
+        - has:
+            kind: inner_attribute_item
+            regex: '^#!\[\s*cfg\s*\(\s*test\s*\)\s*\]$'

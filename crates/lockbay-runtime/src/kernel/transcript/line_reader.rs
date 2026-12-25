@@ -3,12 +3,16 @@ use std::io::{self, BufRead, Read};
 pub(crate) const MAX_STDOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 /// 限制单行最大读取字节（2 MiB），超长无换行输出截断并安全丢弃尾段，避免内存暴涨。
-#[rustfmt::skip]
 pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) -> io::Result<usize> {
     out.clear();
     let mut buf = Vec::new();
-    let n = reader.by_ref().take((MAX_STDOUT_LINE_BYTES + 1) as u64).read_until(b'\n', &mut buf)?;
-    if n == 0 { return Ok(0); }
+    let n = reader
+        .by_ref()
+        .take((MAX_STDOUT_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(0);
+    }
     if buf.len() > MAX_STDOUT_LINE_BYTES {
         let ends_newline = buf.last() == Some(&b'\n');
         buf.truncate(MAX_STDOUT_LINE_BYTES);
@@ -16,8 +20,13 @@ pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) ->
             let mut drain = [0u8; 4096];
             loop {
                 let avail = reader.fill_buf()?;
-                if avail.is_empty() { break; }
-                if let Some(pos) = avail.iter().position(|&b| b == b'\n') { reader.consume(pos + 1); break; }
+                if avail.is_empty() {
+                    break;
+                }
+                if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
                 let consume = avail.len().min(drain.len());
                 drain[..consume].copy_from_slice(&avail[..consume]);
                 reader.consume(consume);

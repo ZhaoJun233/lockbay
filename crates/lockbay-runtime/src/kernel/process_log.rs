@@ -6,11 +6,17 @@ use lockbay_core::{GoalId, ProcessId, SafeId};
 use lockbay_store::{BoardError, StoreError};
 use std::{
     collections::HashSet,
-    fs, io,
+    io,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
+
+#[cfg(test)]
+use std::fs;
+
+mod paths;
+use paths::{is_reparse, lock_for};
 
 #[path = "process_log_io.rs"]
 mod log_io;
@@ -21,34 +27,55 @@ use log_redact::{read_log_content, redact_log_text};
 
 const TRUNCATED_MARKER: &str = "[... earlier process output truncated ...]\n";
 const MAINT_INTERVAL_SECS: u64 = 60;
-static FILE_LOCKS: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
-static DIR_LOCK: Mutex<()> = Mutex::new(());
 static VERIFIED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 // 旧读取入口保留引用；读取改走结构保真脱敏实现，避免二次扁平正则破坏 JSON 帧。
 #[allow(dead_code, clippy::type_complexity)]
 const _READ_TARGET_REF: fn(&Path, &ProcessLogLimits) -> Result<Option<(String, bool)>> =
     log_io::read_target;
 
-#[rustfmt::skip]
 #[derive(Clone, Debug)]
-pub struct ProcessLogLimits { pub max_file_bytes: usize, pub max_goal_bytes: usize, pub max_total_bytes: usize, pub ttl: Duration, pub read_limit_bytes: usize }
-
-#[rustfmt::skip]
-impl Default for ProcessLogLimits {
-    fn default() -> Self { Self { max_file_bytes: 1_048_576, max_goal_bytes: 8_388_608, max_total_bytes: 67_108_864, ttl: Duration::from_secs(7 * 24 * 3600), read_limit_bytes: 524_288 } }
+pub struct ProcessLogLimits {
+    pub max_file_bytes: usize,
+    pub max_goal_bytes: usize,
+    pub max_total_bytes: usize,
+    pub ttl: Duration,
+    pub read_limit_bytes: usize,
 }
 
-#[rustfmt::skip]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProcessLogBinding { workspace_id: String, goal_id: String, process_id: String }
+impl Default for ProcessLogLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 1_048_576,
+            max_goal_bytes: 8_388_608,
+            max_total_bytes: 67_108_864,
+            ttl: Duration::from_secs(7 * 24 * 3600),
+            read_limit_bytes: 524_288,
+        }
+    }
+}
 
-#[rustfmt::skip]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessLogBinding {
+    workspace_id: String,
+    goal_id: String,
+    process_id: String,
+}
+
 impl ProcessLogBinding {
     pub fn parse(workspace_id: &str, goal_id: &str, process_id: &str) -> Result<Self> {
-        for (label, raw) in [("workspace_id", workspace_id), ("goal_id", goal_id), ("process_id", process_id)] {
-            raw.parse::<SafeId>().map_err(|_| E::Invalid(format!("invalid process log {label}")))?;
+        for (label, raw) in [
+            ("workspace_id", workspace_id),
+            ("goal_id", goal_id),
+            ("process_id", process_id),
+        ] {
+            raw.parse::<SafeId>()
+                .map_err(|_| E::Invalid(format!("invalid process log {label}")))?;
         }
-        Ok(Self { workspace_id: workspace_id.into(), goal_id: goal_id.into(), process_id: process_id.into() })
+        Ok(Self {
+            workspace_id: workspace_id.into(),
+            goal_id: goal_id.into(),
+            process_id: process_id.into(),
+        })
     }
 }
 
@@ -65,106 +92,87 @@ struct StoreState {
     last_purge: Option<std::time::Instant>,
 }
 
-#[rustfmt::skip]
 fn is_transient_board(err: &BoardError) -> bool {
     matches!(err, BoardError::Store(StoreError::Io(e)) if matches!(e.raw_os_error(), Some(5 | 32 | 33)))
 }
 
-#[rustfmt::skip]
 fn verify_ownership(db: &Path, binding: &ProcessLogBinding) -> Result<()> {
-    if !db.is_file() { return Err(E::Missing("process database not found".into())); }
-    let goal_id: GoalId = binding.goal_id.parse().map_err(|_| E::Invalid("invalid goal_id".into()))?;
-    let proc_id: ProcessId = binding.process_id.parse().map_err(|_| E::Invalid("invalid process_id".into()))?;
+    if !db.is_file() {
+        return Err(E::Missing("process database not found".into()));
+    }
+    let goal_id: GoalId = binding
+        .goal_id
+        .parse()
+        .map_err(|_| E::Invalid("invalid goal_id".into()))?;
+    let proc_id: ProcessId = binding
+        .process_id
+        .parse()
+        .map_err(|_| E::Invalid("invalid process_id".into()))?;
     let mut attempt = 0u32;
     loop {
         attempt += 1;
         let checked = (|| -> std::result::Result<bool, BoardError> {
             let board = crate::kernel::board_pool::checkout(db)?;
-            let Some(proc_rec) = board.get_process(&proc_id)? else { return Ok(false); };
-            let Some(goal) = board.get_goal(&goal_id)? else { return Ok(false); };
+            let Some(proc_rec) = board.get_process(&proc_id)? else {
+                return Ok(false);
+            };
+            let Some(goal) = board.get_goal(&goal_id)? else {
+                return Ok(false);
+            };
             Ok(proc_rec.goal_id == goal_id && goal.workspace_id == binding.workspace_id)
         })();
         match checked {
             Ok(true) => return Ok(()),
             Ok(false) => return Err(E::Forbidden("process log ownership mismatch".into())),
-            Err(err) if attempt < 3 && is_transient_board(&err) => std::thread::sleep(Duration::from_millis(5 * u64::from(attempt))),
+            Err(err) if attempt < 3 && is_transient_board(&err) => {
+                std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)))
+            }
             Err(err) => return Err(map_board_err(err)),
         }
     }
 }
 
 /// 归属关系不可变：成功校验后按 (db, binding) 缓存，避免每行 stdout 重开 SQLite 引发 Windows 锁竞争。
-#[rustfmt::skip]
 fn verify_cached(db: &Path, binding: &ProcessLogBinding) -> Result<()> {
-    let key = format!("{}\0{}\0{}\0{}", db.display(), binding.workspace_id, binding.goal_id, binding.process_id);
-    if VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) { return Ok(()); }
+    let key = format!(
+        "{}\0{}\0{}\0{}",
+        db.display(),
+        binding.workspace_id,
+        binding.goal_id,
+        binding.process_id
+    );
+    if VERIFIED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+    {
+        return Ok(());
+    }
     verify_ownership(db, binding)?;
-    VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    VERIFIED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
     Ok(())
 }
 
-#[rustfmt::skip]
-fn is_reparse(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)] { use std::os::windows::fs::MetadataExt; meta.file_attributes() & 0x400 != 0 }
-    #[cfg(not(windows))] { let _ = meta; false }
-}
-
-#[rustfmt::skip]
-fn require_existing_dir(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(E::Io(err)),
-        Ok(meta) if meta.is_symlink() || is_reparse(&meta) || !meta.is_dir() => Err(E::Forbidden("unsafe process log directory".into())),
-        Ok(_) => Ok(true),
-    }
-}
-
-#[rustfmt::skip]
-fn ensure_private(dir: &Path) -> Result<()> {
-    if require_existing_dir(dir)? { return Ok(()); }
-    let _guard = DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if require_existing_dir(dir)? { return Ok(()); }
-    crate::personal::ensure_private_dir(dir).map_err(E::Io)
-}
-
-#[rustfmt::skip]
-fn lock_for(path: &Path) -> MutexGuard<'static, ()> {
-    let mut hash = 0u32;
-    for byte in path.as_os_str().to_string_lossy().bytes() { hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte)); }
-    FILE_LOCKS[(hash as usize) % FILE_LOCKS.len()].lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[rustfmt::skip]
 impl ProcessLogStore {
-    pub fn new(data_dir: &Path) -> Result<Self> { Self::with_limits(data_dir, ProcessLogLimits::default()) }
-    pub fn with_limits(data_dir: &Path, limits: ProcessLogLimits) -> Result<Self> {
-        let root = data_dir.join("process-logs");
-        ensure_private(&root)?;
-        Ok(Self { root, limits, state: Arc::new(Mutex::new(StoreState::default())) })
+    fn file_cap(&self) -> usize {
+        self.limits
+            .max_file_bytes
+            .min(self.limits.max_goal_bytes)
+            .min(self.limits.max_total_bytes)
     }
-    pub fn root(&self) -> &Path { &self.root }
-    fn file_cap(&self) -> usize { self.limits.max_file_bytes.min(self.limits.max_goal_bytes).min(self.limits.max_total_bytes) }
-    fn target_path(&self, binding: &ProcessLogBinding, create: bool) -> Result<Option<(PathBuf, PathBuf)>> {
-        let ws_dir = self.root.join(&binding.workspace_id);
-        let goal_dir = ws_dir.join(&binding.goal_id);
-        if create {
-            for dir in [&self.root, &ws_dir, &goal_dir] { ensure_private(dir)?; }
-        } else {
-            for dir in [&self.root, &ws_dir, &goal_dir] { if !require_existing_dir(dir)? { return Ok(None); } }
-        }
-        let target = goal_dir.join(format!("{}.log", binding.process_id));
-        match fs::symlink_metadata(&target) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => if create { Ok(Some((goal_dir, target))) } else { Ok(None) },
-            Err(err) => Err(E::Io(err)),
-            Ok(meta) if meta.is_symlink() || is_reparse(&meta) || !meta.is_file() => Err(E::Forbidden("unsafe process log path".into())),
-            Ok(_) => Ok(Some((goal_dir, target))),
-        }
-    }
+
     pub fn append(&self, binding: &ProcessLogBinding, db: &Path, text: &str) -> Result<()> {
-        if text.is_empty() { return Ok(()); }
+        if text.is_empty() {
+            return Ok(());
+        }
         verify_cached(db, binding)?;
         let safe = redact_log_text(text);
-        let Some((goal_dir, target)) = self.target_path(binding, true)? else { return Err(E::Io(io::Error::other("process log path unavailable"))); };
+        let Some((goal_dir, target)) = self.target_path(binding, true)? else {
+            return Err(E::Io(io::Error::other("process log path unavailable")));
+        };
         let _guard = lock_for(&target);
         let cap = self.file_cap();
         let bytes = safe.as_bytes();
@@ -179,28 +187,58 @@ impl ProcessLogStore {
         self.after_append(&goal_dir, &target, outcome, bytes.len());
         Ok(())
     }
-    fn after_append(&self, goal_dir: &Path, target: &Path, outcome: log_io::AppendOutcome, added: usize) {
+
+    fn after_append(
+        &self,
+        goal_dir: &Path,
+        target: &Path,
+        outcome: log_io::AppendOutcome,
+        added: usize,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.since_maint = state.since_maint.saturating_add(added);
         let threshold = (self.file_cap() / 2).max(1);
-        if !outcome.rotated && state.since_maint < threshold { return; }
+        if !outcome.rotated && state.since_maint < threshold {
+            return;
+        }
         state.since_maint = 0;
-        let purge = outcome.rotated || state.last_purge.is_none_or(|at| at.elapsed() >= Duration::from_secs(MAINT_INTERVAL_SECS));
-        if purge { state.last_purge = Some(std::time::Instant::now()); }
+        let purge = outcome.rotated
+            || state
+                .last_purge
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(MAINT_INTERVAL_SECS));
+        if purge {
+            state.last_purge = Some(std::time::Instant::now());
+        }
         drop(state);
         let _ = log_io::enforce_goal(goal_dir, Some(target), &self.limits);
         let _ = log_io::enforce_global(&self.root, Some(target), &self.limits, purge);
     }
-    pub fn read_log(&self, binding: &ProcessLogBinding, db: &Path) -> Result<Option<(String, bool)>> {
+
+    pub fn read_log(
+        &self,
+        binding: &ProcessLogBinding,
+        db: &Path,
+    ) -> Result<Option<(String, bool)>> {
         verify_cached(db, binding)?;
         match self.target_path(binding, false)? {
-            Some((_, path)) => { let _guard = lock_for(&path); read_log_content(&path, &self.limits) }
+            Some((_, path)) => {
+                let _guard = lock_for(&path);
+                read_log_content(&path, &self.limits)
+            }
             None => Ok(None),
         }
     }
-    pub fn read_review(&self, binding: &ProcessLogBinding, db: &Path) -> Result<Option<(String, bool)>> {
-        Ok(self.read_log(binding, db)?.map(|(raw, truncated)| (log_io::normalize_review(&raw), truncated)))
+
+    pub fn read_review(
+        &self,
+        binding: &ProcessLogBinding,
+        db: &Path,
+    ) -> Result<Option<(String, bool)>> {
+        Ok(self
+            .read_log(binding, db)?
+            .map(|(raw, truncated)| (log_io::normalize_review(&raw), truncated)))
     }
+
     pub fn sweep(&self) -> Result<()> {
         let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         log_io::enforce_global(&self.root, None, &self.limits, true)

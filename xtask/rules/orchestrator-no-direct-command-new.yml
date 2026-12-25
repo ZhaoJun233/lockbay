@@ -1,0 +1,171 @@
+id: orchestrator-no-direct-command-new
+language: rust
+severity: error
+message: Launch processes through ExecutionRunner.
+# Keep the current launch and lifecycle modules covered during the move to orchestrator/.
+files:
+  - '**/crates/lockbay-daemon/src/goals.rs'
+  - '**/crates/lockbay-runtime/src/kernel/orchestrator/**/*.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{orchestrator,child_*,exec_*,root_*,exit_merge*}.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{coordination,fork,handoff,model,permission,resume,reviewer,spawning,token}.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{ask_deliver,input_queue,input_queue_gate,intervention,intervention_cancel,ipc}.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{finalize,monitor_io,reap,reconcile_api,session_meta,shutdown,stdio_pump}.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{kernel_inner,service,service_mutations,service_ops}.rs'
+  - '**/crates/lockbay-runtime/src/kernel/{child_monitor,child_spawn,exec_lifecycle,resume,root_monitor,service,service_mutations,shutdown}/**/*.rs'
+ignores:
+  - '**/kernel/**/{drivers,runner,provider,policy,worktrees,worktree_arbiter,worktree_archive,manual,tasks,pty,tests}/**'
+  - '**/kernel/**/{git_exec,gc_worktree,review_bundle,verify_cmd,provider_version,provider_probe}*.rs'
+  - '**/kernel/**/{tests,*_tests}.rs'
+utils:
+  # Match each grouped import against its own prefix.
+  std-or-tokio:
+    inside:
+      kind: scoped_use_list
+      has: {field: path, regex: '^(::\s*)?(std|tokio)$'}
+      stopBy: {kind: scoped_use_list}
+  process-path:
+    any:
+      - regex: '^(::\s*)?(std|tokio)\s*::\s*process$'
+      - regex: '^process$'
+        matches: std-or-tokio
+  in-process-group:
+    inside:
+      kind: scoped_use_list
+      any:
+        - has: {field: path, regex: '^(::\s*)?(std|tokio)\s*::\s*process$'}
+        - has: {field: path, regex: '^process$'}
+          any:
+            - matches: std-or-tokio
+            - inside: {kind: use_declaration}
+      stopBy: {kind: scoped_use_list}
+  command-path:
+    any:
+      - regex: '^(::\s*)?(std|tokio)\s*::\s*process\s*::\s*Command$'
+      - regex: '^process\s*::\s*Command$'
+        any:
+          - matches: std-or-tokio
+          - not: {inside: {kind: scoped_use_list, stopBy: end}}
+      - regex: '^Command$'
+        matches: in-process-group
+  # Match the local name of a use item, including unaliased and grouped imports.
+  imported-name:
+    any:
+      - kind: use_as_clause
+        has: {field: alias, pattern: $NAME}
+      - kind: scoped_identifier
+        has: {field: name, pattern: $NAME}
+        inside: {any: [{kind: use_declaration}, {kind: use_list}]}
+      - kind: identifier
+        pattern: $NAME
+        inside: {kind: use_list}
+  binding:
+    any:
+      - any: [{kind: struct_item}, {kind: enum_item}, {kind: type_item}, {kind: mod_item}]
+        has: {field: name, pattern: $NAME}
+      - kind: use_declaration
+        has: {matches: imported-name, stopBy: end}
+  unbound:
+    not:
+      inside:
+        stopBy: {kind: mod_item}
+        has: {matches: binding}
+  # A nearer block can shadow the import. A sibling module cannot supply it.
+  shadowed:
+    inside:
+      stopBy: {kind: mod_item}
+      has: {matches: binding}
+      not:
+        has: {pattern: $IMPORT, stopBy: end}
+  command-import:
+    inside:
+      stopBy: {kind: mod_item}
+      has:
+        pattern: $IMPORT
+        any:
+          - kind: type_item
+            all:
+              - has: {field: name, pattern: $NAME}
+              - has: {field: type, matches: command-path}
+          - kind: use_declaration
+            has:
+              matches: imported-name
+              stopBy: end
+              any:
+                - matches: command-path
+                - kind: use_as_clause
+                  has: {field: path, matches: command-path}
+  process-import:
+    inside:
+      stopBy: {kind: mod_item}
+      has:
+        pattern: $IMPORT
+        kind: use_declaration
+        has:
+          matches: imported-name
+          stopBy: end
+          any:
+            - matches: process-path
+            - kind: use_as_clause
+              has:
+                field: path
+                any:
+                  - matches: process-path
+                  - regex: '^self$'
+                    matches: in-process-group
+  std-alias:
+    kind: use_as_clause
+    any:
+      - has: {field: path, regex: '^(::\s*)?(r#)?std$'}
+        not: {inside: {kind: scoped_use_list, stopBy: end}}
+      - has: {field: path, kind: self}
+        inside:
+          kind: scoped_use_list
+          has: {field: path, regex: '^(::\s*)?(r#)?std$'}
+          stopBy: {kind: scoped_use_list}
+  direct-command-call:
+    kind: scoped_identifier
+    inside:
+      kind: call_expression
+      field: function
+      stopBy:
+        not:
+          any: [{kind: generic_function}, {kind: parenthesized_expression}]
+    # Bind the receiver before looking for its declaration in the enclosing scopes.
+    any:
+      - pattern: $LIB::process::Command::new
+      - all:
+          - pattern: {context: '$NAME::new()', selector: scoped_identifier}
+          - any:
+              - pattern: Command::new
+                matches: unbound
+              - all:
+                  - matches: command-import
+                  - not: {matches: shadowed}
+      - all:
+          - pattern: $NAME::Command::new
+          - any:
+              - pattern: process::Command::new
+                matches: unbound
+              - all:
+                  - matches: process-import
+                  - not: {matches: shadowed}
+rule:
+  any:
+    - matches: std-alias
+    - matches: direct-command-call
+  # Outer attributes are siblings of the item they annotate. Inner attributes cover its body.
+  not:
+    inside:
+      stopBy: end
+      any:
+        - follows:
+            kind: attribute_item
+            regex: '^#\[\s*(cfg\s*\(\s*test\s*\)|(\w+::)?test(\(.*\))?)\s*\]$'
+            stopBy:
+              not:
+                any: [{kind: attribute_item}, {kind: line_comment}, {kind: block_comment}]
+        - has:
+            kind: inner_attribute_item
+            regex: '^#!\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
+constraints:
+  LIB: {regex: '^(::\s*)?(std|tokio)$'}

@@ -26,6 +26,8 @@ mod exec_launch;
 mod exec_lifecycle;
 mod exec_output;
 mod exit_merge;
+#[cfg(test)]
+mod fault_matrix;
 mod finalize;
 mod fork;
 mod gc;

@@ -1,8 +1,11 @@
-use crate::Result;
+use crate::{
+    Result,
+    production::{check_formatting, test_only, visit_production},
+};
 use proc_macro2::Span;
 use std::{collections::BTreeSet, fs, path::Path};
 use syn::{
-    Expr, ImplItem, ImplItemFn, Item, Signature, Stmt, Visibility,
+    Attribute, Expr, ImplItem, ImplItemFn, Item, Signature, Stmt, Visibility,
     spanned::Spanned,
     visit::{self, Visit},
 };
@@ -23,7 +26,13 @@ impl Audit {
     }
 
     fn module(&mut self, items: &[Item], span: Span) {
-        let count = items.iter().filter(|item| matches!(item, Item::Fn(f) if matches!(f.vis, Visibility::Public(_)) && f.sig.ident != "new")).count();
+        let count = items
+            .iter()
+            .filter(|item| match item {
+                Item::Fn(f) => matches!(f.vis, Visibility::Public(_)) && f.sig.ident != "new",
+                _ => false,
+            })
+            .count();
         self.limit(span, "public functions per module", count, 5);
     }
 }
@@ -44,10 +53,15 @@ fn field_of_self(expr: &Expr) -> bool {
 }
 
 impl<'ast> Visit<'ast> for Audit {
+    visit_production!(visit_item_extern_crate: ItemExternCrate);
+
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        check_formatting(&attr.meta, &mut self.errors);
+        visit::visit_attribute(self, attr);
+    }
+
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
-        if module.attrs.iter().any(|a| {
-            a.path().is_ident("cfg") && a.parse_args::<syn::Ident>().is_ok_and(|i| i == "test")
-        }) {
+        if test_only(&module.attrs) {
             let first = module.attrs.first().map_or(module.span(), Spanned::span);
             self.test_lines
                 .extend(first.start().line..=module.span().end().line);
@@ -70,7 +84,19 @@ impl<'ast> Visit<'ast> for Audit {
     }
 
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
-        let count = block.items.iter().filter(|item| matches!(item, ImplItem::Fn(f) if matches!(f.vis, Visibility::Public(_)) && f.sig.ident != "new" && !getter(f))).count();
+        if test_only(&block.attrs) {
+            return;
+        }
+        let count = block
+            .items
+            .iter()
+            .filter(|item| match item {
+                ImplItem::Fn(f) => {
+                    matches!(f.vis, Visibility::Public(_)) && f.sig.ident != "new" && !getter(f)
+                }
+                _ => false,
+            })
+            .count();
         self.limit(block.span(), "public methods per impl", count, 5);
         visit::visit_item_impl(self, block);
     }
@@ -78,6 +104,9 @@ impl<'ast> Visit<'ast> for Audit {
 
 fn inspect(source: &str) -> Result<Vec<String>> {
     let file = syn::parse_file(source)?;
+    if test_only(&file.attrs) {
+        return Ok(Vec::new());
+    }
     let mut audit = Audit::default();
     audit.module(&file.items, Span::call_site());
     audit.visit_file(&file);
@@ -131,6 +160,87 @@ pub(super) fn check(root: &Path) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_skip_at_each_production_attribute_line() -> Result {
+        let skip = "rustfmt::skip";
+        for fragment in [
+            format!("#![{skip}]\nfn f() {{}}"),
+            format!("#[{skip}] mod inner {{}}"),
+            format!("#[{skip}] fn f() {{}}"),
+            format!("#[{skip}] impl S {{}}"),
+            format!("impl S {{ #[{skip}] fn method(&self) {{}} }}"),
+            format!("#[{skip}] struct S;"),
+            format!("struct S {{ #[{skip}] field: u8 }}"),
+            format!("#[{skip}] enum E {{ A }}"),
+            format!("enum E {{ #[{skip}] A }}"),
+            format!("#[{skip}] trait T {{}}"),
+            format!("trait T {{ #[{skip}] fn method(&self); }}"),
+            format!("#[{skip}] const N: usize = 1;"),
+            format!("fn f() {{ #[{skip}] let x = 1; }}"),
+            format!("fn f() {{ #[{skip}] trace!(); }}"),
+            format!("fn f() {{ #[{skip}] work(); }}"),
+            format!("mod m {{ #![{skip}] }}"),
+            format!("#[::{skip}] fn f() {{}}"),
+            format!("#[tool::{skip}] fn f() {{}}"),
+            "#[::r#rustfmt :: r#skip] fn f() {}".into(),
+            format!("#[cfg_attr(test, {skip})] fn f() {{}}"),
+            format!("#[r#cfg_attr(all(), {skip})] fn f() {{}}"),
+            "#[r#cfg_attr(test, r#rustfmt::r#skip)] fn f() {}".into(),
+            format!("#[cfg_attr(all(), r#cfg_attr(test, {skip}))] fn f() {{}}"),
+            format!("#[cfg_attr(test, {skip})] use {{::std::io, ::std::path}};"),
+            format!("#![::r#cfg_attr(any(), cfg_attr(test, ::{skip}))]"),
+            format!("#[other::cfg(test)] #[{skip}] fn f() {{}}"),
+            format!("fn f() {{ #[cfg_attr(test, {skip})] {{ work(); }} }}"),
+            format!("#[cfg_attr(not(test), allow(dead_code), {skip})] fn f() {{}}"),
+        ] {
+            let errors = inspect(&format!("\n\n{fragment}"))?;
+            assert_eq!(errors.len(), 1, "{fragment}: {errors:?}");
+            assert!(errors[0].starts_with("3: rustfmt::skip"), "{errors:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skips_only_test_scopes_and_checks_the_following_production_item() -> Result {
+        let skip = "rustfmt::skip";
+        let source = format!(
+            "#[{skip}] #[cfg(test)] mod fixtures {{ #![{skip}] #[{skip}] fn test_fn() {{}} }}\n\
+             #[cfg(test)] fn helper() {{ #[{skip}] f(); }}\n\
+             impl S {{ #[cfg(test)] #[{skip}] fn test_method() {{}} }}\n\
+             #[cfg(not(test))] #[{skip}] fn production() {{}}\n\
+             mod tests {{ #[{skip}] fn production() {{}} }}"
+        );
+        let errors = inspect(&source)?;
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].starts_with("4: rustfmt::skip"));
+        assert!(errors[1].starts_with("5: rustfmt::skip"));
+        assert!(inspect(&format!("#![cfg(test)]\n#![{skip}]"))?.is_empty());
+        let tests = format!(
+            "#[cfg(test)] mod tests {{ #[{skip}] fn helper() {{}} }}\n\
+             #[r#cfg(test)] fn helper() {{ #[cfg_attr(test, {skip})] work(); }}\n\
+             trait T {{ #[r#cfg(test)] #[{skip}] type Output; }}\n\
+             fn f() {{ #[cfg(test)] #[{skip}] work(); }}"
+        );
+        assert!(inspect(&tests)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn allows_unrelated_attributes_comments_and_text() -> Result {
+        let skip = "rustfmt::skip";
+        let source = format!(
+            r##"// #[{skip}]
+            #[allow(dead_code)]
+            #[cfg_attr(test, allow(unused))]
+            #[other::skip]
+            #[rustfmt::skip::macros(foo)]
+            #[rustfmt::skip_extra]
+            const TEXT: &str = "#[{skip}]";"##
+        );
+        assert!(inspect(&source)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn skips_only_test_module_even_when_production_follows_it() -> Result {

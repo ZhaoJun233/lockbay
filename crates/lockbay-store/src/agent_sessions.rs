@@ -1,9 +1,8 @@
-use crate::{
-    Blackboard, BoardError, StoreError,
-    goals::{now_utc, parse_col, require_goal},
-};
+use crate::{Blackboard, BoardError, StoreError, goals::parse_col};
 use lockbay_core::GoalId;
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Row};
+
+mod write;
 
 /// 独立会话元数据表（STRICT），不触碰既有 `goals`/`processes` 列序。
 pub(crate) const SCHEMA: &str = "
@@ -25,29 +24,42 @@ CREATE TABLE IF NOT EXISTS agent_session_meta (
 CREATE INDEX IF NOT EXISTS idx_agent_session_source ON agent_session_meta(source_goal_id);
 CREATE INDEX IF NOT EXISTS idx_agent_session_idem ON agent_session_meta(idempotency_key);";
 
-#[rustfmt::skip]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSessionMeta {
-    pub goal_id: GoalId, pub process_id: Option<String>, pub source_goal_id: Option<GoalId>,
-    pub provider_session_id: Option<String>, pub failure_reason: Option<String>,
-    pub confirmed_seq: i64, pub idempotency_key: Option<String>, pub resumable: bool,
-    pub max_turns: Option<u32>, pub context_threshold_pct: Option<u8>, pub max_exec_ms: Option<u64>,
-    pub created_at: String, pub updated_at: String,
+    pub goal_id: GoalId,
+    pub process_id: Option<String>,
+    pub source_goal_id: Option<GoalId>,
+    pub provider_session_id: Option<String>,
+    pub failure_reason: Option<String>,
+    pub confirmed_seq: i64,
+    pub idempotency_key: Option<String>,
+    pub resumable: bool,
+    pub max_turns: Option<u32>,
+    pub context_threshold_pct: Option<u8>,
+    pub max_exec_ms: Option<u64>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
-#[rustfmt::skip]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewAgentSessionMeta {
-    pub goal_id: GoalId, pub process_id: Option<String>, pub source_goal_id: Option<GoalId>,
-    pub provider_session_id: Option<String>, pub failure_reason: Option<String>,
-    pub confirmed_seq: i64, pub idempotency_key: Option<String>, pub resumable: bool,
-    pub max_turns: Option<u32>, pub context_threshold_pct: Option<u8>, pub max_exec_ms: Option<u64>,
+    pub goal_id: GoalId,
+    pub process_id: Option<String>,
+    pub source_goal_id: Option<GoalId>,
+    pub provider_session_id: Option<String>,
+    pub failure_reason: Option<String>,
+    pub confirmed_seq: i64,
+    pub idempotency_key: Option<String>,
+    pub resumable: bool,
+    pub max_turns: Option<u32>,
+    pub context_threshold_pct: Option<u8>,
+    pub max_exec_ms: Option<u64>,
 }
 
-#[rustfmt::skip]
-pub(crate) const COLS: &str = "goal_id,process_id,source_goal_id,provider_session_id,failure_reason,confirmed_seq,idempotency_key,resumable,max_turns,context_threshold_pct,max_exec_ms,created_at,updated_at";
+pub(crate) const COLS: &str = "goal_id,process_id,source_goal_id,provider_session_id,failure_reason,\
+    confirmed_seq,idempotency_key,resumable,max_turns,\
+    context_threshold_pct,max_exec_ms,created_at,updated_at";
 
-#[rustfmt::skip]
 pub(crate) fn map_row(row: &Row<'_>) -> rusqlite::Result<Result<AgentSessionMeta, StoreError>> {
     let goal_raw: String = row.get(0)?;
     let source_raw: Option<String> = row.get(2)?;
@@ -61,190 +73,79 @@ pub(crate) fn map_row(row: &Row<'_>) -> rusqlite::Result<Result<AgentSessionMeta
             Some(raw) => Some(parse_col(&raw, "source_goal_id")?),
             None => None,
         };
-        let max_turns = max_turns.map(|v| u32::try_from(v).map_err(|_| StoreError::Io(std::io::Error::other("invalid max_turns")))).transpose()?;
-        let threshold = threshold.map(|v| u8::try_from(v).map_err(|_| StoreError::Io(std::io::Error::other("invalid context_threshold_pct")))).transpose()?;
-        let max_exec_ms = max_exec.map(|v| u64::try_from(v).map_err(|_| StoreError::Io(std::io::Error::other("invalid max_exec_ms")))).transpose()?;
+        let max_turns = max_turns
+            .map(|v| {
+                u32::try_from(v)
+                    .map_err(|_| StoreError::Io(std::io::Error::other("invalid max_turns")))
+            })
+            .transpose()?;
+        let threshold = threshold
+            .map(|v| {
+                u8::try_from(v).map_err(|_| {
+                    StoreError::Io(std::io::Error::other("invalid context_threshold_pct"))
+                })
+            })
+            .transpose()?;
+        let max_exec_ms = max_exec
+            .map(|v| {
+                u64::try_from(v)
+                    .map_err(|_| StoreError::Io(std::io::Error::other("invalid max_exec_ms")))
+            })
+            .transpose()?;
         Ok(AgentSessionMeta {
-            goal_id: parse_col(&goal_raw, "goal_id")?, process_id: row.get(1)?, source_goal_id,
-            provider_session_id: row.get(3)?, failure_reason: row.get(4)?, confirmed_seq: confirmed,
-            idempotency_key: row.get(6)?, resumable: resumable != 0, max_turns,
-            context_threshold_pct: threshold, max_exec_ms, created_at: row.get(11)?, updated_at: row.get(12)?,
+            goal_id: parse_col(&goal_raw, "goal_id")?,
+            process_id: row.get(1)?,
+            source_goal_id,
+            provider_session_id: row.get(3)?,
+            failure_reason: row.get(4)?,
+            confirmed_seq: confirmed,
+            idempotency_key: row.get(6)?,
+            resumable: resumable != 0,
+            max_turns,
+            context_threshold_pct: threshold,
+            max_exec_ms,
+            created_at: row.get(11)?,
+            updated_at: row.get(12)?,
         })
     })();
     Ok(record)
 }
 
-#[rustfmt::skip]
-fn normalize_key(raw: Option<&str>) -> Result<Option<String>, BoardError> {
-    let Some(key) = raw.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None); };
-    if key.len() > 128 || key.chars().any(char::is_control) {
-        return Err(BoardError::Validation("idempotency_key must be 1-128 non-control characters".into()));
-    }
-    Ok(Some(key.to_owned()))
-}
-
-#[rustfmt::skip]
 impl Blackboard {
-    pub fn get_agent_session_meta(&self, goal_id: &GoalId) -> Result<Option<AgentSessionMeta>, BoardError> {
-        let sql = format!("SELECT {COLS} FROM agent_session_meta WHERE goal_id = ?1;");
-        match self.conn.query_row(&sql, [goal_id.as_str()], map_row).optional().map_err(StoreError::from)? {
-            Some(parsed) => Ok(Some(parsed?)),
-            None => Ok(None),
-        }
-    }
-    pub fn find_agent_session_by_idempotency_key(&self, key: &str) -> Result<Option<AgentSessionMeta>, BoardError> {
-        let trimmed = key.trim();
-        if trimmed.is_empty() { return Ok(None); }
-        let sql = format!("SELECT {COLS} FROM agent_session_meta WHERE idempotency_key = ?1;");
-        match self.conn.query_row(&sql, [trimmed], map_row).optional().map_err(StoreError::from)? {
-            Some(parsed) => Ok(Some(parsed?)),
-            None => Ok(None),
-        }
-    }
-    pub fn upsert_agent_session_meta(&mut self, meta: &NewAgentSessionMeta) -> Result<AgentSessionMeta, BoardError> {
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(StoreError::from)?;
-        let stored = Self::upsert_meta_tx(&tx, meta)?;
-        tx.commit().map_err(StoreError::from)?;
-        Ok(stored)
-    }
-    pub(crate) fn upsert_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &NewAgentSessionMeta) -> Result<AgentSessionMeta, BoardError> {
-        if meta.confirmed_seq < 0 { return Err(BoardError::Validation("confirmed_seq must be >= 0".into())); }
-        if meta.max_turns.is_some_and(|v| v < 1) { return Err(BoardError::Validation("max_turns must be >= 1".into())); }
-        if meta.context_threshold_pct.is_some_and(|v| !(10..=100).contains(&v)) {
-            return Err(BoardError::Validation("context_threshold_pct must be 10..=100".into()));
-        }
-        let idem = normalize_key(meta.idempotency_key.as_deref())?;
-        require_goal(tx, &meta.goal_id)?;
-        if let Some(source) = &meta.source_goal_id { require_goal(tx, source)?; }
-        if let Some(key) = idem.as_deref() {
-            let other: Option<String> = tx.query_row(
-                "SELECT goal_id FROM agent_session_meta WHERE idempotency_key = ?1 AND goal_id != ?2;",
-                params![key, meta.goal_id.as_str()], |row| row.get(0),
-            ).optional().map_err(StoreError::from)?;
-            if other.is_some() { return Err(BoardError::Conflict("idempotency_key already belongs to another goal".into())); }
-        }
-        let now = now_utc(tx)?;
-        tx.execute(
-            "INSERT INTO agent_session_meta (goal_id,process_id,source_goal_id,provider_session_id,failure_reason,confirmed_seq,idempotency_key,resumable,max_turns,context_threshold_pct,max_exec_ms,created_at,updated_at) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
-             ON CONFLICT(goal_id) DO UPDATE SET process_id=excluded.process_id,source_goal_id=excluded.source_goal_id,provider_session_id=excluded.provider_session_id,failure_reason=excluded.failure_reason,confirmed_seq=excluded.confirmed_seq,idempotency_key=excluded.idempotency_key,resumable=excluded.resumable,max_turns=excluded.max_turns,context_threshold_pct=excluded.context_threshold_pct,max_exec_ms=excluded.max_exec_ms,updated_at=excluded.updated_at;",
-            params![
-                meta.goal_id.as_str(), meta.process_id, meta.source_goal_id.as_ref().map(GoalId::as_str),
-                meta.provider_session_id, meta.failure_reason, meta.confirmed_seq, idem,
-                i64::from(meta.resumable), meta.max_turns.map(i64::from), meta.context_threshold_pct.map(i64::from),
-                meta.max_exec_ms.map(|v| i64::try_from(v).unwrap_or(i64::MAX)), now, now,
-            ],
-        ).map_err(StoreError::from)?;
-        let sql = format!("SELECT {COLS} FROM agent_session_meta WHERE goal_id = ?1;");
-        let stored = tx.query_row(&sql, [meta.goal_id.as_str()], map_row).map_err(StoreError::from)??;
-        Ok(stored)
-    }
-}
-
-impl Blackboard {
-    fn session_row_exists(
-        tx: &rusqlite::Transaction<'_>,
+    pub fn get_agent_session_meta(
+        &self,
         goal_id: &GoalId,
-    ) -> Result<bool, BoardError> {
-        let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM agent_session_meta WHERE goal_id = ?1;",
-                [goal_id.as_str()],
-                |row| row.get(0),
-            )
+    ) -> Result<Option<AgentSessionMeta>, BoardError> {
+        let sql = format!("SELECT {COLS} FROM agent_session_meta WHERE goal_id = ?1;");
+        match self
+            .conn
+            .query_row(&sql, [goal_id.as_str()], map_row)
             .optional()
-            .map_err(StoreError::from)?;
-        Ok(exists.is_some())
+            .map_err(StoreError::from)?
+        {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
+        }
     }
 
-    /// 仅更新失败态字段，保留其余列（避免以解码失败误判为不存在后整行覆盖）。
-    pub fn update_agent_session_failure(
-        &mut self,
-        goal_id: &GoalId,
-        reason: &str,
-        resumable: bool,
-        latest_seq: i64,
-    ) -> Result<bool, BoardError> {
-        if latest_seq < 0 {
-            return Err(BoardError::Validation("confirmed_seq must be >= 0".into()));
+    pub fn find_agent_session_by_idempotency_key(
+        &self,
+        key: &str,
+    ) -> Result<Option<AgentSessionMeta>, BoardError> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
         }
-        let tx = self
+        let sql = format!("SELECT {COLS} FROM agent_session_meta WHERE idempotency_key = ?1;");
+        match self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::from)?;
-        if !Self::session_row_exists(&tx, goal_id)? {
-            return Ok(false);
+            .query_row(&sql, [trimmed], map_row)
+            .optional()
+            .map_err(StoreError::from)?
+        {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
         }
-        let now = now_utc(&tx)?;
-        tx.execute(
-            "UPDATE agent_session_meta SET failure_reason = ?2, resumable = ?3, \
-             confirmed_seq = MAX(confirmed_seq, ?4), updated_at = ?5 WHERE goal_id = ?1;",
-            params![
-                goal_id.as_str(),
-                reason,
-                i64::from(resumable),
-                latest_seq,
-                now
-            ],
-        )
-        .map_err(StoreError::from)?;
-        tx.commit().map_err(StoreError::from)?;
-        Ok(true)
-    }
-
-    /// 仅推进确认游标，其他列保持不变。
-    pub fn update_agent_session_confirmed_seq(
-        &mut self,
-        goal_id: &GoalId,
-        latest_seq: i64,
-    ) -> Result<bool, BoardError> {
-        if latest_seq < 0 {
-            return Err(BoardError::Validation("confirmed_seq must be >= 0".into()));
-        }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::from)?;
-        if !Self::session_row_exists(&tx, goal_id)? {
-            return Ok(false);
-        }
-        let now = now_utc(&tx)?;
-        tx.execute(
-            "UPDATE agent_session_meta SET confirmed_seq = MAX(confirmed_seq, ?2), \
-             updated_at = ?3 WHERE goal_id = ?1;",
-            params![goal_id.as_str(), latest_seq, now],
-        )
-        .map_err(StoreError::from)?;
-        tx.commit().map_err(StoreError::from)?;
-        Ok(true)
-    }
-
-    /// 仅更新 Provider 会话标识并推进确认游标，保留其余会话元数据。
-    pub fn update_agent_session_provider_session(
-        &mut self,
-        goal_id: &GoalId,
-        session_id: &str,
-        latest_seq: i64,
-    ) -> Result<bool, BoardError> {
-        if latest_seq < 0 {
-            return Err(BoardError::Validation("confirmed_seq must be >= 0".into()));
-        }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::from)?;
-        if !Self::session_row_exists(&tx, goal_id)? {
-            return Ok(false);
-        }
-        let now = now_utc(&tx)?;
-        tx.execute(
-            "UPDATE agent_session_meta SET provider_session_id = ?2, \
-             confirmed_seq = MAX(confirmed_seq, ?3), updated_at = ?4 WHERE goal_id = ?1;",
-            params![goal_id.as_str(), session_id, latest_seq, now],
-        )
-        .map_err(StoreError::from)?;
-        tx.commit().map_err(StoreError::from)?;
-        Ok(true)
     }
 }
 
