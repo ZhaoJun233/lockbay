@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -17,6 +20,7 @@ jobs:
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +38,25 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12 (stdlib script runner)
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Check public repository paths and whitespace
+        shell: python
+        run: |
+          import re, subprocess
+          forbidden = re.compile(rb'^(docs|models)/|HISTORY_BEHAVIOR\.md|(^|/)AGENTS\.md$|(^|/)CLAUDE\.md$|_(PLAN|DESIGN|AUDIT|REPORT)')
+          paths = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', '-z', 'HEAD']).split(b'\0')
+          matches = [path for path in paths if forbidden.search(path)]
+          if matches:
+              raise SystemExit(f'Forbidden tracked paths: {matches!r}')
+          subprocess.run(['git', 'diff', '--check'], check=True)
 
       - name: Install Linux Tauri system dependencies
         if: runner.os == 'Linux'
@@ -52,23 +74,25 @@ jobs:
             librsvg2-dev \
             patchelf
 
+      - name: Enable Chromium user namespaces on Ubuntu 24.04 CI
+        if: runner.os == 'Linux'
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
       - name: Configure Git default branch
         run: git config --global init.defaultBranch main
 
-      - name: Set up Python 3.12 (stdlib script runner)
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Set up pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: "12.6.0"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "pnpm"
           cache-dependency-path: "frontend/pnpm-lock.yaml"
 
@@ -116,15 +140,25 @@ jobs:
       - name: Build and stage native lockbayd + lockbay binaries
         run: cargo xtask stage-binaries --release
 
+      - name: Check staged daemon schemas
+        shell: bash
+        run: |
+          daemon=(src-tauri/binaries/lockbayd-*)
+          [[ ${#daemon[@]} == 1 && -s "${daemon[0]}" ]]
+          node scripts/check_lockbay_schema.mjs "${daemon[0]}"
+
+      - name: Test Tauri shell
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
       - name: Smoke test packaged native binaries
         shell: bash
         run: |
           python -B - << 'EOF'
-          import json, os, pathlib, subprocess, tempfile, time, urllib.request
+          import json, os, pathlib, subprocess, tempfile, time, urllib.error, urllib.request
           bin_dir = pathlib.Path("src-tauri/binaries")
           daemons = sorted(p for p in bin_dir.glob("lockbayd-*") if p.stat().st_size > 100_000)
           clis = sorted(p for p in bin_dir.glob("lockbay-*") if p.stat().st_size > 100_000)
-          assert daemons and clis, (daemons, clis)
+          assert len(daemons) == len(clis) == 1, (daemons, clis)
           daemon_exe, cli_exe = daemons[0], clis[0]
           with tempfile.TemporaryDirectory() as tmp:
               ws = pathlib.Path(tmp) / "ws"
@@ -141,12 +175,16 @@ jobs:
               )
               try:
                   for _ in range(60):
+                      if proc.poll() is not None:
+                          raise RuntimeError(f"lockbayd exited with code {proc.returncode}")
                       try:
                           with urllib.request.urlopen("http://127.0.0.1:18429/api/health", timeout=1) as r:
                               health = json.loads(r.read())
                               assert health.get("app") == "lockbay", health
                               break
-                      except Exception:
+                      except urllib.error.HTTPError:
+                          raise
+                      except (ConnectionError, TimeoutError, urllib.error.URLError):
                           time.sleep(0.25)
                   else:
                       raise AssertionError("lockbayd health smoke test timed out")
@@ -170,6 +208,16 @@ jobs:
                       assert r.status == 200
                       cdp_data = json.loads(r.read())
                   assert isinstance(cdp_data.get("available"), bool), cdp_data
+                  snapshot_req = urllib.request.Request(
+                      f"http://127.0.0.1:18429/api/workspaces/{ws_id}/agent-os/snapshot",
+                      headers=headers,
+                  )
+                  with urllib.request.urlopen(snapshot_req, timeout=5) as r:
+                      assert r.status == 200
+                      snapshot = json.loads(r.read())
+                  watermark = snapshot.get("watermark")
+                  assert isinstance(watermark, str) and watermark.isdecimal(), snapshot
+                  assert isinstance(snapshot.get("goals"), list), snapshot
                   cli_out = subprocess.check_output(
                       [
                           str(cli_exe),
@@ -193,30 +241,60 @@ jobs:
       - name: Build Tauri installers
         run: ${{ matrix.tauri_cmd }}
 
+      - name: Collect installers and calculate SHA256 checksums
+        shell: python
+        env:
+          BUNDLE_PATHS: ${{ matrix.bundle_paths }}
+          PLATFORM: ${{ matrix.platform_tag }}
+        run: |
+          import hashlib, os, pathlib, shutil
+          output = pathlib.Path('installers')
+          output.mkdir()
+          manifest = output / f"{os.environ['PLATFORM']}-SHA256SUMS.txt"
+          with manifest.open('w', encoding='utf-8', newline='\n') as sums:
+              for pattern in os.environ['BUNDLE_PATHS'].strip().splitlines():
+                  files = sorted(pathlib.Path().glob(pattern))
+                  if not files:
+                      raise SystemExit(f'No installers matching {pattern}')
+                  for path in files:
+                      dest = output / path.name
+                      if dest.exists():
+                          raise SystemExit(f'Duplicate installer name: {path.name}')
+                      shutil.copyfile(path, dest)
+                      with dest.open('rb') as bundle:
+                          digest = hashlib.file_digest(bundle, 'sha256').hexdigest()
+                      sums.write(f'{digest}  {path.name}\n')
+
       - name: Upload installer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lockbay-${{ matrix.platform_tag }}
-          path: ${{ matrix.bundle_paths }}
+          path: installers/
           retention-days: 14
           if-no-files-found: error
 
   publish:
     name: Publish Draft Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 15
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Download installer artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
+          pattern: lockbay-*
           path: release-artifacts
           merge-multiple: true
 
+      - name: Verify installer checksums
+        working-directory: release-artifacts
+        run: sha256sum --check linux-x64-SHA256SUMS.txt windows-x64-SHA256SUMS.txt
+
       - name: Create or update GitHub Draft Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           generate_release_notes: true

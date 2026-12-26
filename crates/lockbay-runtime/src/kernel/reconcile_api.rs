@@ -95,26 +95,6 @@ impl AgentOsKernel {
 }
 
 #[cfg(test)]
-pub(super) fn with_worktree_ttl_ms<T>(value: &str, run: impl FnOnce() -> T) -> T {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    struct Restore(Option<std::ffi::OsString>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(old) => unsafe { std::env::set_var("LOCKBAY_WORKTREE_TTL_MS", old) },
-                None => unsafe { std::env::remove_var("LOCKBAY_WORKTREE_TTL_MS") },
-            }
-        }
-    }
-    let old = std::env::var_os("LOCKBAY_WORKTREE_TTL_MS");
-    // SAFETY: LOCK serializes TTL env mutations inside this test binary.
-    unsafe { std::env::set_var("LOCKBAY_WORKTREE_TTL_MS", value) };
-    let _restore = Restore(old);
-    run()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use lockbay_core::{
@@ -141,6 +121,10 @@ mod tests {
 
     #[test]
     fn reconcile_uses_env_worktree_ttl_for_backfilled_records() -> TestResult {
+        crate::with_test_env("LOCKBAY_WORKTREE_TTL_MS", "1000", check_reconcile_ttl)
+    }
+
+    fn check_reconcile_ttl() -> TestResult {
         let temp = tempfile::tempdir()?;
         let repo = temp.path().join("repo");
         let data = temp.path().join("data");
@@ -198,10 +182,7 @@ mod tests {
             )?;
         }
         let kernel = AgentOsKernel::new(data, 0, None);
-        with_worktree_ttl_ms("1000", || -> TestResult {
-            kernel.reconcile_workspace_once(&ws, 1, &root)?;
-            Ok(())
-        })?;
+        kernel.reconcile_workspace_once(&ws, 1, &root)?;
         let snapshot = Blackboard::read_snapshot(&db)?;
         let record = snapshot
             .get_worktree_record(&ws, pid.as_str())?

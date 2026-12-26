@@ -358,35 +358,24 @@ mod tests {
         assert_eq!(fixture.terminated.load(Ordering::SeqCst), 1);
     }
 
-    struct TrustedScriptEnv(Option<std::ffi::OsString>);
-
-    impl TrustedScriptEnv {
-        fn set(value: &Path) -> Self {
-            let old = std::env::var_os("LOCKBAY_TRUSTED_CUSTOM_SCRIPTS");
-            // SAFETY: spawn tests run single-threaded and restore the env on drop.
-            unsafe {
-                std::env::set_var("LOCKBAY_TRUSTED_CUSTOM_SCRIPTS", value.as_os_str());
-            }
-            Self(old)
-        }
-    }
-
-    impl Drop for TrustedScriptEnv {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(old) => unsafe {
-                    std::env::set_var("LOCKBAY_TRUSTED_CUSTOM_SCRIPTS", old);
-                },
-                None => unsafe {
-                    std::env::remove_var("LOCKBAY_TRUSTED_CUSTOM_SCRIPTS");
-                },
-            }
-        }
+    fn with_trusted_exe(
+        run: impl FnOnce(String) -> std::result::Result<(), Box<dyn std::error::Error>>,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let exe = dunce::canonicalize(std::env::current_exe()?)?;
+        crate::with_test_env("LOCKBAY_TRUSTED_CUSTOM_SCRIPTS", &exe, || {
+            run(format!("\"{}\"", exe.to_string_lossy().replace('\\', "/")))
+        })
     }
 
     #[test]
     fn worker_spawn_fails_and_rolls_back_when_ledger_record_write_fails()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        with_trusted_exe(check_ledger_rollback)
+    }
+
+    fn check_ledger_rollback(
+        custom_cmd: String,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let temp = tempdir()?;
         let root = dunce::canonicalize(temp.path())?;
         let data = root.join("data");
@@ -456,14 +445,8 @@ mod tests {
              BEGIN SELECT RAISE(ABORT,'injected worktree record failure'); END;",
         )?;
         drop(conn);
-        let script = root.join("worker-fixture.sh");
-        std::fs::write(&script, "#!/bin/sh\nexit 0\n")?;
-        let canonical_script = dunce::canonicalize(&script)?;
-        let _env = TrustedScriptEnv::set(&canonical_script);
-        let custom_cmd = format!(
-            "\"{}\"",
-            canonical_script.to_string_lossy().replace('\\', "/")
-        );
+        // If the ledger unexpectedly allows launch, never start a nested test suite.
+        let custom_cmd = format!("{custom_cmd} --version");
         let kernel = AgentOsKernel::new(data, 0, None);
         kernel.inner.force_reconciled_for_test(&ws, 1);
         let claims = ProcessClaims {
@@ -536,6 +519,12 @@ mod tests {
     #[test]
     fn worker_probe_and_reviewer_spawn_and_reclaim_through_execution_runner()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        with_trusted_exe(check_spawn_and_reclaim)
+    }
+
+    fn check_spawn_and_reclaim(
+        custom_cmd: String,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         use crate::kernel::{
             phase2_wire::{ForkWorkerRequest, SpawnProbeRequest},
             phase2b_wire::SpawnReviewRequest,
@@ -611,9 +600,6 @@ mod tests {
         Arc::get_mut(&mut kernel.inner)
             .ok_or("kernel inner not unique")?
             .runner = runner.clone();
-        let exe = dunce::canonicalize(std::env::current_exe()?)?;
-        let _env = TrustedScriptEnv::set(&exe);
-        let custom_cmd = format!("\"{}\"", exe.to_string_lossy().replace('\\', "/"));
         let claims = ProcessClaims {
             workspace_id: ws.clone(),
             goal_id: gid.clone(),

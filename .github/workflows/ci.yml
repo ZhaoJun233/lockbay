@@ -12,6 +12,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -20,6 +23,7 @@ jobs:
   verify:
     name: Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -27,7 +31,25 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12 (stdlib script runner)
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Check public repository paths and whitespace
+        shell: python
+        run: |
+          import re, subprocess
+          forbidden = re.compile(rb'^(docs|models)/|HISTORY_BEHAVIOR\.md|(^|/)AGENTS\.md$|(^|/)CLAUDE\.md$|_(PLAN|DESIGN|AUDIT|REPORT)')
+          paths = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', '-z', 'HEAD']).split(b'\0')
+          matches = [path for path in paths if forbidden.search(path)]
+          if matches:
+              raise SystemExit(f'Forbidden tracked paths: {matches!r}')
+          subprocess.run(['git', 'diff', '--check'], check=True)
 
       - name: Install Linux Tauri system dependencies
         if: runner.os == 'Linux'
@@ -55,20 +77,15 @@ jobs:
       - name: Configure Git default branch
         run: git config --global init.defaultBranch main
 
-      - name: Set up Python 3.12 (stdlib script runner)
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Set up pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: "12.6.0"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "pnpm"
           cache-dependency-path: "frontend/pnpm-lock.yaml"
 
@@ -90,5 +107,18 @@ jobs:
       - name: Install frozen Node dependencies
         run: pnpm --dir frontend install --frozen-lockfile
 
+      - name: Build daemon for schema checks
+        run: cargo build --locked --bin lockbayd
+
+      - name: Check frontend and daemon schemas
+        run: node scripts/check_lockbay_schema.mjs
+
       - name: Run full verification gate
         run: cargo xtask tier2
+
+      # tier2 removes its temporary externalBin placeholders on exit.
+      - name: Stage debug sidecars for Tauri tests
+        run: cargo xtask stage-binaries
+
+      - name: Test Tauri shell
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked

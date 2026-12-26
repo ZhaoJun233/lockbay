@@ -916,6 +916,10 @@ mod tests {
     #[test]
     fn sweep_startup_uses_env_worktree_ttl_for_backfilled_records()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        crate::with_test_env("LOCKBAY_WORKTREE_TTL_MS", "1000", check_sweep_ttl)
+    }
+
+    fn check_sweep_ttl() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
         let root = dunce::canonicalize(dir.path())?;
         let (kernel, gid) = create_repo_goal(&root)?;
@@ -927,9 +931,7 @@ mod tests {
         add_process(&root, &gid, &pid, Some(path.display().to_string()), true)?;
         let ws =
             lockbay_core::WorkspaceId::for_resolved_root(root.to_str().ok_or("path")?).to_string();
-        crate::kernel::reconcile_api::with_worktree_ttl_ms("1000", || {
-            kernel.sweep_orphans_on_startup(&root, &ws)
-        })?;
+        kernel.sweep_orphans_on_startup(&root, &ws)?;
         let db = crate::tasks::logs::db_path(&root)?;
         let snapshot = lockbay_store::Blackboard::read_snapshot(&db)?;
         let record = snapshot
