@@ -96,25 +96,23 @@ pub(crate) fn table_columns(
     conn: &Connection,
     table: &str,
 ) -> Result<Option<Vec<String>>, StoreError> {
-    let mut stmt = conn
-        .prepare("SELECT type FROM sqlite_schema WHERE lower(name) = lower(?1);")
-        .map_err(StoreError::from)?;
+    let mut stmt = conn.prepare(
+        "SELECT type FROM pragma_table_list(?1) WHERE schema = 'main'
+         UNION ALL SELECT type FROM main.sqlite_schema
+         WHERE name = ?1 COLLATE NOCASE AND type NOT IN ('table','view')",
+    )?;
     let kinds = stmt
-        .query_map([table], |row| row.get::<_, String>(0))
-        .map_err(StoreError::from)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(StoreError::from)?;
+        .query_map([table], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     match kinds.as_slice() {
         [] => Ok(None),
         [kind] if kind == "table" => {
-            let mut stmt = conn
-                .prepare("SELECT lower(name) FROM pragma_table_info(?1);")
-                .map_err(StoreError::from)?;
+            // table_info 会漏掉生成列，重建投影必须看到完整列集。
+            let mut stmt =
+                conn.prepare("SELECT lower(name) FROM pragma_table_xinfo(?1, 'main')")?;
             let cols = stmt
-                .query_map([table], |row| row.get::<_, String>(0))
-                .map_err(StoreError::from)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(StoreError::from)?;
+                .query_map([table], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(Some(cols))
         }
         [kind] => Err(invalid(format!(

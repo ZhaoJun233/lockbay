@@ -1,6 +1,9 @@
 use lockbay_store::Blackboard;
 use rusqlite::Connection;
 use std::{error::Error, sync::Barrier, thread};
+#[path = "migration/legacy.rs"]
+mod legacy;
+
 type Test = Result<(), Box<dyn Error>>;
 type DdlTamper = fn(&str) -> String;
 type DirSnapshot = Vec<(String, Vec<u8>)>;
@@ -494,6 +497,23 @@ fn legacy_tasks_missing_four_columns_upgrades_to_v2() -> Test {
              VALUES('legacy','x','y','2025','2025');",
         )?;
     }
+    let before = snapshot_state(dir.path())?;
+    {
+        let board = Blackboard::read_snapshot(&path)?;
+        assert_eq!(board.list()?[0].task_id, "legacy");
+        let data = board.read_workspace_agent_os_snapshot("ws-1")?;
+        let with_meta = board.read_workspace_agent_os_snapshot_with_meta("ws-1")?;
+        assert_eq!(data, with_meta.data);
+        assert!(with_meta.metas.is_empty());
+        assert_eq!(data.workspace_id, "ws-1");
+        assert_eq!(data.head.workspace_id, "ws-1");
+        assert_eq!(data.head.epoch, "");
+        assert_eq!((data.watermark(), data.head.pruned_through), (0, 0));
+        assert!(data.goals.is_empty() && data.processes.is_empty());
+        assert!(data.open_asks.is_empty() && data.verdicts.is_empty());
+        assert!(board.read_workspace_agent_os_snapshot(" ").is_err());
+    }
+    assert_eq!(snapshot_state(dir.path())?, before);
     let board = Blackboard::new(&path)?;
     assert_eq!(version(&Connection::open(&path)?)?, 4);
     assert_eq!(

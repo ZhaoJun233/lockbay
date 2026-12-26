@@ -15,18 +15,7 @@ CREATE TABLE IF NOT EXISTS goal_meter_limits (
     currency TEXT,
     minor INTEGER CHECK(minor > 0),
     CHECK((currency IS NULL) = (minor IS NULL))
-) STRICT;
-CREATE TABLE IF NOT EXISTS process_meter_requests (
-    request_id TEXT PRIMARY KEY,
-    goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
-    process_id TEXT NOT NULL REFERENCES processes(process_id) ON DELETE CASCADE,
-    tokens INTEGER CHECK(tokens >= 0),
-    currency TEXT,
-    minor INTEGER CHECK(minor >= 0),
-    CHECK((currency IS NULL) = (minor IS NULL))
-) STRICT;
-CREATE INDEX IF NOT EXISTS idx_proc_meter_goal ON process_meter_requests(goal_id);
-CREATE INDEX IF NOT EXISTS idx_proc_meter_proc ON process_meter_requests(process_id);";
+) STRICT;";
 
 pub(crate) fn insert_goal_limits(
     db: &Connection,

@@ -1,7 +1,7 @@
 use crate::{BoardError, StoreError};
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
@@ -69,6 +69,12 @@ fn initialize(path: &Path, create: bool) -> Result<Connection, BoardError> {
     db.execute_batch("PRAGMA busy_timeout=500; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")
         .map_err(StoreError::from)?;
     let version = version_of(&db)?;
+    // 切换 WAL 会改写旧库文件头，先用一致快照拒绝不支持的结构；写锁内仍须复核。
+    if version <= 1 {
+        let snapshot = db.transaction().map_err(StoreError::from)?;
+        check_reader(&snapshot)?;
+        snapshot.commit().map_err(StoreError::from)?;
+    }
     let mode: String = db
         .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
         .map_err(StoreError::from)?;
@@ -82,7 +88,11 @@ fn initialize(path: &Path, create: bool) -> Result<Connection, BoardError> {
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
-            if version_of(&tx)? == 0 {
+            let locked_version = version_of(&tx)?;
+            if locked_version <= 1 {
+                crate::migration_validate_legacy::validate_legacy(&tx, locked_version == 0)?;
+            }
+            if locked_version == 0 {
                 tx.execute_batch(SCHEMA_SQL).map_err(StoreError::from)?;
                 ensure_columns(&tx)?;
                 tx.execute_batch(crate::usage::SCHEMA)
@@ -124,7 +134,7 @@ pub(crate) fn table_columns(
 ) -> Result<Option<Vec<String>>, StoreError> {
     crate::migration_validate::table_columns(db, table)
 }
-fn version_of(db: &Connection) -> Result<i32, StoreError> {
+pub(crate) fn version_of(db: &Connection) -> Result<i32, StoreError> {
     let v: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if !(0..=crate::migration_v4::CURRENT_USER_VERSION).contains(&v) {
         return Err(io::Error::other(format!("unsupported blackboard user_version {v}")).into());
@@ -136,8 +146,7 @@ pub(crate) fn check_reader(db: &Connection) -> Result<(), StoreError> {
         4 => validate(db),
         3 => validate_v3_reader(db),
         2 => validate_v2_reader(db),
-        1 => crate::migration_validate_legacy::validate_v1_reader(db),
-        _ => crate::migration_validate_legacy::validate_legacy_reader(db),
+        version => crate::migration_validate_legacy::validate_legacy(db, version == 0),
     }
 }
 fn validate_common(db: &Connection) -> Result<(), StoreError> {
@@ -199,30 +208,20 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at TEXT NOT NULL
 );";
 
-fn ensure_columns(conn: &Connection) -> Result<(), BoardError> {
-    let mut stmt = conn
-        .prepare("PRAGMA table_info(tasks);")
-        .map_err(StoreError::from)?;
-    let cols: HashSet<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))
-        .map_err(StoreError::from)?
-        .collect::<Result<_, _>>()
-        .map_err(StoreError::from)?;
-    if !cols.contains("snapshot_commit") {
-        conn.execute("ALTER TABLE tasks ADD COLUMN snapshot_commit TEXT;", [])
-            .map_err(StoreError::from)?;
-    }
-    if !cols.contains("design_assets") {
-        conn.execute("ALTER TABLE tasks ADD COLUMN design_assets TEXT;", [])
-            .map_err(StoreError::from)?;
-    }
-    for column in ["execution_ns", "verification_ns"] {
-        if !cols.contains(column) {
+fn ensure_columns(conn: &Connection) -> Result<(), StoreError> {
+    let columns = table_columns(conn, "tasks")?
+        .ok_or_else(|| crate::migration_validate::invalid("missing schema object: tasks"))?;
+    for (column, definition) in [
+        ("snapshot_commit", "TEXT"),
+        ("design_assets", "TEXT"),
+        ("execution_ns", "INTEGER NOT NULL DEFAULT 0"),
+        ("verification_ns", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !columns.iter().any(|name| name == column) {
             conn.execute(
-                &format!("ALTER TABLE tasks ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
+                &format!("ALTER TABLE tasks ADD COLUMN {column} {definition}"),
                 [],
-            )
-            .map_err(StoreError::from)?;
+            )?;
         }
     }
     Ok(())

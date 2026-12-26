@@ -107,7 +107,7 @@ fn validate_foreign_keys(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn tokenize(sql: &str) -> Result<Vec<String>, StoreError> {
+pub(super) fn tokenize(sql: &str) -> Result<Vec<String>, StoreError> {
     let chars: Vec<char> = sql.chars().collect();
     let mut tokens = Vec::new();
     let mut index = 0;

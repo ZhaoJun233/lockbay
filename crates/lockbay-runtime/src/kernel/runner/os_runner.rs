@@ -1,14 +1,11 @@
 use super::{
     ExecIdentity, ExecStreams, ExecutionRunner, ExitFacts, OsIdentityToken,
     OsProcessIdentityVerifier, ProcessIdentityVerifier, RunningExec, SpawnSpec,
-    process_tree::{self, Guard as TreeGuard},
+    process_tree::Process,
     spawn_env::{apply_command, build_process_env},
 };
-use crate::artifacts::{ArtifactError as E, Result};
-use std::{
-    io::Write,
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
-};
+use crate::artifacts::Result;
+use std::process::Command;
 
 /// 最小 OS Runner：独占 `Command`、`env_clear`、白名单环境、管道与进程树回收。
 pub struct OsProcessRunner;
@@ -18,58 +15,16 @@ impl ExecutionRunner for OsProcessRunner {
         let env = build_process_env(&spec)?;
         let mut cmd = Command::new(&spec.program);
         apply_command(&mut cmd, &spec)?;
-        cmd.current_dir(&spec.cwd)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        process_tree::prepare_suspended(&mut cmd);
-        let mut child = cmd.spawn().map_err(E::Io)?;
-        let mut guard = match process_tree::attach_suspended(&child) {
-            Ok(guard) => guard,
-            Err(err) => {
-                process_tree::kill_unattached(&mut child);
-                return Err(err);
-            }
-        };
-        let identity = match OsProcessIdentityVerifier::new().capture(child.id()) {
-            Ok(identity) => identity,
-            Err(err) => {
-                process_tree::kill(&mut child, &mut guard);
-                return Err(err);
-            }
-        };
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            process_tree::kill(&mut child, &mut guard);
-            return Err(E::Io(std::io::Error::other("missing child stdio pipes")));
-        };
-        Ok(Box::new(OsProcessExec {
-            child,
-            guard,
-            identity,
-            stdin: Some(stdin),
-            stdout: Some(stdout),
-            stderr: Some(stderr),
-            activated: false,
-            exited: None,
-            resume_pending: true,
-        }))
+        cmd.current_dir(&spec.cwd).env_clear().envs(env);
+        let process = Process::spawn(cmd)?;
+        let identity = OsProcessIdentityVerifier::new().capture(process.pid)?;
+        Ok(Box::new(OsProcessExec { process, identity }))
     }
 }
 
 struct OsProcessExec {
-    child: Child,
-    guard: TreeGuard,
+    process: Process,
     identity: OsIdentityToken,
-    stdin: Option<ChildStdin>,
-    stdout: Option<ChildStdout>,
-    stderr: Option<ChildStderr>,
-    activated: bool,
-    exited: Option<ExitFacts>,
-    resume_pending: bool,
 }
 
 impl RunningExec for OsProcessExec {
@@ -84,76 +39,15 @@ impl RunningExec for OsProcessExec {
     }
 
     fn activate(&mut self) -> Result<ExecStreams> {
-        if self.exited.is_some() {
-            return Err(E::Conflict("process already exited".into()));
-        }
-        if self.activated {
-            return Err(E::Conflict("process streams already activated".into()));
-        }
-        if self.resume_pending {
-            if let Err(err) = process_tree::resume(&self.child) {
-                process_tree::kill(&mut self.child, &mut self.guard);
-                self.stdin.take();
-                self.stdout.take();
-                self.stderr.take();
-                return Err(err);
-            }
-            self.resume_pending = false;
-        }
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (self.stdin.take(), self.stdout.take(), self.stderr.take())
-        else {
-            return Err(E::Io(std::io::Error::other(
-                "child stdio pipes unavailable",
-            )));
-        };
-        self.activated = true;
-        Ok(ExecStreams {
-            stdin: Some(Box::new(stdin) as Box<dyn Write + Send>),
-            stdout: Box::new(stdout),
-            stderr: Box::new(stderr),
-        })
+        self.process.resume()
     }
 
     fn try_wait(&mut self) -> Result<Option<ExitFacts>> {
-        if let Some(facts) = &self.exited {
-            return Ok(Some(facts.clone()));
-        }
-        if let Some(status) = self.child.try_wait().map_err(E::Io)? {
-            let facts = ExitFacts {
-                exit_code: status.code(),
-                success: status.success(),
-            };
-            process_tree::finish_group(&mut self.guard).map_err(std::io::Error::other)?;
-            self.exited = Some(facts.clone());
-            return Ok(Some(facts));
-        }
-        Ok(None)
+        self.process.try_wait()
     }
 
     fn terminate_and_wait(&mut self) -> Result<ExitFacts> {
-        process_tree::finish_group(&mut self.guard).map_err(std::io::Error::other)?;
-        if let Some(facts) = &self.exited {
-            return Ok(facts.clone());
-        }
-        let status = self.child.wait().map_err(E::Io)?;
-        let facts = ExitFacts {
-            exit_code: status.code(),
-            success: status.success(),
-        };
-        self.exited = Some(facts.clone());
-        self.stdin.take();
-        self.stdout.take();
-        self.stderr.take();
-        Ok(facts)
-    }
-}
-
-impl Drop for OsProcessExec {
-    fn drop(&mut self) {
-        if self.exited.is_none() {
-            process_tree::kill(&mut self.child, &mut self.guard);
-        }
+        self.process.terminate_and_wait()
     }
 }
 
@@ -308,6 +202,114 @@ sys.stdin.readline()
             assert_eq!(exec.try_wait()?, Some(facts));
             assert!(reader.join().is_ok_and(|r| r.is_ok()));
         }
+        Ok(())
+    }
+
+    fn marker_spec(cwd: &std::path::Path) -> SpawnSpec {
+        let mut input = spec();
+        input.cwd = cwd.to_owned();
+        #[cfg(unix)]
+        {
+            input.program = "/bin/sh".into();
+            input.argv = vec!["-c".into(), "echo ran > marker && echo ready".into()];
+        }
+        #[cfg(windows)]
+        {
+            input.program = "cmd.exe".into();
+            input.raw_tail = Some("/d /c echo ran>marker && echo ready".into());
+        }
+        input
+    }
+
+    #[test]
+    fn activation_barrier_blocks_target_through_rollback_and_drop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("marker");
+        for terminate in [true, false] {
+            let mut exec = OsProcessRunner.spawn(marker_spec(dir.path()))?;
+            let pid = exec.identity()?.pid;
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                std::fs::read_link(format!("/proc/{pid}/exe"))?,
+                std::env::current_exe()?
+            );
+            assert_eq!(exec.try_wait()?, None);
+            assert!(!marker.try_exists()?);
+            if terminate {
+                let facts = exec.terminate_and_wait()?;
+                assert!(!facts.success);
+                assert_eq!(exec.terminate_and_wait()?, facts);
+                assert!(exec.activate().is_err());
+            }
+            drop(exec);
+            assert!(!marker.try_exists()?, "unactivated child {pid} ran");
+            #[cfg(unix)]
+            assert_eq!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
+                Err(nix::errno::Errno::ESRCH)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn activation_barrier_only_releases_the_selected_child_once() -> Result<()> {
+        use std::{io::Read, sync::mpsc, time::Duration};
+        for release_first in [true, false] {
+            let first = tempfile::tempdir()?;
+            let second = tempfile::tempdir()?;
+            let spawn = |dir: &tempfile::TempDir| OsProcessRunner.spawn(marker_spec(dir.path()));
+            let (mut exec, mut pending) = if release_first {
+                (spawn(&first)?, spawn(&second)?)
+            } else {
+                let pending = spawn(&second)?;
+                (spawn(&first)?, pending)
+            };
+            let mut streams = exec.activate()?;
+            assert!(exec.activate().is_err());
+            let (tx, rx) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut output = String::new();
+                tx.send(streams.stdout.read_to_string(&mut output).map(|_| output))
+            });
+            let output = rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(std::io::Error::other)??;
+            assert!(reader.join().is_ok_and(|r| r.is_ok()));
+            assert_eq!(output.trim(), "ready");
+            assert_eq!(
+                std::fs::read_to_string(first.path().join("marker"))?.trim(),
+                "ran"
+            );
+            assert_eq!(pending.try_wait()?, None);
+            pending.terminate_and_wait()?;
+            assert!(!second.path().join("marker").try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activation_barrier_reports_setup_and_exec_errors_and_reaps() -> Result<()> {
+        use crate::artifacts::ArtifactError as E;
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("missing");
+        assert!(
+            matches!(OsProcessRunner.spawn(marker_spec(&missing)), Err(E::Io(err)) if err.kind() == std::io::ErrorKind::NotFound)
+        );
+        let mut input = marker_spec(dir.path());
+        input.program = missing;
+        let mut exec = OsProcessRunner.spawn(input)?;
+        let pid = exec.identity()?.pid;
+        assert!(
+            matches!(exec.activate(), Err(E::Io(err)) if err.kind() == std::io::ErrorKind::NotFound)
+        );
+        assert!(exec.activate().is_err());
+        assert!(!exec.terminate_and_wait()?.success);
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
         Ok(())
     }
 

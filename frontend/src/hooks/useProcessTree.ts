@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createAgentOsApi } from "../services/agentOsApi";
 import type { AgentOsProcess, ProcessAsk, ReviewVerdict } from "../types/agentOs";
-import type { WorkspaceEventFrame } from "../types/agentOsControl";
-import { subscribeAgentOsEvent } from "./agentOsEventBus";
+import type { AgentOsSnapshot } from "../types/agentOsControl";
+import { createAgentOsRefresh } from "./agentOsRefresh";
+import { formatGoalError } from "./goalSessionHelpers";
 
 export interface UseProcessTreeOptions {
   readonly workspaceId: string | null;
@@ -10,42 +11,72 @@ export interface UseProcessTreeOptions {
   readonly apiBaseUrl?: string;
 }
 
-function upsertById<T>(list: readonly T[], next: T, getId: (item: T) => string): readonly T[] {
-  const id = getId(next);
-  const idx = list.findIndex((item) => getId(item) === id);
+type TreeItem = AgentOsProcess | ProcessAsk | ReviewVerdict;
+interface ProcessTree {
+  readonly processes: readonly AgentOsProcess[];
+  readonly asks: readonly ProcessAsk[];
+  readonly verdicts: readonly ReviewVerdict[];
+}
+const EMPTY_TREE: ProcessTree = { processes: [], asks: [], verdicts: [] };
+
+// 快照可能改变活动 Goal，紧随其后的同步重放先于 React 提交新选择。
+function snapshotTrees(snapshot: AgentOsSnapshot): Map<string, ProcessTree> {
+  const trees = new Map<
+    string,
+    { processes: AgentOsProcess[]; asks: ProcessAsk[]; verdicts: ReviewVerdict[] }
+  >();
+  function rows(id: string) {
+    let tree = trees.get(id);
+    if (!tree) {
+      tree = { processes: [], asks: [], verdicts: [] };
+      trees.set(id, tree);
+    }
+    return tree;
+  }
+  for (const proc of snapshot.processes) rows(proc.goal_id).processes.push(proc);
+  for (const ask of snapshot.open_asks) rows(ask.goal_id).asks.push(ask);
+  for (const verdict of snapshot.verdicts) rows(verdict.goal_id).verdicts.push(verdict);
+  return trees;
+}
+
+function treeKey(item: TreeItem): string {
+  if ("process_id" in item) return `process:${item.process_id}`;
+  if ("ask_id" in item) return `ask:${item.ask_id}`;
+  return `verdict:${item.verdict_id}`;
+}
+
+function upsertById<T extends TreeItem>(list: readonly T[], next: T): readonly T[] {
+  const key = treeKey(next);
+  const idx = list.findIndex((item) => treeKey(item) === key);
   return idx >= 0 ? list.map((item, i) => (i === idx ? next : item)) : [...list, next];
 }
 
-function routeProcessEvent(
-  event: WorkspaceEventFrame,
-  goalId: string,
-  setters: {
-    readonly onProcess: (proc: AgentOsProcess) => void;
-    readonly onAsk: (ask: ProcessAsk) => void;
-    readonly onVerdict: (verdict: ReviewVerdict) => void;
-  },
-): void {
-  if (event.kind === "goal_updated") return;
-  if (event.payload.goal_id !== goalId) return;
-  if (event.kind === "process_updated" || event.kind === "process_reaped") {
-    setters.onProcess(event.payload);
-  } else if (event.kind === "process_ask_required") {
-    setters.onAsk(event.payload);
-  } else if (event.kind === "review_completed") {
-    setters.onVerdict(event.payload);
+function applyItem(tree: ProcessTree, item: TreeItem): ProcessTree {
+  if ("process_id" in item) {
+    return { ...tree, processes: upsertById(tree.processes, item) };
   }
+  if ("ask_id" in item) {
+    const asks =
+      item.status === "OPEN"
+        ? upsertById(tree.asks, item)
+        : tree.asks.filter((ask) => ask.ask_id !== item.ask_id);
+    return { ...tree, asks };
+  }
+  return { ...tree, verdicts: upsertById(tree.verdicts, item) };
 }
 
 export function useProcessTree(options: UseProcessTreeOptions) {
   const { workspaceId, goalId, apiBaseUrl } = options;
   const api = useMemo(() => createAgentOsApi(apiBaseUrl), [apiBaseUrl]);
-  const [processes, setProcesses] = useState<readonly AgentOsProcess[]>([]);
-  const [asks, setAsks] = useState<readonly ProcessAsk[]>([]);
-  const [verdicts, setVerdicts] = useState<readonly ReviewVerdict[]>([]);
+  const [view, setView] = useState(() => ({ workspaceId, trees: new Map<string, ProcessTree>() }));
+  const { processes, asks, verdicts } =
+    (goalId && view.workspaceId === workspaceId ? view.trees.get(goalId) : null) ?? EMPTY_TREE;
+  const [sync] = useState(() => createAgentOsRefresh(treeKey));
   const [busyProcessIds, setBusyProcessIds] = useState<ReadonlySet<string>>(() => new Set());
-  const scopeRef = useRef({ workspaceId, goalId });
-  const loadSeqRef = useRef(0);
-  scopeRef.current = { workspaceId, goalId };
+  const scope = useMemo(() => ({ workspaceId, goalId }), [workspaceId, goalId]);
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const [failure, setFailure] = useState<{ scope: typeof scope; message: string } | null>(null);
 
   const isCurrentScope = useCallback(
     (ws: string | null, goal: string | null): boolean =>
@@ -53,121 +84,109 @@ export function useProcessTree(options: UseProcessTreeOptions) {
     [],
   );
 
+  const updateTree = useCallback(
+    (id: string, apply: (tree: ProcessTree) => ProcessTree) => {
+      setView((prev) => {
+        if (prev.workspaceId !== workspaceId) return prev;
+        const trees = new Map(prev.trees);
+        trees.set(id, apply(trees.get(id) ?? EMPTY_TREE));
+        return { workspaceId, trees };
+      });
+    },
+    [workspaceId],
+  );
+
+  const publish = useCallback(
+    (item: TreeItem) => {
+      if (isCurrentScope(workspaceId, item.goal_id)) sync.record(item);
+      updateTree(item.goal_id, (prev) => applyItem(prev, item));
+    },
+    [isCurrentScope, sync, updateTree, workspaceId],
+  );
+
   const refresh = useCallback(async (): Promise<void> => {
-    const seq = ++loadSeqRef.current;
-    if (!workspaceId || !goalId) {
-      setProcesses([]);
-      setAsks([]);
-      setVerdicts([]);
-      return;
-    }
+    if (!workspaceId || !goalId || !isCurrentScope(workspaceId, goalId)) return;
+    const finish = sync.beginList();
     const [procsRes, asksRes, verdictsRes] = await Promise.allSettled([
       api.listGoalProcesses(workspaceId, goalId),
       api.listGoalAsks(workspaceId, goalId, true),
       api.listGoalVerdicts(workspaceId, goalId),
     ]);
-    if (seq !== loadSeqRef.current || !isCurrentScope(workspaceId, goalId)) return;
-    setProcesses(procsRes.status === "fulfilled" ? procsRes.value : []);
-    setAsks(asksRes.status === "fulfilled" ? asksRes.value : []);
-    setVerdicts(verdictsRes.status === "fulfilled" ? verdictsRes.value : []);
-  }, [api, goalId, isCurrentScope, workspaceId]);
+    const changes = finish();
+    if (!changes || !isCurrentScope(workspaceId, goalId)) return;
+    updateTree(goalId, (prev) =>
+      changes.reduce<ProcessTree>(applyItem, {
+        processes: procsRes.status === "fulfilled" ? procsRes.value : prev.processes,
+        asks: asksRes.status === "fulfilled" ? asksRes.value : prev.asks,
+        verdicts: verdictsRes.status === "fulfilled" ? verdictsRes.value : prev.verdicts,
+      }),
+    );
+  }, [api, goalId, isCurrentScope, sync, updateTree, workspaceId]);
 
   useEffect(() => {
-    setProcesses([]);
-    setAsks([]);
-    setVerdicts([]);
+    setView({ workspaceId, trees: new Map() });
+    if (!workspaceId) return;
+    return sync.subscribe(
+      workspaceId,
+      (snapshot) => setView({ workspaceId, trees: snapshotTrees(snapshot) }),
+      (event) => {
+        if (event.kind !== "goal_updated") publish(event.payload);
+      },
+    );
+  }, [publish, sync, workspaceId]);
+
+  useEffect(() => {
     void refresh();
-    return () => {
-      loadSeqRef.current += 1;
-    };
-  }, [refresh]);
+    return sync.invalidate;
+  }, [refresh, sync]);
 
-  useEffect(() => {
-    if (!workspaceId || !goalId) return;
-    return subscribeAgentOsEvent((notification) => {
-      if (notification.type === "snapshot") {
-        const snapshot = notification.snapshot;
-        if (snapshot.workspace_id !== workspaceId) return;
-        loadSeqRef.current += 1;
-        setProcesses(snapshot.processes.filter((proc) => proc.goal_id === goalId));
-        setAsks(snapshot.open_asks.filter((ask) => ask.goal_id === goalId));
-        setVerdicts(snapshot.verdicts.filter((verdict) => verdict.goal_id === goalId));
-        return;
+  const runTreeOp = useCallback(
+    async <T extends AgentOsProcess | ProcessAsk>(id: string, op: (ws: string) => Promise<T>) => {
+      if (!workspaceId || scopeRef.current !== scope) return null;
+      setFailure(null);
+      setBusyProcessIds((prev) => new Set(prev).add(id));
+      try {
+        return await sync.runAction(
+          () => op(workspaceId),
+          (updated, changed) => {
+            if (!changed && updated.goal_id === goalId && scopeRef.current === scope)
+              publish(updated);
+          },
+        );
+      } catch (err) {
+        if (scopeRef.current === scope) setFailure({ scope, message: formatGoalError(err) });
+        return null;
+      } finally {
+        setBusyProcessIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
       }
-      const event = notification.event;
-      if (event.workspace_id !== workspaceId) return;
-      routeProcessEvent(event, goalId, {
-        onProcess: (proc) => setProcesses((prev) => upsertById(prev, proc, (p) => p.process_id)),
-        onAsk: (ask) => setAsks((prev) => upsertById(prev, ask, (a) => a.ask_id)),
-        onVerdict: (verdict) =>
-          setVerdicts((prev) => upsertById(prev, verdict, (v) => v.verdict_id)),
-      });
-    });
-  }, [goalId, workspaceId]);
-
-  const withBusy = useCallback(async <T>(id: string, task: () => Promise<T>): Promise<T | null> => {
-    setBusyProcessIds((prev) => new Set(prev).add(id));
-    try {
-      return await task();
-    } catch {
-      return null;
-    } finally {
-      setBusyProcessIds((prev) => {
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
-    }
-  }, []);
-
-  const runProcessOp = useCallback(
-    (procId: string, op: (ws: string) => Promise<AgentOsProcess>) => {
-      const originWs = workspaceId;
-      const originGoal = goalId;
-      if (!originWs) return Promise.resolve(null);
-      return withBusy(procId, async () => {
-        const updated = await op(originWs);
-        if (isCurrentScope(originWs, originGoal) && updated.goal_id === originGoal) {
-          setProcesses((prev) => upsertById(prev, updated, (p) => p.process_id));
-        }
-        return updated;
-      });
     },
-    [goalId, isCurrentScope, withBusy, workspaceId],
+    [goalId, publish, scope, sync, workspaceId],
   );
 
   const pauseProcess = useCallback(
-    (procId: string) => runProcessOp(procId, (ws) => api.pauseProcess(ws, procId)),
-    [api, runProcessOp],
+    (procId: string) => runTreeOp(procId, (ws) => api.pauseProcess(ws, procId)),
+    [api, runTreeOp],
   );
   const resumeProcess = useCallback(
-    (procId: string) => runProcessOp(procId, (ws) => api.resumeProcess(ws, procId)),
-    [api, runProcessOp],
+    (procId: string) => runTreeOp(procId, (ws) => api.resumeProcess(ws, procId)),
+    [api, runTreeOp],
   );
   const messageProcess = useCallback(
     (procId: string, content: string) =>
-      runProcessOp(procId, (ws) => api.messageProcess(ws, procId, content)),
-    [api, runProcessOp],
+      runTreeOp(procId, (ws) => api.messageProcess(ws, procId, content)),
+    [api, runTreeOp],
   );
   const cancelProcess = useCallback(
-    (procId: string) => runProcessOp(procId, (ws) => api.cancelProcess(ws, procId)),
-    [api, runProcessOp],
+    (procId: string) => runTreeOp(procId, (ws) => api.cancelProcess(ws, procId)),
+    [api, runTreeOp],
   );
-
   const replyAsk = useCallback(
-    (askId: string, answer: string) => {
-      const originWs = workspaceId;
-      const originGoal = goalId;
-      if (!originWs) return Promise.resolve(null);
-      return withBusy(askId, async () => {
-        const updated = await api.replyAsk(originWs, askId, answer);
-        if (isCurrentScope(originWs, originGoal) && updated.goal_id === originGoal) {
-          setAsks((prev) => prev.filter((a) => a.ask_id !== askId));
-        }
-        return updated;
-      });
-    },
-    [api, goalId, isCurrentScope, withBusy, workspaceId],
+    (askId: string, answer: string) => runTreeOp(askId, (ws) => api.replyAsk(ws, askId, answer)),
+    [api, runTreeOp],
   );
 
   const openAsks = useMemo(() => asks.filter((a) => a.status === "OPEN"), [asks]);
@@ -177,6 +196,7 @@ export function useProcessTree(options: UseProcessTreeOptions) {
     asks: openAsks,
     verdicts,
     busyProcessIds,
+    processError: failure?.scope === scope ? failure.message : null,
     pauseProcess,
     resumeProcess,
     messageProcess,

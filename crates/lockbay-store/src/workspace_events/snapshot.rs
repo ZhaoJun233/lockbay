@@ -1,13 +1,14 @@
 use super::{
     model::WorkspaceAgentOsSnapshotData,
     read::with_read_conn_tx,
-    write::{fetch_head, is_query_only, synthetic_empty_head},
+    write::{EVENTS_TABLE, HEADS_TABLE, fetch_head, is_query_only, synthetic_empty_head},
 };
 use crate::{
     Blackboard, BoardError, GoalRecord, ProcessAskRecord, ProcessRecord, ProcessVerdictRecord,
     StoreError,
     agent_sessions::{AgentSessionMeta, COLS as META_COLS, map_row as map_meta_row},
     goals::{GOAL_COLS, map_goal_row},
+    migration::{table_exists, version_of},
     processes::{ASK_COLS, PROC_COLS, VERDICT_COLS, map_ask_row, map_process_row, map_verdict_row},
 };
 
@@ -39,12 +40,51 @@ where
         .collect()
 }
 
+// read_snapshot 已在当前读事务校验历史库；部分残存的 Agent OS 表不能投影成空库。
+fn tasks_only(conn: &Connection) -> Result<bool, BoardError> {
+    if !is_query_only(conn)? || version_of(conn)? != 0 || table_exists(conn, "goals")? {
+        return Ok(false);
+    }
+    for table in [
+        "processes",
+        "process_asks",
+        "process_verdicts",
+        "agent_session_meta",
+        "goal_handoffs",
+        "process_transcript_events",
+        "goal_meter_limits",
+        "process_meter_requests",
+        "worktree_records",
+        "process_execs",
+        HEADS_TABLE,
+        EVENTS_TABLE,
+    ] {
+        if table_exists(conn, table)? {
+            return Err(BoardError::Validation(format!(
+                "legacy {table} without goals"
+            )));
+        }
+    }
+    Ok(true)
+}
+
 fn read_snapshot_in(
     conn: &Connection,
     workspace_id: &str,
 ) -> Result<(WorkspaceAgentOsSnapshotData, Vec<AgentSessionMeta>), BoardError> {
     let head =
         fetch_head(conn, workspace_id)?.unwrap_or_else(|| synthetic_empty_head(workspace_id, ""));
+    if tasks_only(conn)? {
+        let data = WorkspaceAgentOsSnapshotData {
+            workspace_id: workspace_id.to_owned(),
+            head,
+            goals: Vec::new(),
+            processes: Vec::new(),
+            open_asks: Vec::new(),
+            verdicts: Vec::new(),
+        };
+        return Ok((data, Vec::new()));
+    }
     let goals_sql = format!(
         "SELECT {GOAL_COLS} FROM goals WHERE workspace_id = ?1 ORDER BY created_at ASC, rowid ASC;"
     );

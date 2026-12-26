@@ -2,17 +2,42 @@ use super::migration_validate::{
     COLUMN_SPECS, REQUIRED_TABLES, REQUIRED_UNIQUE, TASKS_LEGACY_OPTIONAL, invalid,
     require_primary_key, require_unique, table_columns,
 };
-use crate::StoreError;
+use crate::{
+    StoreError,
+    migration_v2::{METER_TABLE, check_rebuild_dependencies},
+    migration_validate_v2::canonical_sql,
+};
 use rusqlite::Connection;
 
 const V1_PROCESS_METER: &str = "request_id,goal_id,process_id,tokens,currency,minor";
+const V1_TABLE_DEF: &str = "
+CREATE TABLE process_meter_requests (
+    request_id TEXT PRIMARY KEY,
+    goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
+    process_id TEXT NOT NULL REFERENCES processes(process_id) ON DELETE CASCADE,
+    tokens INTEGER CHECK(tokens >= 0),
+    currency TEXT,
+    minor INTEGER CHECK(minor >= 0),
+    CHECK((currency IS NULL) = (minor IS NULL))
+) STRICT";
 
-fn meter_spec<'a>(actual: &[String], v2_spec: &'a str) -> &'a str {
+fn validate_meter(conn: &Connection, actual: &[String]) -> Result<(), StoreError> {
     if actual.iter().any(|column| column == "tokens_precision") {
-        v2_spec
-    } else {
-        V1_PROCESS_METER
+        return crate::migration_validate_v2::validate_v2(conn);
     }
+    check_columns(actual, METER_TABLE, V1_PROCESS_METER, false)?;
+    require_pk(conn, METER_TABLE)?;
+    let ddl: String = conn.query_row(
+        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?1 COLLATE NOCASE",
+        [METER_TABLE],
+        |row| row.get(0),
+    )?;
+    if canonical_sql(&ddl)? != canonical_sql(V1_TABLE_DEF)? {
+        return Err(invalid(format!(
+            "unsupported legacy schema for table {METER_TABLE}: table definition drifted"
+        )));
+    }
+    check_rebuild_dependencies(conn)
 }
 
 fn check_columns(
@@ -54,38 +79,26 @@ fn require_pk(conn: &Connection, table: &str) -> Result<(), StoreError> {
     require_primary_key(conn, table, pk)
 }
 
-/// v0 只读校验：缺失表按空集合放行，已存在表必须是当前列结构或受支持的旧结构。
-pub(crate) fn validate_legacy_reader(conn: &Connection) -> Result<(), StoreError> {
+/// 冷读和写迁移共用历史结构校验。仅 v0 允许缺表和已知的 tasks 缺列。
+pub(crate) fn validate_legacy(conn: &Connection, v0: bool) -> Result<(), StoreError> {
     for (table, spec) in COLUMN_SPECS {
         let Some(actual) = table_columns(conn, table)? else {
-            continue;
+            if v0 {
+                continue;
+            }
+            return Err(invalid(format!("missing schema object: {table}")));
         };
-        let resolved = if *table == "process_meter_requests" {
-            meter_spec(&actual, spec)
+        if *table == METER_TABLE {
+            validate_meter(conn, &actual)?;
         } else {
-            spec
-        };
-        check_columns(&actual, table, resolved, true)?;
-        require_pk(conn, table)?;
-    }
-    Ok(())
-}
-
-/// v1 只读校验：必填表齐全、列结构与主键/唯一约束合格，不触发升级。
-pub(crate) fn validate_v1_reader(conn: &Connection) -> Result<(), StoreError> {
-    for (table, spec) in COLUMN_SPECS {
-        let actual = table_columns(conn, table)?
-            .ok_or_else(|| invalid(format!("missing schema object: {table}")))?;
-        let resolved = if *table == "process_meter_requests" {
-            meter_spec(&actual, spec)
-        } else {
-            spec
-        };
-        check_columns(&actual, table, resolved, false)?;
-        require_pk(conn, table)?;
-    }
-    for (table, unique) in REQUIRED_UNIQUE {
-        require_unique(conn, table, unique)?;
+            check_columns(&actual, table, spec, v0)?;
+            require_pk(conn, table)?;
+        }
+        for (name, unique) in REQUIRED_UNIQUE {
+            if name == table {
+                require_unique(conn, table, unique)?;
+            }
+        }
     }
     Ok(())
 }

@@ -480,14 +480,11 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_launching_is_reconciled_and_retains_worktree() {
+    fn interrupted_launching_without_private_record_is_cleaned_without_signalling() {
         let fx = Fixture::new();
         fx.worktree("proc-7", WorktreeRecordState::Running, None, NOW);
         let _ = fx.launch("proc-7", 1, 1, OLD_DAEMON, NOW);
-        let leftover = token_for(707);
-        fx.record_trusted("proc-7", 1, 1, &leftover, NOW);
         let verifier = MockIdentityVerifier::new();
-        verifier.register(leftover.clone());
         let live = live_set();
         let report = reconcile(&fx, &verifier, &live, NOW, TTL_MS)
             .unwrap_or_else(|e| panic!("reconcile: {e}"));
@@ -504,6 +501,152 @@ mod tests {
         assert_eq!(wt.retained_at.as_deref(), Some(NOW));
         assert_eq!(wt.expires_at.as_deref(), Some(EXPIRES));
         assert_eq!(wt.reason.as_deref(), Some("process_launching_interrupted"));
+    }
+
+    fn interrupted_launch(token: &OsIdentityToken) -> Fixture {
+        let fx = Fixture::new();
+        fx.worktree("proc-lost", WorktreeRecordState::Running, None, NOW);
+        let rec = fx.launch("proc-lost", 1, 2, OLD_DAEMON, NOW);
+        assert!(rec.os_pid.is_none() && rec.pid_start_token.is_none());
+        fx.record_trusted("proc-lost", 1, 2, token, NOW);
+        fx
+    }
+
+    fn assert_launch_protected(fx: &Fixture, report: &ReconcileReport, token: &OsIdentityToken) {
+        assert_eq!((report.launching_cleaned, report.unresolved), (0, 1));
+        assert_eq!(report.unresolved_worktrees, 1);
+        assert_eq!(
+            fx.exec_state("proc-lost", 1, 2),
+            ProcessExecState::Unresolved
+        );
+        assert_eq!(
+            fx.store_records(),
+            [fx.trusted_record("proc-lost", 1, 2, token, NOW)]
+        );
+        let wt = fx.get_worktree("proc-lost");
+        assert_eq!(wt.state, WorktreeRecordState::Unresolved);
+        assert!(wt.retained_at.is_none() && wt.expires_at.is_none());
+    }
+
+    #[test]
+    fn interrupted_launching_verifies_private_identity_before_cleanup() -> Result<()> {
+        for alive in [false, true] {
+            let token = token_for(707);
+            let fx = interrupted_launch(&token);
+            let verifier = MockIdentityVerifier::new();
+            verifier.register(token.clone());
+            if !alive {
+                verifier.mark_exited(token.os_pid);
+            }
+            let report = reconcile(&fx, &verifier, &live_set(), NOW, TTL_MS)?;
+            assert_eq!(verifier.verify_calls(), 1);
+            assert_eq!(
+                verifier.terminated_pids(),
+                if alive { vec![707] } else { vec![] }
+            );
+            assert_eq!((report.launching_cleaned, report.unresolved), (1, 0));
+            assert_eq!(report.details[0].os_pid, Some(707));
+            assert_eq!(
+                fx.exec_state("proc-lost", 1, 2),
+                ProcessExecState::Reconciled
+            );
+            assert!(fx.store_records().is_empty());
+            let wt = fx.get_worktree("proc-lost");
+            assert_eq!(wt.state, WorktreeRecordState::CrashRetained);
+            assert_eq!(wt.expires_at.as_deref(), Some(EXPIRES));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_launching_protects_live_refused_and_partial_cleanup() -> Result<()> {
+        let token = token_for(708);
+        let verifier = MockIdentityVerifier::new();
+        verifier.register(altered_token(708));
+        for check in [
+            &verifier as &dyn ProcessIdentityVerifier,
+            &PartialCleanupVerifier,
+        ] {
+            let fx = interrupted_launch(&token);
+            let live = HashSet::from([ExecIdentityKey::new("proc-lost", 1, 2)]);
+            let skipped = reconcile(&fx, check, &live, NOW, TTL_MS)?;
+            assert_eq!(skipped.skipped_live, 1);
+            assert_eq!(fx.store_records().len(), 1);
+            assert_eq!(
+                fx.exec_state("proc-lost", 1, 2),
+                ProcessExecState::Launching
+            );
+            let first = reconcile(&fx, check, &live_set(), NOW, TTL_MS)?;
+            assert_launch_protected(&fx, &first, &token);
+            let before = fx.get_worktree("proc-lost");
+            let second = reconcile(&fx, check, &live_set(), NOW, TTL_MS)?;
+            assert_launch_protected(&fx, &second, &token);
+            assert_eq!(fx.get_worktree("proc-lost"), before);
+        }
+        assert_eq!(verifier.verify_calls(), 1);
+        assert!(verifier.terminated_pids().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn interrupted_launching_never_forgets_a_real_suspended_child() -> Result<()> {
+        check_interrupted_child(OsProcessIdentityVerifier::new(), false)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn interrupted_launching_preserves_the_live_child_on_enosys() -> Result<()> {
+        check_interrupted_child(OsProcessIdentityVerifier::with_pidfd_unavailable(), true)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn check_interrupted_child(verifier: OsProcessIdentityVerifier, refused: bool) -> Result<()> {
+        use crate::kernel::runner::{ExecutionRunner, OsProcessRunner, SpawnSpec};
+
+        #[cfg(windows)]
+        let (program, argv) = ("ping", vec!["-n".into(), "30".into(), "127.0.0.1".into()]);
+        #[cfg(target_os = "linux")]
+        let (program, argv) = ("/usr/bin/sleep", vec!["30".into()]);
+        let mut exec = OsProcessRunner.spawn(SpawnSpec {
+            program: program.into(),
+            argv,
+            cwd: std::env::current_dir()?,
+            env: vec![],
+            extra_env: vec![],
+            proc_token: None,
+            process_id: "proc-lost".into(),
+            raw_tail: None,
+            same_package_dir: None,
+        })?;
+        let token = exec
+            .identity_token()?
+            .unwrap_or_else(|| panic!("missing token"));
+        let fx = interrupted_launch(&token);
+        assert_eq!(exec.try_wait()?, None);
+        let report = reconcile(&fx, &verifier, &live_set(), NOW, TTL_MS)?;
+        assert_eq!(exec.try_wait()?.is_none(), refused, "{report:?}");
+        #[cfg(target_os = "linux")]
+        {
+            assert_launch_protected(&fx, &report, &token);
+            let reason = report.details[0].reason.as_deref().unwrap_or_default();
+            assert!(reason.contains(if refused {
+                "ENOSYS"
+            } else {
+                "pidfd_single_process_only"
+            }));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(report.launching_cleaned, 1);
+            assert!(fx.store_records().is_empty());
+            assert_eq!(
+                fx.exec_state("proc-lost", 1, 2),
+                ProcessExecState::Reconciled
+            );
+        }
+        assert!(!exec.terminate_and_wait()?.success);
+        Ok(())
     }
 
     #[test]
