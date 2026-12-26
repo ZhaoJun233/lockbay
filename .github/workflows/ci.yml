@@ -9,8 +9,7 @@ on:
       - main
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,10 +19,53 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  lint-workflows:
+    name: Lint Workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download actionlint
+        run: |
+          curl -fsSL \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz" \
+            -o actionlint.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          ./actionlint -color
+
+      - name: Validate Dependabot YAML and guard syntax
+        run: |
+          ruby -ryaml -e 'YAML.safe_load_file(".github/dependabot.yml")'
+          python -m py_compile scripts/ci_repo_guard.py
+
+      - name: Run repository guard
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python -B scripts/ci_repo_guard.py --base "${PR_BASE_SHA:-$PUSH_BEFORE_SHA}" --head "${PR_HEAD_SHA:-HEAD}"
+
   verify:
     name: Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -31,25 +73,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Set up Python 3.12 (stdlib script runner)
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-
-      - name: Check public repository paths and whitespace
-        shell: python
-        run: |
-          import re, subprocess
-          forbidden = re.compile(rb'^(docs|models)/|HISTORY_BEHAVIOR\.md|(^|/)AGENTS\.md$|(^|/)CLAUDE\.md$|_(PLAN|DESIGN|AUDIT|REPORT)')
-          paths = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', '-z', 'HEAD']).split(b'\0')
-          matches = [path for path in paths if forbidden.search(path)]
-          if matches:
-              raise SystemExit(f'Forbidden tracked paths: {matches!r}')
-          subprocess.run(['git', 'diff', '--check'], check=True)
 
       - name: Install Linux Tauri system dependencies
         if: runner.os == 'Linux'
@@ -78,12 +110,12 @@ jobs:
         run: git config --global init.defaultBranch main
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: "12.6.0"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: "pnpm"
@@ -93,14 +125,14 @@ jobs:
         run: rustup show active-toolchain
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             src-tauri -> target
 
       - name: Install dependency policy checks
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny@0.22.3,cargo-machete@0.10.1
 
@@ -116,7 +148,6 @@ jobs:
       - name: Run full verification gate
         run: cargo xtask tier2
 
-      # tier2 removes its temporary externalBin placeholders on exit.
       - name: Stage debug sidecars for Tauri tests
         run: cargo xtask stage-binaries
 

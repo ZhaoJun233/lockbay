@@ -6,8 +6,7 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,42 +20,48 @@ jobs:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             platform_tag: linux-x64
-            tauri_cmd: ./frontend/node_modules/.bin/tauri build --bundles deb
+            tauri_bin: ./frontend/node_modules/.bin/tauri
+            tauri_args: build --bundles deb
             bundle_paths: src-tauri/target/release/bundle/deb/*.deb
           - os: windows-latest
             platform_tag: windows-x64
-            tauri_cmd: .\frontend\node_modules\.bin\tauri.cmd build
+            tauri_bin: ./frontend/node_modules/.bin/tauri.cmd
+            tauri_args: build
             bundle_paths: |
               src-tauri/target/release/bundle/nsis/*.exe
               src-tauri/target/release/bundle/msi/*.msi
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Set up Python 3.12 (stdlib script runner)
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - name: Check public repository paths and whitespace
-        shell: python
+      - name: Run repository guard
+        shell: bash
+        env:
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
-          import re, subprocess
-          forbidden = re.compile(rb'^(docs|models)/|HISTORY_BEHAVIOR\.md|(^|/)AGENTS\.md$|(^|/)CLAUDE\.md$|_(PLAN|DESIGN|AUDIT|REPORT)')
-          paths = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', '-z', 'HEAD']).split(b'\0')
-          matches = [path for path in paths if forbidden.search(path)]
-          if matches:
-              raise SystemExit(f'Forbidden tracked paths: {matches!r}')
-          subprocess.run(['git', 'diff', '--check'], check=True)
+          args=(--base "$PUSH_BEFORE_SHA")
+          if [[ -n "$RELEASE_TAG" ]]; then
+            args+=(--tag "$RELEASE_TAG")
+          fi
+          python -B scripts/ci_repo_guard.py "${args[@]}"
 
       - name: Install Linux Tauri system dependencies
         if: runner.os == 'Linux'
@@ -85,12 +90,12 @@ jobs:
         run: git config --global init.defaultBranch main
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: "12.6.0"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: "pnpm"
@@ -100,34 +105,14 @@ jobs:
         run: rustup show active-toolchain
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             src-tauri -> target
 
-      - name: Verify release tag matches app version
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        run: |
-          python -B - << 'EOF'
-          import json, os, pathlib, tomllib
-          tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("v")
-          ws_ver = tomllib.loads(pathlib.Path("Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
-          tauri_ver = json.loads(pathlib.Path("src-tauri/tauri.conf.json").read_text("utf-8"))["version"]
-          cargo_ver = tomllib.loads(pathlib.Path("src-tauri/Cargo.toml").read_text("utf-8"))["package"]["version"]
-          fe_ver = json.loads(pathlib.Path("frontend/package.json").read_text("utf-8"))["version"]
-          assert tag_ver == ws_ver == tauri_ver == cargo_ver == fe_ver, (
-              tag_ver,
-              ws_ver,
-              tauri_ver,
-              cargo_ver,
-              fe_ver,
-          )
-          EOF
-
       - name: Install dependency policy checks
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny@0.22.3,cargo-machete@0.10.1
 
@@ -165,13 +150,7 @@ jobs:
               data = pathlib.Path(tmp) / "data"
               ws.mkdir()
               proc = subprocess.Popen(
-                  [
-                      str(daemon_exe),
-                      "--port", "18429",
-                      "--workspace", str(ws),
-                      "--data-dir", str(data),
-                      "--ephemeral-parent-pid", str(os.getpid()),
-                  ]
+                  [str(daemon_exe), "--port", "18429", "--workspace", str(ws), "--data-dir", str(data), "--ephemeral-parent-pid", str(os.getpid())]
               )
               try:
                   for _ in range(60):
@@ -190,44 +169,26 @@ jobs:
                       raise AssertionError("lockbayd health smoke test timed out")
                   token = (data / "daemon.token").read_text("utf-8").strip()
                   assert len(token) == 64
-                  headers = {
-                      "Authorization": f"Bearer {token}",
-                      "X-Lockbay-Client": "desktop-ui",
-                  }
+                  headers = {"Authorization": f"Bearer {token}", "X-Lockbay-Client": "desktop-ui"}
                   ws_req = urllib.request.Request("http://127.0.0.1:18429/api/workspaces", headers=headers)
                   with urllib.request.urlopen(ws_req, timeout=5) as r:
                       assert r.status == 200
                       ws_data = json.loads(r.read())
                   ws_id = ws_data.get("active_workspace_id")
                   assert ws_id, ws_data
-                  cdp_req = urllib.request.Request(
-                      f"http://127.0.0.1:18429/api/workspaces/{ws_id}/preview/cdp-status",
-                      headers=headers,
-                  )
+                  cdp_req = urllib.request.Request(f"http://127.0.0.1:18429/api/workspaces/{ws_id}/preview/cdp-status", headers=headers)
                   with urllib.request.urlopen(cdp_req, timeout=5) as r:
                       assert r.status == 200
                       cdp_data = json.loads(r.read())
                   assert isinstance(cdp_data.get("available"), bool), cdp_data
-                  snapshot_req = urllib.request.Request(
-                      f"http://127.0.0.1:18429/api/workspaces/{ws_id}/agent-os/snapshot",
-                      headers=headers,
-                  )
+                  snapshot_req = urllib.request.Request(f"http://127.0.0.1:18429/api/workspaces/{ws_id}/agent-os/snapshot", headers=headers)
                   with urllib.request.urlopen(snapshot_req, timeout=5) as r:
                       assert r.status == 200
                       snapshot = json.loads(r.read())
                   watermark = snapshot.get("watermark")
                   assert isinstance(watermark, str) and watermark.isdecimal(), snapshot
                   assert isinstance(snapshot.get("goals"), list), snapshot
-                  cli_out = subprocess.check_output(
-                      [
-                          str(cli_exe),
-                          "--api-url", "http://127.0.0.1:18429",
-                          "--data-dir", str(data),
-                          "health",
-                      ],
-                      text=True,
-                      timeout=10,
-                  )
+                  cli_out = subprocess.check_output([str(cli_exe), "--api-url", "http://127.0.0.1:18429", "--data-dir", str(data), "health"], text=True, timeout=10)
                   assert json.loads(cli_out).get("app") == "lockbay"
               finally:
                   proc.terminate()
@@ -239,7 +200,13 @@ jobs:
           EOF
 
       - name: Build Tauri installers
-        run: ${{ matrix.tauri_cmd }}
+        shell: bash
+        env:
+          TAURI_BIN: ${{ matrix.tauri_bin }}
+          TAURI_ARGS: ${{ matrix.tauri_args }}
+        run: |
+          read -r -a args <<< "$TAURI_ARGS"
+          "$TAURI_BIN" "${args[@]}"
 
       - name: Collect installers and calculate SHA256 checksums
         shell: python
@@ -266,7 +233,7 @@ jobs:
                       sums.write(f'{digest}  {path.name}\n')
 
       - name: Upload installer artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lockbay-${{ matrix.platform_tag }}
           path: installers/
@@ -280,10 +247,13 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     runs-on: ubuntu-latest
     steps:
       - name: Download installer artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: lockbay-*
           path: release-artifacts
@@ -294,7 +264,7 @@ jobs:
         run: sha256sum --check linux-x64-SHA256SUMS.txt windows-x64-SHA256SUMS.txt
 
       - name: Create or update GitHub Draft Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           draft: true
           generate_release_notes: true

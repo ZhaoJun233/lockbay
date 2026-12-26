@@ -73,4 +73,3 @@ def recovery_targets(repo, data, folder):
     check(type(targets) is list and len(targets) == 2 and targets[1] == str((data / 'audit.db').resolve())
           and targets[0] in boards, 'Recovery target mismatch')
     return [Path(target) for target in targets]
-
