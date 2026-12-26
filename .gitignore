@@ -46,6 +46,10 @@ Thumbs.db
 /docs/
 /models/
 /tests/loopback/HISTORY_BEHAVIOR.md
+*_PLAN*.md
+*_DESIGN*.md
+*_AUDIT*.md
+*_REPORT*.md
 
 # 本机 AI / Agent 规则与私有工具配置
 AGENTS.md
