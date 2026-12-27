@@ -42,7 +42,8 @@ fn installed(dir: &Path, bin: &str) -> Result<bool> {
     {
         Ok(out) if out.status.success() => Ok(true),
         Ok(out) => Err(format!(
-            "{bin} --version failed: {}",
+            "{bin} --version failed ({}): {}",
+            out.status,
             String::from_utf8_lossy(&out.stderr)
         )
         .into()),
@@ -119,6 +120,17 @@ pub(super) fn tier2(root: &Path) -> Result {
     run(root, python, &["scripts/verify.py"])
 }
 
+fn workspace_tests(nextest: bool) -> &'static [&'static [&'static str]] {
+    if nextest {
+        &[
+            &["nextest", "run", "--locked", "--workspace"],
+            &["test", "--locked", "--workspace", "--doc"],
+        ]
+    } else {
+        &[&["test", "--locked", "--workspace"]]
+    }
+}
+
 pub(super) fn rust_checks(root: &Path) -> Result {
     architecture::check(root)?;
     budgets::check(root)?;
@@ -139,12 +151,29 @@ pub(super) fn rust_checks(root: &Path) -> Result {
             "warnings",
         ],
     )?;
-    run(root, "cargo", &["test", "--locked", "--workspace"])?;
+    let nextest = installed(root, "cargo-nextest").unwrap_or_else(|error| {
+        eprintln!("[NOT INSTALLED] cargo-nextest; probe failed: {error}; using cargo test");
+        false
+    });
+    for args in workspace_tests(nextest) {
+        run(root, "cargo", args)?;
+    }
     if installed(root, "cargo-deny")? {
         run(root, "cargo", &["deny", "--locked", "check"])?;
     }
     run(root, "cargo-machete", &[])?;
     run(&root.join("frontend"), "pnpm", &["run", "check:unused"])
+}
+
+#[test]
+fn workspace_test_commands_preserve_doctests() {
+    let fallback = workspace_tests(false);
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0], ["test", "--locked", "--workspace"]);
+    let fast = workspace_tests(true);
+    assert_eq!(fast.len(), 2);
+    assert_eq!(fast[0], ["nextest", "run", "--locked", "--workspace"]);
+    assert_eq!(fast[1], ["test", "--locked", "--workspace", "--doc"]);
 }
 
 fn host_triple(root: &Path) -> Result<String> {

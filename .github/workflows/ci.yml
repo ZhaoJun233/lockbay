@@ -50,7 +50,7 @@ jobs:
         shell: bash
         run: |
           ruby -ryaml -e 'YAML.safe_load_file(".github/dependabot.yml")'
-          python -m py_compile scripts/ci_repo_guard.py scripts/smoke_native_binaries.py scripts/collect_installers.py
+          python -m py_compile scripts/ci_repo_guard.py scripts/smoke_native_binaries.py scripts/collect_installers.py scripts/ci_summary.py
 
       - name: Run repository guard
         shell: bash
@@ -128,14 +128,15 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          cache-on-failure: true
           workspaces: |
             . -> target
             src-tauri -> target
 
-      - name: Install dependency policy checks
+      - name: Install dependency policy checks and nextest
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
-          tool: cargo-deny@0.22.3,cargo-machete@0.10.1
+          tool: cargo-deny@0.22.3,cargo-machete@0.10.1,cargo-nextest@0.9.154
 
       - name: Install frozen Node dependencies
         run: pnpm --dir frontend install --frozen-lockfile
@@ -144,19 +145,56 @@ jobs:
         run: cargo build --locked --bin lockbayd
 
       - name: Check frontend and daemon schemas
+        id: schema
         run: node scripts/check_lockbay_schema.mjs
 
       - name: Run full verification gate
+        id: verify
+        env:
+          RUST_BACKTRACE: "1"
         run: cargo xtask tier2
 
       - name: Stage debug sidecars for Tauri tests
+        id: stage
         run: cargo xtask stage-binaries
 
       - name: Test Tauri shell
+        id: tauri
+        env:
+          RUST_BACKTRACE: "1"
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
       - name: Smoke test staged native binaries
+        id: smoke
         shell: bash
         env:
+          RUST_BACKTRACE: "1"
           BIN_DIR: src-tauri/binaries
         run: python -B scripts/smoke_native_binaries.py --bin-dir "$BIN_DIR" --port 0 --timeout 15
+
+      - name: Summarize verification
+        id: summary
+        if: always()
+        shell: bash
+        env:
+          SCHEMA: ${{ steps.schema.outcome }}
+          VERIFY: ${{ steps.verify.outcome }}
+          STAGE: ${{ steps.stage.outcome }}
+          TAURI: ${{ steps.tauri.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          python -B scripts/ci_summary.py \
+            --step "schema=$SCHEMA" --step "verify=$VERIFY" --step "stage=$STAGE" \
+            --step "tauri=$TAURI" --step "smoke=$SMOKE" \
+            --output "$RUNNER_TEMP/ci-diagnostics.md"
+          cat "$RUNNER_TEMP/ci-diagnostics.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload failure diagnostics
+        if: failure() && steps.summary.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-diagnostics-${{ matrix.os }}
+          path: ${{ runner.temp }}/ci-diagnostics.md
+          retention-days: 7
+          if-no-files-found: ignore
