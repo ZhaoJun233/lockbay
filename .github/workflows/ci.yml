@@ -46,10 +46,11 @@ jobs:
           tar -xzf actionlint.tar.gz actionlint
           ./actionlint -color
 
-      - name: Validate Dependabot YAML and guard syntax
+      - name: Validate Dependabot YAML and Python script syntax
+        shell: bash
         run: |
           ruby -ryaml -e 'YAML.safe_load_file(".github/dependabot.yml")'
-          python -m py_compile scripts/ci_repo_guard.py
+          python -m py_compile scripts/ci_repo_guard.py scripts/smoke_native_binaries.py scripts/collect_installers.py
 
       - name: Run repository guard
         shell: bash
@@ -153,3 +154,9 @@ jobs:
 
       - name: Test Tauri shell
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Smoke test staged native binaries
+        shell: bash
+        env:
+          BIN_DIR: src-tauri/binaries
+        run: python -B scripts/smoke_native_binaries.py --bin-dir "$BIN_DIR" --port 0 --timeout 15

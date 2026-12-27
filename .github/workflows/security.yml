@@ -1,0 +1,57 @@
+name: Security Patrol
+
+# Online-only scheduled/manual checks, independent of the offline verify.py gate.
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: security-patrol-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-deny@0.22.3
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "12.6.0"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Audit Rust workspace
+        run: cargo deny --locked check
+
+      # The root bans policy excludes Tauri from the workspace only.
+      - name: Audit desktop advisories and sources
+        if: ${{ !cancelled() }}
+        run: |
+          grep -HxcF '[[package]]' src-tauri/Cargo.lock
+          cargo deny --log-level info --config deny.toml --manifest-path src-tauri/Cargo.toml --locked check advisories sources
+
+      - name: Audit frontend dependencies
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          test -s frontend/pnpm-lock.yaml
+          printf '### Frontend audit (high and critical)\n\n```text\n' >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          pnpm --dir frontend audit --audit-level=high 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

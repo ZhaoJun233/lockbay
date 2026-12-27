@@ -137,67 +137,9 @@ jobs:
 
       - name: Smoke test packaged native binaries
         shell: bash
-        run: |
-          python -B - << 'EOF'
-          import json, os, pathlib, subprocess, tempfile, time, urllib.error, urllib.request
-          bin_dir = pathlib.Path("src-tauri/binaries")
-          daemons = sorted(p for p in bin_dir.glob("lockbayd-*") if p.stat().st_size > 100_000)
-          clis = sorted(p for p in bin_dir.glob("lockbay-*") if p.stat().st_size > 100_000)
-          assert len(daemons) == len(clis) == 1, (daemons, clis)
-          daemon_exe, cli_exe = daemons[0], clis[0]
-          with tempfile.TemporaryDirectory() as tmp:
-              ws = pathlib.Path(tmp) / "ws"
-              data = pathlib.Path(tmp) / "data"
-              ws.mkdir()
-              proc = subprocess.Popen(
-                  [str(daemon_exe), "--port", "18429", "--workspace", str(ws), "--data-dir", str(data), "--ephemeral-parent-pid", str(os.getpid())]
-              )
-              try:
-                  for _ in range(60):
-                      if proc.poll() is not None:
-                          raise RuntimeError(f"lockbayd exited with code {proc.returncode}")
-                      try:
-                          with urllib.request.urlopen("http://127.0.0.1:18429/api/health", timeout=1) as r:
-                              health = json.loads(r.read())
-                              assert health.get("app") == "lockbay", health
-                              break
-                      except urllib.error.HTTPError:
-                          raise
-                      except (ConnectionError, TimeoutError, urllib.error.URLError):
-                          time.sleep(0.25)
-                  else:
-                      raise AssertionError("lockbayd health smoke test timed out")
-                  token = (data / "daemon.token").read_text("utf-8").strip()
-                  assert len(token) == 64
-                  headers = {"Authorization": f"Bearer {token}", "X-Lockbay-Client": "desktop-ui"}
-                  ws_req = urllib.request.Request("http://127.0.0.1:18429/api/workspaces", headers=headers)
-                  with urllib.request.urlopen(ws_req, timeout=5) as r:
-                      assert r.status == 200
-                      ws_data = json.loads(r.read())
-                  ws_id = ws_data.get("active_workspace_id")
-                  assert ws_id, ws_data
-                  cdp_req = urllib.request.Request(f"http://127.0.0.1:18429/api/workspaces/{ws_id}/preview/cdp-status", headers=headers)
-                  with urllib.request.urlopen(cdp_req, timeout=5) as r:
-                      assert r.status == 200
-                      cdp_data = json.loads(r.read())
-                  assert isinstance(cdp_data.get("available"), bool), cdp_data
-                  snapshot_req = urllib.request.Request(f"http://127.0.0.1:18429/api/workspaces/{ws_id}/agent-os/snapshot", headers=headers)
-                  with urllib.request.urlopen(snapshot_req, timeout=5) as r:
-                      assert r.status == 200
-                      snapshot = json.loads(r.read())
-                  watermark = snapshot.get("watermark")
-                  assert isinstance(watermark, str) and watermark.isdecimal(), snapshot
-                  assert isinstance(snapshot.get("goals"), list), snapshot
-                  cli_out = subprocess.check_output([str(cli_exe), "--api-url", "http://127.0.0.1:18429", "--data-dir", str(data), "health"], text=True, timeout=10)
-                  assert json.loads(cli_out).get("app") == "lockbay"
-              finally:
-                  proc.terminate()
-                  try:
-                      proc.wait(timeout=5)
-                  except subprocess.TimeoutExpired:
-                      proc.kill()
-                      proc.wait(timeout=5)
-          EOF
+        env:
+          BIN_DIR: src-tauri/binaries
+        run: python -B scripts/smoke_native_binaries.py --bin-dir "$BIN_DIR" --port 0 --timeout 15
 
       - name: Build Tauri installers
         shell: bash
@@ -209,28 +151,11 @@ jobs:
           "$TAURI_BIN" "${args[@]}"
 
       - name: Collect installers and calculate SHA256 checksums
-        shell: python
+        shell: bash
         env:
           BUNDLE_PATHS: ${{ matrix.bundle_paths }}
           PLATFORM: ${{ matrix.platform_tag }}
-        run: |
-          import hashlib, os, pathlib, shutil
-          output = pathlib.Path('installers')
-          output.mkdir()
-          manifest = output / f"{os.environ['PLATFORM']}-SHA256SUMS.txt"
-          with manifest.open('w', encoding='utf-8', newline='\n') as sums:
-              for pattern in os.environ['BUNDLE_PATHS'].strip().splitlines():
-                  files = sorted(pathlib.Path().glob(pattern))
-                  if not files:
-                      raise SystemExit(f'No installers matching {pattern}')
-                  for path in files:
-                      dest = output / path.name
-                      if dest.exists():
-                          raise SystemExit(f'Duplicate installer name: {path.name}')
-                      shutil.copyfile(path, dest)
-                      with dest.open('rb') as bundle:
-                          digest = hashlib.file_digest(bundle, 'sha256').hexdigest()
-                      sums.write(f'{digest}  {path.name}\n')
+        run: python -B scripts/collect_installers.py
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -262,6 +187,14 @@ jobs:
       - name: Verify installer checksums
         working-directory: release-artifacts
         run: sha256sum --check linux-x64-SHA256SUMS.txt windows-x64-SHA256SUMS.txt
+
+      - name: Attest installer build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release-artifacts/*.deb
+            release-artifacts/*.exe
+            release-artifacts/*.msi
 
       - name: Create or update GitHub Draft Release
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
