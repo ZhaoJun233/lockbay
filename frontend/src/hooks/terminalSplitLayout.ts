@@ -15,12 +15,7 @@ export const MIN_PANE_HEIGHT_PX = 140;
 const SASH_PX = 1;
 
 type TerminalSplitMode =
-  | "single"
-  | "split-2-h"
-  | "split-2-v"
-  | "split-3-left"
-  | "split-3-top"
-  | "split-4";
+  "single" | "split-2-h" | "split-2-v" | "split-3-left" | "split-3-top" | "split-4";
 
 interface PaneGridPlacement {
   readonly slotId: string;

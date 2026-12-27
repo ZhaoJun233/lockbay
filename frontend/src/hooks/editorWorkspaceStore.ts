@@ -10,8 +10,7 @@ import {
 } from "./editorTabsState";
 
 export type EditorCallOutcome<T> =
-  | { readonly ok: true; readonly data: T }
-  | { readonly ok: false; readonly err: unknown };
+  { readonly ok: true; readonly data: T } | { readonly ok: false; readonly err: unknown };
 
 function formatEditorError(err: unknown, fallback: string): string {
   return err instanceof ApiError ? err.message : fallback;

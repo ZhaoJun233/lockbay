@@ -124,12 +124,7 @@ export interface DiffDrawerTarget {
 export type DrawerTab = "diff" | "log";
 export type DrawerFeedback = { readonly ok: boolean; readonly text: string };
 export type DrawerSyncDecision =
-  | "reset"
-  | "load_new"
-  | "clear_worktree"
-  | "clear_task"
-  | "reload_worktree"
-  | "noop";
+  "reset" | "load_new" | "clear_worktree" | "clear_task" | "reload_worktree" | "noop";
 
 export interface DrawerSyncSnapshot {
   readonly key: string | null;

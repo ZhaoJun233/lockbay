@@ -8,6 +8,7 @@
 | 0002 | [分三阶段加固 CI/CD 供应链与工作流](0002-ci-supply-chain-and-workflow-hardening.md) | Accepted | 2026-12-27 |
 | 0003 | [发布前强制独立全栈工程化复审](0003-pre-release-engineering-review-gate.md) | Accepted | 2026-12-26 |
 | 0004 | [依赖安全升级与 Linux 单实例的限时例外](0004-dependency-security-upgrade-and-zbus-exception.md) | Accepted | 2026-12-27 |
+| 0005 | [统一 pnpm 版本源并分批维护兼容依赖](0005-pnpm-package-manager-and-patch-hygiene.md) | Accepted | 2026-12-27 |
 
 ## 新增与取代
 

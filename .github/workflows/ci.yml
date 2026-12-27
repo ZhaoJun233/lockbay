@@ -116,10 +116,34 @@ jobs:
       - name: Configure Git default branch
         run: git config --global init.defaultBranch main
 
+      - name: Validate pinned pnpm packageManager
+        shell: bash
+        run: |
+          python -B -c '
+          import json, re
+          data = json.load(open("frontend/package.json", encoding="utf-8"))
+          pm = data.get("packageManager", "")
+          if not isinstance(pm, str) or not re.fullmatch(r"pnpm@[0-9]+\.[0-9]+\.[0-9]+", pm):
+              raise SystemExit(f"Invalid packageManager: {pm!r}")
+          if "packageManager" in (data.get("devEngines") or {}):
+              raise SystemExit("Conflicting devEngines.packageManager is forbidden")
+          print(f"[OK] packageManager={pm}")
+          '
+
       - name: Set up pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: "12.6.0"
+          package_json_file: "frontend/package.json"
+
+      - name: Verify active pnpm version
+        shell: bash
+        run: |
+          expected=$(python -B -c 'import json; print(json.load(open("frontend/package.json", encoding="utf-8"))["packageManager"].split("@", 1)[1])')
+          actual=$(pnpm --version)
+          if [ "$actual" != "$expected" ]; then
+            echo "Expected pnpm $expected, got $actual" >&2
+            exit 1
+          fi
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

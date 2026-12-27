@@ -33,7 +33,7 @@
 
 ## 快速开始
 
-准备 Git、[Rust 1.100.0](./rust-toolchain.toml)、Node.js 22.12+、pnpm 12.6.0、Python 3.12 和 [Tauri v2 系统依赖](https://v2.tauri.app/start/prerequisites/)。先在终端确认 `claude` 或 `codex` 能正常执行任务。
+准备 Git、[Rust 1.100.0](./rust-toolchain.toml)、Node.js 22.12+、pnpm 12.31.0、Python 3.12 和 [Tauri v2 系统依赖](https://v2.tauri.app/start/prerequisites/)。先在终端确认 `claude` 或 `codex` 能正常执行任务。
 
 ```bash
 git clone https://github.com/ZhaoJun233/lockbay.git
