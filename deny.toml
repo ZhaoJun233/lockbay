@@ -1,7 +1,7 @@
 [advisories]
 yanked = "deny"
-# Reviewed 2026-12-26. Both lockfiles pin unmaintained chrono 0.4.45
-# via lockbay-runtime and serde_with respectively. Track upstream maintenance
+# Only the root workspace pins unmaintained chrono 0.4.45 via
+# lockbay-runtime. Track upstream maintenance
 # at https://github.com/chronotope/chrono/issues/1768 and revisit on migration.
 ignore = ["RUSTSEC-2026-0543"]
 

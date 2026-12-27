@@ -247,6 +247,13 @@ it("keeps audit global without a workspace and distinguishes empty/missing/busy/
   ).toBe(true);
 });
 
+it("accepts UTC and colon-separated offsets in worktree timestamps", () => {
+  const parse = (as_of: string) => WorktreeLedgerSchema.safeParse({ ...trees, as_of }).success;
+  expect(parse("2026-12-27T08:00:00+08:00")).toBe(true);
+  expect(parse("2026-12-27T00:00:00Z")).toBe(true);
+  expect(parse("2026-12-27T08:00:00+0800")).toBe(false);
+});
+
 it("rejects non-wire fields, unsupported enums, imprecise amounts and write capabilities", () => {
   expect(
     HubSchema.safeParse({ servers: [{ ...hub.servers[0], command: "private" }] }).success,

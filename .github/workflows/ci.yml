@@ -100,6 +100,12 @@ jobs:
             librsvg2-dev \
             patchelf
 
+      - name: Log Linux distribution and desktop library versions
+        if: runner.os == 'Linux'
+        run: |
+          cat /etc/os-release
+          pkg-config --modversion webkit2gtk-4.1 gtk+-3.0 ayatana-appindicator3-0.1
+
       - name: Enable Chromium user namespaces on Ubuntu 24.04 CI
         if: runner.os == 'Linux'
         run: |

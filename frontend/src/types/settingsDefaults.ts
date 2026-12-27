@@ -31,11 +31,11 @@ const common = {
   workspace_reference_dirs: directories,
 };
 export const SettingsSchema = z
-  .object({ ...common, version: count, preset_defaults: z.record(OfficialPreset, preset) })
+  .object({ ...common, version: count, preset_defaults: z.partialRecord(OfficialPreset, preset) })
   .strict();
 export type SettingsDefaults = z.infer<typeof SettingsSchema>;
 export const DefaultsPatchSchema = z
-  .object({ ...common, preset_defaults: z.record(OfficialPreset, preset.partial()) })
+  .object({ ...common, preset_defaults: z.partialRecord(OfficialPreset, preset.partial()) })
   .strict()
   .partial()
   .extend({ version: count });

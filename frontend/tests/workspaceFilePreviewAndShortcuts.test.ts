@@ -7,6 +7,45 @@ import { shouldTriggerF2Rename, useWorkbenchShortcuts } from "../src/hooks/useWo
 import { parseInlineMarkdown, parseMarkdownBlocks } from "../src/types/markdownPreview";
 import type { WorkspaceFilePreviewResponse } from "../src/types/requests";
 import { hasPrintableTerminalOutput } from "../src/types/terminalThemes";
+import {
+  WorkspaceFilePreviewResponseSchema,
+  WriteWorkspaceFileResponseSchema,
+} from "../src/types/workspaceFiles";
+
+const written = {
+  rel_path: "README.md",
+  worktree_id: null,
+  size: 5,
+  line_count: 1,
+  etag: "etag-md",
+  mtime_ns: 1_790_000_000_000_000_000,
+};
+
+it("accepts nanoseconds or null in a file preview", () => {
+  const preview = {
+    ...written,
+    is_binary: false,
+    redacted: false,
+    truncated: false,
+    language_hint: "markdown",
+    content: "hello",
+    editable: true,
+    readonly_reason: null,
+  };
+  const parse = (mtime_ns: number | null) =>
+    WorkspaceFilePreviewResponseSchema.safeParse({ ...preview, mtime_ns }).success;
+  expect(parse(written.mtime_ns)).toBe(true);
+  expect(parse(null)).toBe(true);
+  for (const invalid of [1.5, NaN, Infinity]) expect(parse(invalid)).toBe(false);
+});
+
+it("requires integer nanoseconds after a file write", () => {
+  expect(WriteWorkspaceFileResponseSchema.parse(written).mtime_ns).toBe(written.mtime_ns);
+  for (const mtime_ns of [null, 1.5, NaN, Infinity]) {
+    const result = WriteWorkspaceFileResponseSchema.safeParse({ ...written, mtime_ns });
+    expect(result.success).toBe(false);
+  }
+});
 
 function ShortcutHarness(props: {
   readonly hasOpenContextMenu: boolean;

@@ -159,7 +159,11 @@ pub(super) fn rust_checks(root: &Path) -> Result {
         run(root, "cargo", args)?;
     }
     if installed(root, "cargo-deny")? {
-        run(root, "cargo", &["deny", "--locked", "check"])?;
+        let args: &[&str] = match env::var("CARGO_NET_OFFLINE").as_deref() {
+            Ok("true" | "1") => &["deny", "--offline", "--locked", "check"],
+            _ => &["deny", "--locked", "check"],
+        };
+        run(root, "cargo", args)?;
     }
     run(root, "cargo-machete", &[])?;
     run(&root.join("frontend"), "pnpm", &["run", "check:unused"])

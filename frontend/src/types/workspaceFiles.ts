@@ -35,7 +35,7 @@ export const WorkspaceFilePreviewResponseSchema = z
     language_hint: z.string(),
     content: z.string().nullable(),
     etag: z.string().nullable(),
-    mtime_ns: z.number().int().nullable(),
+    mtime_ns: z.number().refine(Number.isInteger).nullable(),
     editable: z.boolean(),
     readonly_reason: z.string().nullable(),
   })
@@ -60,7 +60,7 @@ export const WriteWorkspaceFileResponseSchema = z
     size: z.number().int().nonnegative(),
     line_count: z.number().int().nonnegative(),
     etag: z.string(),
-    mtime_ns: z.number().int(),
+    mtime_ns: z.number().refine(Number.isInteger),
   })
   .readonly();
 export type WriteWorkspaceFileResponse = z.infer<typeof WriteWorkspaceFileResponseSchema>;

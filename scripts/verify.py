@@ -155,7 +155,7 @@ def _collect_steps(env: dict[str, str]) -> list[tuple[str, list[str], Path]]:
     if has_tests:
         # 限制多核 Windows 宿主上的并行转译争用，保持全部断言与超时不降级。
         steps.append(
-            ("vitest", _resolve_cmd("pnpm", ["test", "--maxWorkers=2", "--minWorkers=1"], env), fe_dir)
+            ("vitest", _resolve_cmd("pnpm", ["test", "--maxWorkers=2"], env), fe_dir)
         )
     steps.append(("ts-budgets", _resolve_cmd("node", ["scripts/check_ts_budgets.mjs"], env), REPO_ROOT))
     steps.append(("vite-build", _resolve_cmd("pnpm", ["exec", "vite", "build"], env), fe_dir))

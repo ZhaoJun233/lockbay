@@ -1,0 +1,17 @@
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+unused-ignored-advisory = "deny"
+ignore = [
+  # Linux: tauri-plugin-single-instance@2.5.5 -> zbus@5.19.0.
+  # Track https://github.com/tauri-apps/plugins-workspace for zbus >= 6.9.
+  # cargo-deny blocks these exceptions from 2027-03-31 UTC.
+  { id = "RUSTSEC-2026-0370", reason = "zvariant 5.x merged into zbus 6; awaiting tauri-plugin-single-instance", allow = ["zbus@5.19.0", "zbus_macros@5.19.0", "zbus_names@4.3.5"], expiry = "2027-03-30" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.x merged into zbus 6; awaiting tauri-plugin-single-instance", allow = ["zbus@5.19.0", "zbus_macros@5.19.0"], expiry = "2027-03-30" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.x merged into zbus 6; awaiting tauri-plugin-single-instance", allow = ["zvariant@5.15.1"], expiry = "2027-03-30" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

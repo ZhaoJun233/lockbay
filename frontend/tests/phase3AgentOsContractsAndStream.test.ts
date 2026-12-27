@@ -130,6 +130,12 @@ function ShortcutHarness({ options }: { readonly options: UseGlobalShortcutsOpti
 }
 
 describe("Phase 3A Agent OS contracts, transcriptWs, and global shortcuts", () => {
+  it("requires the transcript payload key even when its value is null", () => {
+    const { payload: _payload, ...event } = makeTranscriptEvent(1, "hello");
+    expect(TranscriptEventSchema.safeParse({ ...event, payload: null }).success).toBe(true);
+    expect(TranscriptEventSchema.safeParse(event).success).toBe(false);
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();

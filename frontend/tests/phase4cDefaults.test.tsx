@@ -268,7 +268,8 @@ it.each(["GET first", "PATCH first"])(
 
 it("freezes edited new Goal drafts, requires inherited FullAccess confirmation, and submits only current workspace references", async () => {
   const create = vi.fn(async () => true);
-  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+  vi.stubGlobal("confirm", confirm);
   const props = {
     workspaceName: "A",
     workspaceId: "a",

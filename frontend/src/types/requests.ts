@@ -36,14 +36,14 @@ function validateCustomCmdRule(
   const hasCustom = Boolean(customCmd && customCmd.trim().length > 0);
   if (effectivePreset === "custom" && !hasCustom) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       path: ["custom_cmd"],
       message: "custom_cmd is required when preset_id is 'custom'",
     });
   }
   if (effectivePreset !== "custom" && hasCustom) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       path: ["custom_cmd"],
       message: "custom_cmd is only allowed when preset_id is 'custom'",
     });
@@ -138,14 +138,14 @@ export const StartOrchestratorRequestSchema = z
     validateCustomCmdRule(data.preset_id, data.custom_cmd, ctx, "claude");
     if ((data.preset_id ?? "claude") === "shell") {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["preset_id"],
         message: "Interactive 'shell' preset is for manual terminals only",
       });
     }
     if (data.agent_ids && new Set(data.agent_ids).size !== data.agent_ids.length) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["agent_ids"],
         message: "agent_ids must contain unique slot identifiers",
       });
