@@ -37,7 +37,7 @@ pub(super) fn plain(p: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn guard(t: &Worktree) -> Result<()> {
+pub(super) fn guard(t: &Worktree) -> Result<PathBuf> {
     for p in [
         t.repo.clone(),
         t.repo.join(t.zone),
@@ -49,11 +49,23 @@ pub(super) fn guard(t: &Worktree) -> Result<()> {
     ] {
         plain(&p)?;
     }
-    let top = git::text(&t.repo, &["rev-parse", "--show-toplevel"])?;
-    if dunce::canonicalize(top.trim_end_matches(['\r', '\n']))? != t.repo {
+    let paths = git::text(
+        &t.repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ],
+    )?;
+    let mut lines = paths.lines();
+    let (Some(top), Some(common), None) = (lines.next(), lines.next(), lines.next()) else {
+        return Err(E::Conflict("Invalid Git workspace paths".into()));
+    };
+    if dunce::canonicalize(top)? != t.repo {
         return Err(E::Conflict("Workspace root changed".into()));
     }
-    Ok(())
+    Ok(dunce::canonicalize(common)?)
 }
 
 fn marker(parent: &Path, raw: &str) -> PathBuf {
@@ -65,9 +77,8 @@ fn marker(parent: &Path, raw: &str) -> PathBuf {
     }
 }
 
-pub(super) fn backlinks(t: &Worktree) -> Result<bool> {
+pub(super) fn backlinks(t: &Worktree, common: &Path) -> Result<bool> {
     let entry = t.path.join(".git");
-    let common = git::common(&t.repo)?;
     let expected = common.join("worktrees");
     plain(&expected)?;
     let read = |p: &Path| -> Result<String> {

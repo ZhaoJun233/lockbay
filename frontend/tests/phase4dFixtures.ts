@@ -112,7 +112,7 @@ const goal = {
       process_id: "proc-1",
       kind: "worker",
       preset_id: "codex",
-      model_name: "server/group/astra",
+      model_name: "sample/fleet/alpha",
       reasoning_effort: "high",
       usage: amount,
     },
@@ -153,7 +153,7 @@ export const summary = {
         processes: [],
       },
     ],
-    by_provider_model: [{ preset_id: "codex", model_name: "server/group/astra", usage: amount }],
+    by_provider_model: [{ preset_id: "codex", model_name: "sample/fleet/alpha", usage: amount }],
   },
   task_ledger: {
     totals: taskUsage,

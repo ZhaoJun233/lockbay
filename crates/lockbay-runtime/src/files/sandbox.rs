@@ -69,8 +69,18 @@ pub(super) fn target(scope: &Files, path: &ConfinedRelPath, directory: bool) -> 
         io::ErrorKind::PermissionDenied => E::Forbidden(format!("Permission denied: {path}")),
         _ => E::Missing(format!("Invalid path: {path}")),
     })?;
-    let relative = resolved
-        .strip_prefix(&scope.root)
+    let relative = resolved.strip_prefix(&scope.root);
+    // A long Windows child keeps its verbatim prefix even when its short root
+    // was simplified. Compare the same canonical ancestor, never re-open the root.
+    #[cfg(windows)]
+    let relative = relative.or_else(|err| {
+        let ancestor = resolved
+            .ancestors()
+            .find(|p| dunce::simplified(p) == scope.root)
+            .ok_or(err)?;
+        resolved.strip_prefix(ancestor)
+    });
+    let relative = relative
         .map_err(|_| E::Forbidden("Path escapes workspace root".into()))?
         .to_owned();
     let checked: ConfinedRelPath = relative

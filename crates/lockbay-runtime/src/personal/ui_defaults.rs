@@ -250,9 +250,9 @@ mod tests {
     #[test]
     fn provider_model_ids_accept_namespaces_but_reject_path_syntax() {
         for (name, valid) in [
-            ("server/group/gpt-6.3-astra", true),
+            ("sample/fleet/xyz-1.2-alpha", true),
             ("anthropic/claude-opus-4-6", true),
-            ("magpie/server/group/gemini-4-neon", true),
+            ("vendor/sample/fleet/widget-2-beta", true),
             ("Claude Opus 4.6", true),
             ("../bad", false),
             ("a/../b", false),

@@ -11,7 +11,7 @@ import {
   SettingsSchema,
 } from "../src/types/settingsDefaults";
 
-const model = "server/group/gpt-6.3-astra";
+const model = "sample/fleet/xyz-1.2-alpha";
 const defaults: SettingsDefaults = {
   schema_version: 1,
   version: 5,

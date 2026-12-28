@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tempfile::tempdir;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, timeout_at};
 
 fn find_python() -> Result<String, Box<dyn Error>> {
     for bin in ["python", "python3"] {
@@ -105,20 +105,35 @@ async fn wait_proc_state(
 ) -> Result<Value, Box<dyn Error>> {
     let path = format!("/api/workspaces/{}/goals/{goal_id}/processes", daemon.ws_id);
     let mut last = String::new();
-    for _ in 0..100 {
-        let res = daemon.req("GET", &path, None, &[]).await?;
-        if res.status == 200
-            && let Some(arr) = res.json()?.as_array()
+    let started = Instant::now();
+    let mut deadline = started + Duration::from_secs(7);
+    while Instant::now() < deadline {
+        let Ok(response) = timeout_at(deadline, daemon.req("GET", &path, None, &[])).await else {
+            break;
+        };
+        let res = response?;
+        if res.status != 200 {
+            return Err(format!("GET {path} returned {}", res.status).into());
+        }
+        if let Some(arr) = res.json()?.as_array()
             && let Some(found) = arr.iter().find(|p| p["process_id"] == proc_id)
         {
             last = found["state"].as_str().unwrap_or("?").to_owned();
             if last == expected {
                 return Ok(found.clone());
             }
+            // Workers freeze and archive their Git snapshot before publishing REAPED.
+            if expected == "REAPED" && found["kind"] == "worker" {
+                deadline = started + Duration::from_secs(15);
+            }
         }
         sleep(Duration::from_millis(50)).await;
     }
-    Err(format!("process {proc_id} did not reach state {expected} (last={last})").into())
+    Err(format!(
+        "process {proc_id} did not reach state {expected} after {:?} (last={last})",
+        started.elapsed()
+    )
+    .into())
 }
 
 async fn wait_goal_state(

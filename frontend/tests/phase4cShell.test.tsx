@@ -137,7 +137,7 @@ function stubRoutes(active: boolean, pending = active) {
         ...defaults,
         version: 1,
         preset_defaults: {
-          codex: { model_name: "server/group/gpt-6.3-astra", reasoning_effort: "low" },
+          codex: { model_name: "sample/fleet/xyz-1.2-alpha", reasoning_effort: "low" },
         },
       });
     }
@@ -296,15 +296,15 @@ it("routes bare Mod+Comma from xterm, guards composition and shows committed def
   await key("1", { altKey: true });
   const select = find<HTMLButtonElement>('[aria-label="选择模型预设"]');
   await click('[aria-label="设置"]');
-  await type(`${settings} input`, "server/group/gpt-6.3-astra");
+  await type(`${settings} input`, "sample/fleet/xyz-1.2-alpha");
   expect(select.textContent).toBe("GPT-5.3-Codex");
   await click(`${settings} .primary`);
   expect(patch).toHaveBeenCalledWith({
     version: 0,
-    preset_defaults: { codex: { model_name: "server/group/gpt-6.3-astra" } },
+    preset_defaults: { codex: { model_name: "sample/fleet/xyz-1.2-alpha" } },
   });
   await key(",", mod);
-  expect(select.textContent).toBe("server/group/gpt-6.3-astra");
+  expect(select.textContent).toBe("sample/fleet/xyz-1.2-alpha");
   expect(find<HTMLButtonElement>('[aria-label="推理强度"]').dataset.value).toBe("low");
   expect(find('[data-chat-composer] [data-agent-brand="codex"]')).toBeTruthy();
 });

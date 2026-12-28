@@ -1,8 +1,9 @@
 use super::{Worktree, git, layout};
 use crate::artifacts::{ArtifactError as E, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) struct Registration {
+    common: PathBuf,
     pub found: bool,
     pub locked: bool,
     pub prunable: bool,
@@ -11,8 +12,8 @@ pub(super) struct Registration {
 }
 
 pub(super) fn registration(t: &Worktree) -> Result<Registration> {
-    layout::guard(t)?;
     let mut result = Registration {
+        common: layout::guard(t)?,
         found: false,
         locked: false,
         prunable: false,
@@ -73,7 +74,7 @@ pub(super) fn active(t: &Worktree, mutating: bool) -> Result<Registration> {
             r.branch.as_deref().unwrap_or("")
         )));
     }
-    if !layout::backlinks(t)? {
+    if !layout::backlinks(t, &r.common)? {
         return Err(E::Conflict(format!(
             "Worktree '{}' failed gitdir ownership check",
             t.path.display()

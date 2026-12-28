@@ -13,6 +13,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(windows)]
+#[path = "win_commit.rs"]
+mod win_commit;
+
 const MAX: usize = 1_048_576;
 
 struct Temp<'a> {
@@ -21,8 +25,29 @@ struct Temp<'a> {
 }
 impl Drop for Temp<'_> {
     fn drop(&mut self) {
-        let _ = self.dir.remove_file(&self.name);
+        if !self.name.is_empty() {
+            let _ = self.dir.remove_file(&self.name);
+        }
     }
+}
+
+fn commit_options(edit: &Edit) -> OpenOptions {
+    #[cfg(windows)]
+    if !edit.force_overwrite {
+        use cap_fs_ext::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_WRITE_DATA,
+        };
+        // Exclude both in-place writes and replacement of the validated directory entry.
+        let mut options = nofollow();
+        options
+            .access_mode(FILE_GENERIC_READ | FILE_WRITE_DATA | DELETE)
+            .share_mode(FILE_SHARE_READ);
+        return options;
+    }
+    #[cfg(not(windows))]
+    let _ = edit;
+    nofollow()
 }
 
 fn check(
@@ -30,8 +55,9 @@ fn check(
     name: &OsStr,
     path: &ConfinedRelPath,
     edit: &Edit,
-) -> Result<cap_std::fs::Permissions> {
-    let file = dir.open_with(name, &nofollow()).map_err(|e| {
+    options: &OpenOptions,
+) -> Result<(cap_std::fs::File, cap_std::fs::Permissions)> {
+    let file = dir.open_with(name, options).map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             E::Forbidden(format!("Permission denied: {path}"))
         } else {
@@ -53,7 +79,7 @@ fn check(
             .map_err(|_| E::Forbidden("File is read-only".into()))?;
     }
     let mut current = Vec::new();
-    file.take(MAX as u64 + 1).read_to_end(&mut current)?;
+    (&file).take(MAX as u64 + 1).read_to_end(&mut current)?;
     if current.len() > MAX {
         return Err(E::Invalid(format!(
             "File exceeds maximum editable size of {MAX} bytes"
@@ -67,7 +93,7 @@ fn check(
             "File was modified on disk; reload or force overwrite".into(),
         ));
     }
-    Ok(meta.permissions())
+    Ok((file, meta.permissions()))
 }
 
 pub(super) fn write(scope: &Files, path: &ConfinedRelPath, edit: &Edit) -> Result<Written> {
@@ -115,7 +141,7 @@ pub(super) fn write(scope: &Files, path: &ConfinedRelPath, edit: &Edit) -> Resul
     }
     let dir = pinned_dir(&scope.dir, parent)?;
     let id = dir.dir_metadata()?;
-    let permissions = check(&dir, name, path, edit)?;
+    let (_, permissions) = check(&dir, name, path, edit, &nofollow())?;
     let tmp = format!(".lockbay-edit-{}.tmp", uuid::Uuid::new_v4());
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
@@ -124,15 +150,30 @@ pub(super) fn write(scope: &Files, path: &ConfinedRelPath, edit: &Edit) -> Resul
         use cap_fs_ext::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = dir.open_with(&tmp, &opts)?;
-    let tmp = Temp {
+    #[cfg(windows)]
+    if !edit.force_overwrite {
+        use cap_fs_ext::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        };
+        opts.access_mode(FILE_GENERIC_WRITE | DELETE)
+            .share_mode(FILE_SHARE_READ);
+    }
+    let created = dir.open_with(&tmp, &opts)?;
+    let mut tmp = Temp {
         dir: &dir,
         name: tmp,
     };
+    let mut file = created;
     file.write_all(edit.content.as_bytes())?;
     file.set_permissions(permissions)?;
     file.sync_all()?;
-    let stamp = mtime(file.into_std().metadata()?.modified()?)?;
+    let file = file.into_std();
+    let stamp = mtime(file.metadata()?.modified()?)?;
+    #[cfg(not(windows))]
+    drop(file);
+    #[cfg(windows)]
+    let prepared = (!edit.force_overwrite).then_some(file);
     for delay in [Some(20), Some(30), Some(50), Some(60), Some(80), None] {
         let again = pinned_dir(&scope.dir, parent)?.dir_metadata()?;
         if (id.dev(), id.ino()) != (again.dev(), again.ino()) {
@@ -140,10 +181,20 @@ pub(super) fn write(scope: &Files, path: &ConfinedRelPath, edit: &Edit) -> Resul
                 "Workspace directory changed during save".into(),
             ));
         }
-        check(&dir, name, path, edit)?;
-        match dir.rename(&tmp.name, &dir, name) {
-            Ok(()) => break,
-            Err(err) if cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33)) => {
+        let commit =
+            check(&dir, name, path, edit, &commit_options(edit)).and_then(|(_guard, _)| {
+                #[cfg(windows)]
+                if let Some(file) = &prepared {
+                    return win_commit::publish(&dir, name, _guard, file);
+                }
+                dir.rename(&tmp.name, &dir, name).map_err(E::Io)
+            });
+        match commit {
+            Ok(()) => {
+                tmp.name.clear();
+                break;
+            }
+            Err(E::Io(err)) if cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33)) => {
                 let Some(ms) = delay else {
                     return Err(E::Conflict(format!(
                         "File is temporarily locked; retry saving: {path}"
@@ -151,7 +202,7 @@ pub(super) fn write(scope: &Files, path: &ConfinedRelPath, edit: &Edit) -> Resul
                 };
                 std::thread::sleep(Duration::from_millis(ms));
             }
-            Err(e) => return Err(E::Io(e)),
+            Err(e) => return Err(e),
         }
     }
     Ok(Written {

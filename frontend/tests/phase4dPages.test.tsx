@@ -149,9 +149,9 @@ it("B5 separates task and Goal ledgers, renders exact decimal strings, missing v
   expect(manual.textContent).not.toContain(wide);
   await click("First goal");
   expect(find("[data-process=proc-1]").textContent).toContain("codex");
-  expect(find("[data-process=proc-1]").textContent).toContain("server/group/astra");
+  expect(find("[data-process=proc-1]").textContent).toContain("sample/fleet/alpha");
   await click("按 Provider");
-  expect(agent.textContent).toContain("server/group/astra");
+  expect(agent.textContent).toContain("sample/fleet/alpha");
   expect(requests).toHaveLength(1);
   expect(formatMinor("KWD", "1")).toBe("0.001 KWD");
 });

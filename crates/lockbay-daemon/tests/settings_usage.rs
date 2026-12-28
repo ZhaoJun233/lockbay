@@ -383,8 +383,8 @@ async fn nested_preset_patch_preserves_omitted_fields_and_clears_nulls() -> Test
         ),
         (
             3,
-            json!({"model_name":"server/group/gpt-6.3-astra", "reasoning_effort":"medium"}),
-            json!({"model_name":"server/group/gpt-6.3-astra", "reasoning_effort":"medium"}),
+            json!({"model_name":"sample/fleet/xyz-1.2-alpha", "reasoning_effort":"medium"}),
+            json!({"model_name":"sample/fleet/xyz-1.2-alpha", "reasoning_effort":"medium"}),
         ),
         (
             4,
