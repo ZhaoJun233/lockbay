@@ -28,7 +28,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service", "client-legacy", "http1"] }
-lol_html = "2"
+lol_html = "3"
 regex = "1"
 sha2 = "0.10"
 tempfile = "3"
