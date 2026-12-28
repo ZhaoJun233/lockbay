@@ -78,7 +78,7 @@ jobs:
             exit 1
           fi
           revision=$(git --git-dir="${dbs[0]}" rev-parse --verify 'HEAD^{commit}')
-          printf 'advisory-db revision: `%s`\n' "$revision" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf "advisory-db revision: \`%s\`\n" "$revision" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Audit Rust workspace
         run: cargo deny --offline --locked check
@@ -99,28 +99,28 @@ jobs:
           with open("src-tauri/Cargo.lock", "rb") as lock:
               packages = tomllib.load(lock)["package"]
 
-          def is_fixed_zbus(version):
+          def meets_zbus_baseline(version):
               match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", version)
               return match and tuple(map(int, match.groups())) >= (6, 9, 0)
 
-          affected = {p["version"] for p in packages if p["name"] == "zbus" and not is_fixed_zbus(p["version"])}
-          if not affected:
-              print("No unfixed or pre-release zbus in src-tauri/Cargo.lock")
+          exceptions = {p["version"] for p in packages if p["name"] == "zbus" and not meets_zbus_baseline(p["version"])}
+          if not exceptions:
+              print("No zbus exceptions in src-tauri/Cargo.lock")
               raise SystemExit(0)
           today = datetime.datetime.now(datetime.timezone.utc).date()
           if today >= datetime.date(2027, 3, 31):
               raise SystemExit(f"zbus waiver expired on 2027-03-31 UTC (today={today})")
-          if affected != {"5.19.0"}:
-              raise SystemExit(f"Unexpected unfixed or pre-release zbus versions: {sorted(affected)}")
+          if exceptions != {"5.19.1"}:
+              raise SystemExit(f"Unexpected zbus exceptions: {sorted(exceptions)}")
           parents = set()
           for package in packages:
               for dep in package.get("dependencies", []):
                   parts = dep.split()
-                  if parts[0] == "zbus" and (len(parts) == 1 or parts[1] == "5.19.0" or parts[1].startswith("(")):
+                  if parts[0] == "zbus" and (len(parts) == 1 or parts[1] in exceptions or parts[1].startswith("(")):
                       parents.add(package["name"] + "@" + package["version"])
           if parents != {"tauri-plugin-single-instance@2.5.5"}:
-              raise SystemExit(f"Unexpected zbus@5.19.0 parents: {sorted(parents)}")
-          print(f"Reviewed zbus@5.19.0 via {sorted(parents)} before 2027-03-31 UTC")
+              raise SystemExit(f"Unexpected zbus@5.19.1 parents: {sorted(parents)}")
+          print(f"Reviewed zbus@5.19.1 via {sorted(parents)} before 2027-03-31 UTC")
           PY
 
       - name: Audit frontend dependencies
