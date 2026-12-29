@@ -13,25 +13,40 @@ use std::{
 };
 
 pub(super) fn snapshot(repo: &Path) -> Result<Blackboard> {
-    Blackboard::read_snapshot(&db_path(repo)?)
-        .map_err(|e| E::Conflict(format!("cleanup database unavailable: {e}")))
+    snapshot_at(&db_path(repo)?)
+}
+pub(super) fn snapshot_at(db: &Path) -> Result<Blackboard> {
+    Blackboard::read_snapshot(db).map_err(|err| {
+        let kind = super::worktree_ledger::warn_snapshot("cleanup_snapshot", err.safe_summary());
+        E::Conflict(format!("cleanup database unavailable ({kind})"))
+    })
 }
 pub(super) fn repo_workspace(repo: &Path) -> Result<String> {
-    let root = dunce::canonicalize(repo)?;
+    let root = dunce::canonicalize(repo).map_err(|e| {
+        let io_kind = crate::tasks::logs::io_kind_str(e.kind());
+        let os_error = e.raw_os_error();
+        tracing::warn!(
+            stage = "repo_workspace",
+            file_kind = "repo_root",
+            os_error,
+            io_kind
+        );
+        std::io::Error::new(e.kind(), "repo_workspace failed")
+    })?;
     Ok(WorkspaceId::for_resolved_root(&root.to_string_lossy()).to_string())
 }
 pub(super) fn workspace_matches(repo: &Path, workspace_id: &str) -> Result<bool> {
     Ok(repo_workspace(repo)? == workspace_id)
 }
 fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
-    let absolute = std::path::absolute(path).map_err(|e| {
+    let failure = |e: std::io::Error| {
         E::Conflict(format!(
             "worktree path resolution failed: {}: {e}",
             path.display()
         ))
-    })?;
+    };
+    let mut current = std::path::absolute(path).map_err(failure)?;
     let mut suffix = Vec::new();
-    let mut current = absolute;
     loop {
         match dunce::canonicalize(&current) {
             Ok(mut base) => {
@@ -41,26 +56,19 @@ fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
                 return Ok(base);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = current.file_name() else {
-                    return Err(E::Conflict(format!(
+                let unresolved = || {
+                    E::Conflict(format!(
                         "worktree path resolution failed: {}",
                         path.display()
-                    )));
+                    ))
                 };
+                let name = current.file_name().ok_or_else(unresolved)?;
                 suffix.push(name.to_os_string());
                 if !current.pop() {
-                    return Err(E::Conflict(format!(
-                        "worktree path resolution failed: {}",
-                        path.display()
-                    )));
+                    return Err(unresolved());
                 }
             }
-            Err(e) => {
-                return Err(E::Conflict(format!(
-                    "worktree path resolution failed: {}: {e}",
-                    path.display()
-                )));
-            }
+            Err(e) => return Err(failure(e)),
         }
     }
 }

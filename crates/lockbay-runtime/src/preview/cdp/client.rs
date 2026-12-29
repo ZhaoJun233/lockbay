@@ -1,24 +1,63 @@
-use super::{Capture, Target};
-use axum::body::{Body, to_bytes};
+use super::{Capture, Target, discover};
+use CdpReason::*;
 use futures_util::{SinkExt, StreamExt};
-use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
-};
 use serde_json::{Value, json};
 use std::{collections::HashMap, io};
-use tokio::net::TcpStream;
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{Message, protocol::WebSocketConfig},
-};
-use url::Url;
-pub(super) type R<T> = io::Result<T>;
-pub(super) fn err() -> io::Error {
-    io::Error::other("CDP protocol failure")
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::Message;
+
+macro_rules! labels {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum $name { $($variant),+ }
+        impl $name {
+            pub(super) fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+        }
+    };
 }
+labels!(CdpStage {
+    Queue => "queue", BrowserStart => "browser_start", DevtoolsPort => "devtools_port",
+    JsonList => "json_list", Handshake => "ws_handshake", Setup => "setup",
+    PageLoad => "page_load", Screenshot => "screenshot",
+});
+labels!(CdpReason {
+    Unavailable => "unavailable", Closed => "closed", Reserved => "reserved", Io => "io",
+    BrowserExited => "browser_exited", DevtoolsPortInvalid => "devtools_port_invalid",
+    Timeout => "timeout", Connection => "connection", HttpStatus => "http_status",
+    HttpBusy => "http_busy", InvalidBody => "invalid_body", InvalidJson => "invalid_json",
+    JsonListNoPageTarget => "json_list_no_page_target", InvalidDebuggerUrl => "invalid_debugger_url",
+    Protocol => "protocol", Command => "command", Navigation => "navigation",
+    InvalidClip => "invalid_clip", InvalidPng => "invalid_png",
+});
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CdpError {
+    pub(super) stage: CdpStage,
+    pub(super) reason: CdpReason,
+    pub(super) os_error: Option<i32>,
+    pub(super) exit_code: Option<i32>,
+}
+impl CdpStage {
+    pub(super) fn error(self, reason: CdpReason) -> CdpError {
+        CdpError {
+            stage: self,
+            reason,
+            os_error: None,
+            exit_code: None,
+        }
+    }
+    pub(super) fn io(self, e: io::Error) -> CdpError {
+        CdpError {
+            os_error: e.raw_os_error(),
+            ..self.error(Io)
+        }
+    }
+}
+pub(super) type R<T> = Result<T, CdpError>;
 pub(super) struct Cdp {
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws: discover::Socket,
+    pub(super) stage: CdpStage,
     ids: u64,
     target: Target,
     pub(super) loaded: bool,
@@ -27,41 +66,11 @@ pub(super) struct Cdp {
     children: HashMap<u64, (String, bool)>,
 }
 impl Cdp {
-    pub(super) async fn connect(port: u16, target: Target) -> R<Self> {
-        let client: Client<HttpConnector, Body> =
-            Client::builder(TokioExecutor::new()).build_http();
-        let uri = format!("http://127.0.0.1:{port}/json/list")
-            .parse()
-            .map_err(|_| err())?;
-        let resp = client.get(uri).await.map_err(|_| err())?;
-        let data = to_bytes(Body::new(resp.into_body()), 256 * 1024)
-            .await
-            .map_err(|_| err())?;
-        let pages: Vec<Value> = serde_json::from_slice(&data).map_err(|_| err())?;
-        let raw = pages
-            .iter()
-            .filter(|p| p["type"] == "page")
-            .filter_map(|p| p["webSocketDebuggerUrl"].as_str())
-            .find(|s| {
-                Url::parse(s).is_ok_and(|u| {
-                    u.scheme() == "ws"
-                        && u.host_str() == Some("127.0.0.1")
-                        && u.port() == Some(port)
-                        && u.username().is_empty()
-                        && u.password().is_none()
-                        && u.path().starts_with("/devtools/page/")
-                })
-            })
-            .ok_or_else(err)?;
-        let (ws, _) = connect_async_with_config(
-            raw,
-            Some(WebSocketConfig::default().max_message_size(Some(16 * 1024 * 1024))),
-            false,
-        )
-        .await
-        .map_err(|_| err())?;
+    pub(super) async fn connect(port: u16, target: Target, total_deadline: Instant) -> R<Self> {
+        let ws = discover::connect_page(port, total_deadline).await?;
         Ok(Self {
             ws,
+            stage: CdpStage::Setup,
             ids: 0,
             target,
             loaded: false,
@@ -82,7 +91,7 @@ impl Cdp {
         self.ws
             .send(Message::Text(o.to_string().into()))
             .await
-            .map_err(|_| err())?;
+            .map_err(|_| self.stage.error(Connection))?;
         Ok(self.ids)
     }
     pub(super) async fn call(&mut self, m: &str, params: Value) -> R<Value> {
@@ -91,7 +100,7 @@ impl Cdp {
             let msg = self.next().await?;
             if msg["id"] == id {
                 if msg.get("error").is_some() {
-                    return Err(err());
+                    return Err(self.stage.error(Command));
                 }
                 return Ok(msg["result"].clone());
             }
@@ -99,11 +108,18 @@ impl Cdp {
     }
     pub(super) async fn next(&mut self) -> R<Value> {
         let msg = loop {
-            match self.ws.next().await.transpose().map_err(|_| err())? {
+            match self
+                .ws
+                .next()
+                .await
+                .transpose()
+                .map_err(|_| self.stage.error(Connection))?
+            {
                 Some(Message::Text(v)) => {
-                    break serde_json::from_str::<Value>(&v).map_err(|_| err())?;
+                    break serde_json::from_str::<Value>(&v)
+                        .map_err(|_| self.stage.error(InvalidJson))?;
                 }
-                None | Some(Message::Close(_)) => return Err(err()),
+                None | Some(Message::Close(_)) => return Err(self.stage.error(Closed)),
                 _ => (),
             }
         };
@@ -111,7 +127,7 @@ impl Cdp {
         let sid = msg["sessionId"].as_str();
         if let Some((child, resume)) = msg["id"].as_u64().and_then(|id| self.children.remove(&id)) {
             if msg.get("error").is_some() {
-                return Err(err());
+                return Err(self.stage.error(Command));
             }
             if resume {
                 self.send("Runtime.runIfWaitingForDebugger", json!({}), Some(&child))
@@ -138,7 +154,9 @@ impl Cdp {
                 }
             }
             "Target.attachedToTarget" => {
-                let s = p["sessionId"].as_str().ok_or_else(err)?;
+                let s = p["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| self.stage.error(Protocol))?;
                 let id = self
                     .send(
                         "Fetch.enable",

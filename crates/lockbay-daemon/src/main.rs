@@ -37,6 +37,7 @@ mod transcript_replay;
 mod watchdog;
 mod workspace_change;
 mod workspace_leases;
+mod worktree_lock;
 
 use clap::Parser;
 use lockbay_runtime::{Directory, Registry};

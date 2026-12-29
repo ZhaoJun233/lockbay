@@ -67,6 +67,159 @@ fn setup(root: &Path, id: &str) -> Result<(Worktree, PathBuf), Box<dyn Error>> {
 }
 
 #[test]
+fn git_category_timings() -> Test {
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("repo");
+    let (_tree, _path) = setup(&repo, "timing")?;
+    for (category, args) in [
+        ("rev-parse", &["rev-parse", "HEAD"][..]),
+        ("worktree-list", &["worktree", "list", "--porcelain", "-z"]),
+        (
+            "for-each-ref",
+            &["for-each-ref", "refs/heads/lockbay/timing"],
+        ),
+    ] {
+        let start = std::time::Instant::now();
+        git(&repo, args)?;
+        eprintln!(
+            "git_category={category} elapsed_us={}",
+            start.elapsed().as_micros()
+        );
+    }
+    Ok(())
+}
+
+// The shim runs in the removal child's private PATH. Only the second list
+// holds its already sampled output until the parent has locked the tree.
+const SHIM: &str = r#"
+use std::{env,fs,io::{Read,Write},net::TcpStream,process::Command,time::Duration};
+fn main()->Result<(),Box<dyn std::error::Error>>{
+    let dir=env::current_exe()?.parent().ok_or("shim")?.to_owned();
+    let args:Vec<_>=env::args_os().skip(1).collect();
+    let real=env::split_paths(&env::var_os("PATH").ok_or("PATH")?).skip(1)
+        .map(|d|d.join(format!("git{}",env::consts::EXE_SUFFIX))).find(|p|p.is_file()).ok_or("git")?;
+    let out=Command::new(real).args(&args).output()?;
+    if out.status.success() && args.windows(2).any(|a|a[0]=="worktree" && a[1]=="list") {
+        let marker=dir.join("first");
+        if !marker.exists(){fs::write(marker,[])?;}
+        else if !dir.join("released").exists(){
+            let mut stream=TcpStream::connect(fs::read_to_string(dir.join("endpoint"))?)?;
+            stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+            stream.write_all(b"sampled")?;
+            let mut ack=[0];stream.read_exact(&mut ack)?;assert_eq!(&ack,b"1");
+            fs::write(dir.join("released"),[])?;
+        }else{fs::write(dir.join("rechecked"),[])?;}
+    }
+    std::io::stdout().write_all(&out.stdout)?;
+    std::io::stderr().write_all(&out.stderr)?;
+    std::process::exit(out.status.code().unwrap_or(1));
+}
+"#;
+
+#[test]
+fn second_list_race_preserves_worktree() -> Test {
+    use std::{
+        env,
+        io::{Read, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+    if let Some(root) = env::var_os("LOCKBAY_TEST_REMOVE_CHILD") {
+        let tree = Worktree::locate(Path::new(&root), &"guarded".parse()?)?;
+        assert!(
+            matches!(tree.remove(),Err(lockbay_runtime::ArtifactError::Conflict(message)) if message.contains("Cannot safely verify worktree"))
+        );
+        return Ok(());
+    }
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("repo");
+    let (_, work) = setup(&repo, "guarded")?;
+    let manifest = repo.join(".lockbay/env-links/guarded.json");
+    let before = fs::read(&manifest)?;
+    let head = git(&repo, &["rev-parse", "refs/heads/lockbay/guarded"])?;
+    let shim = tmp.path().join("shim.rs");
+    fs::write(&shim, SHIM)?;
+    let exe = tmp.path().join(format!("git{}", env::consts::EXE_SUFFIX));
+    assert!(
+        Command::new("rustc")
+            .arg(&shim)
+            .arg("-o")
+            .arg(exe)
+            .status()?
+            .success()
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    fs::write(
+        tmp.path().join("endpoint"),
+        listener.local_addr()?.to_string(),
+    )?;
+    let path = env::var_os("PATH").ok_or("missing PATH")?;
+    let private =
+        env::join_paths(std::iter::once(tmp.path().to_owned()).chain(env::split_paths(&path)))?;
+    let mut child = Command::new(env::current_exe()?)
+        .args([
+            "--exact",
+            "second_list_race_preserves_worktree",
+            "--nocapture",
+        ])
+        .env("PATH", private)
+        .env("LOCKBAY_TEST_REMOVE_CHILD", &repo)
+        .spawn()?;
+    let until = Instant::now() + Duration::from_secs(25);
+    let mut locked = false;
+    let result = (|| -> Test {
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= until || child.try_wait()?.is_some() {
+                        return Err("missing second Git list barrier".into());
+                    }
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut sampled = [0; 7];
+        stream.read_exact(&mut sampled)?;
+        assert_eq!(&sampled, b"sampled");
+        git(&repo, &["worktree", "lock", &work.to_string_lossy()])?;
+        locked = true;
+        stream.write_all(b"1")?;
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= until {
+                return Err("removal child timed out".into());
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        Ok(())
+    })();
+    if child.try_wait()?.is_none() {
+        child.kill()?;
+    }
+    let status = child.wait()?;
+    if locked {
+        git(&repo, &["worktree", "unlock", &work.to_string_lossy()])?;
+    }
+    result?;
+    assert!(status.success());
+    assert!(tmp.path().join("rechecked").is_file());
+    assert!(same_file::is_same_file(
+        work.join("node_modules"),
+        repo.join("node_modules")
+    )?);
+    assert_eq!(fs::read(manifest)?, before);
+    assert_eq!(
+        git(&repo, &["rev-parse", "refs/heads/lockbay/guarded"])?,
+        head
+    );
+    Ok(())
+}
+
+#[test]
 fn new_layout_grafts_without_admin_and_only_detaches_pointers() -> Test {
     let tmp = tempdir()?;
     let repo = tmp.path().join("repo");

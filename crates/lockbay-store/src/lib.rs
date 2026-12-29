@@ -44,7 +44,7 @@ pub use processes::{
     ProcessStatePatch, ProcessVerdictRecord,
 };
 pub use recovery::{Interrupted, recover_interrupted};
-pub use registry::{RegistryDisk, SavedRoots, StoreError};
+pub use registry::{RegistryDisk, SavedRoots, StoreError, StoreErrorSummary};
 pub use task_record::{BoardError, DesignAssets, NewTask, RetryPatch, TaskRecord, TaskStatus};
 pub use transcript::{NewTranscriptEvent, TranscriptEvent};
 pub use workspace_events::{

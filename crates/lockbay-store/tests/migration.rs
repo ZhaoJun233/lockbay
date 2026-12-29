@@ -1108,6 +1108,58 @@ fn wal_snapshot_reads_uncheckpointed_wal_without_touching_source() -> Test {
 }
 
 #[test]
+fn invalid_database_summary_hides_source() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("private-token.db");
+    std::fs::write(&path, b"invalid database bytes")?;
+    let Err(error) = Blackboard::read_snapshot(&path) else {
+        panic!("corrupt database accepted")
+    };
+    let summary = error.safe_summary();
+    assert_eq!(summary.kind, "sql");
+    assert!(!format!("{summary:?}").contains("private-token"));
+    Ok(())
+}
+
+#[test]
+fn short_wal_connections_preserve_committed_lower_bound() -> Test {
+    const LAST: u64 = 48;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("short.db");
+    let mut board = Blackboard::new(&path)?;
+    seed_goal_process(&mut board, "goal-v1", "proc-v1")?;
+    drop(board);
+    let read = || -> Result<u64, Box<dyn std::error::Error>> {
+        let snapshot = Blackboard::read_snapshot(&path)?;
+        Ok(snapshot.goal_usage_report(&"goal-v1".parse()?)?.requests as u64)
+    };
+    std::thread::scope(|scope| -> Test {
+        let (committed, lower_bound) = std::sync::mpsc::sync_channel(0);
+        let db = &path;
+        let writer=scope.spawn(move || -> Result<(),Box<dyn std::error::Error+Send+Sync>> {
+            for n in 1..=LAST {
+                let conn=Connection::open(db)?;
+                conn.pragma_update(None,"wal_autocheckpoint",0)?;
+                conn.execute("INSERT INTO process_meter_requests(request_id,goal_id,process_id,tokens,currency,minor,tokens_precision,cost_precision,settled) VALUES(?1,'goal-v1','proc-v1',1,'USD',1,'exact','exact',1)",[format!("short-{n}")])?;
+                committed.send(n)?;
+                drop(conn);
+            }
+            Ok(())
+        });
+        for n in lower_bound {
+            let seen = read()?;
+            assert!(seen >= n, "read {seen} before committed lower bound {n}");
+        }
+        writer
+            .join()
+            .map_err(|_| "writer panicked")?
+            .map_err(|e| e.to_string())?;
+        assert_eq!(read()?, LAST);
+        Ok(())
+    })
+}
+
+#[test]
 fn wal_read_snapshot_survives_concurrent_writes_and_checkpoints() -> Test {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;

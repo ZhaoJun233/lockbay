@@ -10,7 +10,11 @@ use axum::{
 use common::{Daemon, TestResult, init_repo, link_dir, raw_http, ws_connect};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::fs;
+use std::{
+    fs,
+    io::Read,
+    time::{Duration, Instant},
+};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as ClientWsMsg;
@@ -73,13 +77,105 @@ fn extract_cookie(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+async fn capture_metrics(logs: &std::path::Path, deadline: Instant) -> TestResult {
+    loop {
+        for file in fs::read_dir(logs)?.take(8) {
+            let path = file?.path();
+            if path.extension().is_none_or(|ext| ext != "log") {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            fs::File::open(path)?
+                .take(512 * 1024)
+                .read_to_end(&mut bytes)?;
+            for line in bytes.split(|b| *b == b'\n') {
+                let Ok(event) = serde_json::from_slice::<Value>(line) else {
+                    continue;
+                };
+                let fields = &event["fields"];
+                if fields["message"] != "CDP capture succeeded" || fields["stage"] != "captured" {
+                    continue;
+                }
+                let kind = fields["browser_kind"]
+                    .as_str()
+                    .filter(|kind| matches!(*kind, "Microsoft Edge" | "Google Chrome" | "Chromium"))
+                    .unwrap_or("unknown");
+                let mut timings = Vec::new();
+                for key in [
+                    "total_ms",
+                    "queue_ms",
+                    "port_ms",
+                    "connect_ms",
+                    "load_ms",
+                    "shot_ms",
+                    "cleanup_ms",
+                ] {
+                    let value = fields[key].as_u64().ok_or("missing CDP timing")?;
+                    timings.push(format!("{key}={value}"));
+                }
+                eprintln!(
+                    "captured_count=1 skipped_count=0 browser_kind={kind} {}",
+                    timings.join(" ")
+                );
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("CDP capture succeeded event missing".into());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+#[tokio::test]
+async fn missing_capture_event_is_an_error() -> TestResult {
+    let logs = tempdir()?;
+    fs::write(
+        logs.path().join("daemon.log"),
+        r#"{"fields":{"stage":"captured"}}"#,
+    )?;
+    let error = capture_metrics(logs.path(), Instant::now())
+        .await
+        .err()
+        .ok_or("accepted missing CDP event")?;
+    assert_eq!(error.to_string(), "CDP capture succeeded event missing");
+    logs.close()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_save_timing() -> TestResult {
+    use lockbay_runtime::preview::PreviewPool;
+    let tmp = tempdir()?;
+    let pool = PreviewPool::new(0, &[]);
+    let request = serde_json::from_value(
+        json!({"viewport":{"width":800,"height":600},"bounding_rect":{"x":0,"y":0,"width":1,"height":1},"selector":"h1","user_note":"save"}),
+    )?;
+    let result = pool.note_job("test", request)?.run(&pool).await?;
+    let start = Instant::now();
+    let note = result.save(tmp.path())?;
+    eprintln!("note_save_fixture_us={}", start.elapsed().as_micros());
+    assert!(tmp.path().join(note.rel_path).is_file());
+    tmp.close()?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn preview_proxy_http_hmr_ssrf_and_design_note_redaction() -> TestResult {
     let tmp = tempdir()?;
     let repo = tmp.path().join("repo");
     init_repo(&repo)?;
     let (upstream, up_task) = spawn_mock_upstream().await?;
-    let d = Daemon::start(&repo, &tmp.path().join("data")).await?;
+    let d = Daemon::start_with_env(
+        &repo,
+        &tmp.path().join("data"),
+        &[
+            ("LOCKBAY_LOG_FORMAT", "json"),
+            ("LOCKBAY_LOG_LEVEL", "info"),
+            ("RUST_LOG", "info"),
+        ],
+    )
+    .await?;
     let base = format!("/api/workspaces/{}", d.ws_id);
 
     // 探测接口返回有效结构：presets、cdp-status、preview/ports、browse。
@@ -263,21 +359,52 @@ async fn preview_proxy_http_hmr_ssrf_and_design_note_redaction() -> TestResult {
         let mut cap_req = note_payload.clone();
         cap_req["include_screenshot"] = json!(true);
         cap_req["include_cdp_logs"] = json!(true);
+        let fake = "fake-cdp-token-117";
+        cap_req["user_note"] = json!(format!("api_key={fake}"));
         let cap_res = d
-            .req(
+            .req_with_timeout(
                 "POST",
                 &format!("{base}/preview/design-note"),
                 Some(cap_req),
                 &[],
+                Duration::from_secs(30),
             )
             .await?;
-        assert_eq!(cap_res.status, 200, "{}", cap_res.text);
+        if cap_res.status != 200 {
+            let body = cap_res.json().unwrap_or(Value::Null);
+            let code = body["code"]
+                .as_str()
+                .filter(|s| s.len() <= 32 && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+                .unwrap_or("UNKNOWN");
+            return Err(format!("status={} code={code}", cap_res.status).into());
+        }
         let cap_json = cap_res.json()?;
-        assert_eq!(cap_json["capture_status"], "captured");
+        let warning = cap_json["capture_warning"].as_str().unwrap_or_default();
+        for secret in [
+            &*repo.to_string_lossy(),
+            fake,
+            &auth_tok,
+            &session_token,
+            &d.token,
+        ] {
+            assert!(!warning.contains(secret), "unsafe capture warning");
+        }
+        let status = cap_json["capture_status"].as_str().unwrap_or("missing");
+        assert!(
+            status == "captured",
+            "capture_status={status} capture_warning={warning}"
+        );
+        capture_metrics(
+            &d.data.join("logs"),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await?;
         let shot = cap_json["screenshot_rel_path"]
             .as_str()
             .ok_or("missing screenshot")?;
         assert!(repo.join(shot).is_file());
+    } else {
+        eprintln!("captured_count=0 skipped_count=1 browser_kind=unavailable");
     }
 
     // 关闭预览会话后返回 closed=true，重复关闭返回 404。
@@ -323,5 +450,10 @@ async fn preview_proxy_http_hmr_ssrf_and_design_note_redaction() -> TestResult {
     assert!(fs::read_dir(&outside)?.next().is_none());
 
     up_task.abort();
-    d.stop().await
+    if let Err(e) = up_task.await {
+        assert!(e.is_cancelled());
+    }
+    d.stop().await?;
+    tmp.close()?;
+    Ok(())
 }

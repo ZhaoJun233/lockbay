@@ -131,6 +131,36 @@ impl Daemon {
         body: Option<Value>,
         extra: &[(&str, &str)],
     ) -> Result<HttpRes, Box<dyn Error>> {
+        let request = self.auth_request(method, path, body, extra)?;
+        send_default(request).await
+    }
+
+    pub(crate) async fn req_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        extra: &[(&str, &str)],
+        total_timeout: Duration,
+    ) -> Result<HttpRes, Box<dyn Error>> {
+        let req = self.auth_request(method, path, body, extra)?;
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let start = std::time::Instant::now();
+        let result = timeout(total_timeout, async {
+            collect_response(client.request(req).await?).await
+        })
+        .await;
+        eprintln!("request_total_ms={}", start.elapsed().as_millis());
+        result?
+    }
+
+    fn auth_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        extra: &[(&str, &str)],
+    ) -> Result<Request<Full<Bytes>>, Box<dyn Error>> {
         let url = if path.starts_with("http://") {
             path.to_owned()
         } else {
@@ -152,7 +182,7 @@ impl Daemon {
         }
         hdrs.extend_from_slice(extra);
         let text = body.map(|v| v.to_string());
-        raw_http(method, &url, text.as_deref(), &hdrs).await
+        build_request(method, &url, text.as_deref(), &hdrs)
     }
 
     pub(crate) async fn ws_ticket(&self) -> Result<String, Box<dyn Error>> {
@@ -190,7 +220,16 @@ pub(crate) async fn raw_http(
     body: Option<&str>,
     headers: &[(&str, &str)],
 ) -> Result<HttpRes, Box<dyn Error>> {
-    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let request = build_request(method, url, body, headers)?;
+    send_default(request).await
+}
+
+fn build_request(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> Result<Request<Full<Bytes>>, Box<dyn Error>> {
     let mut builder = Request::builder()
         .method(method.parse::<Method>()?)
         .uri(url);
@@ -210,8 +249,18 @@ pub(crate) async fn raw_http(
     let payload = body
         .map(|s| Bytes::from(s.as_bytes().to_vec()))
         .unwrap_or_default();
-    let req = builder.body(Full::new(payload))?;
+    Ok(builder.body(Full::new(payload))?)
+}
+
+async fn send_default(req: Request<Full<Bytes>>) -> Result<HttpRes, Box<dyn Error>> {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let resp = timeout(Duration::from_secs(20), client.request(req)).await??;
+    collect_response(resp).await
+}
+
+async fn collect_response(
+    resp: hyper::Response<hyper::body::Incoming>,
+) -> Result<HttpRes, Box<dyn Error>> {
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let raw = resp.into_body().collect().await?.to_bytes();

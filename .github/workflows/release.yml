@@ -137,10 +137,10 @@ jobs:
             . -> target
             src-tauri -> target
 
-      - name: Install dependency policy checks
+      - name: Install dependency policy checks and nextest
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
-          tool: cargo-deny@0.22.3,cargo-machete@0.10.1
+          tool: cargo-deny@0.22.3,cargo-machete@0.10.1,cargo-nextest@0.9.154
 
       - name: Install frozen Node dependencies
         run: pnpm --dir frontend install --frozen-lockfile

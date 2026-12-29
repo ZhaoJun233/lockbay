@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     artifacts::{ArtifactError, Result},
-    tasks::{logs::db_path, map_board_err},
+    tasks::{logs::existing_db_path, map_board_err},
     worktrees::inventory,
 };
 use chrono::{DateTime, Utc};
@@ -14,6 +14,22 @@ use lockbay_store::{Blackboard, ProcessRecord};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::{collections::HashSet, path::Path, time::Duration};
+
+pub(super) fn warn_snapshot(
+    stage: &'static str,
+    s: lockbay_store::StoreErrorSummary,
+) -> &'static str {
+    tracing::warn!(
+        stage,
+        kind = s.kind,
+        io_kind = s.io_kind,
+        os_error = s.os_error,
+        sqlite_code = s.sqlite_code,
+        sqlite_extended = s.sqlite_extended,
+        "worktree snapshot unavailable"
+    );
+    s.kind
+}
 
 #[derive(Serialize, JsonSchema)]
 pub struct WorktreeLedger {
@@ -112,12 +128,11 @@ impl AgentOsKernel {
         let trusted = self.inner.trusted_execs.list_workspace_records(&ws)?;
         let execs = self.live_exec_keys()?;
         let live = self.live_process_ids()?;
-        let path = db_path(root)?;
-        let board = if path.try_exists()? {
-            Some(
-                Blackboard::read_snapshot(&path)
-                    .map_err(|_| ArtifactError::Conflict("Worktree snapshot unavailable".into()))?,
-            )
+        let board = if let Some(path) = existing_db_path(root)? {
+            Some(Blackboard::read_snapshot(&path).map_err(|err| {
+                warn_snapshot("ledger_snapshot", err.safe_summary());
+                ArtifactError::Conflict("Worktree snapshot unavailable".into())
+            })?)
         } else {
             None
         };
@@ -179,7 +194,16 @@ impl AgentOsKernel {
                 }
                 Ok((_, false)) => items[index].disabled_reason = "工作树已不存在。",
                 Err(error) => {
-                    tracing::warn!(%error,worktree_id=%row.worktree_id,"worktree ownership unverified");
+                    let error_kind = match error {
+                        ArtifactError::Io(e) => crate::tasks::logs::io_kind_str(e.kind()),
+                        ArtifactError::Invalid(_) => "invalid",
+                        ArtifactError::Forbidden(_) => "forbidden",
+                        ArtifactError::Missing(_) => "missing",
+                        ArtifactError::Conflict(_) => "conflict",
+                        ArtifactError::Git(_) => "git",
+                        ArtifactError::Cancelled => "cancelled",
+                    };
+                    tracing::warn!(error_kind, "worktree ownership unverified");
                     items[index].disabled_reason = "无法验证 Git 归属。";
                 }
             }
