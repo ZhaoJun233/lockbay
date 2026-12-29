@@ -234,6 +234,19 @@ mod acl {
     // Restoring the saved DACL also runs on stdin EOF if the client unwinds.
     const SCRIPT: &str = r#"
 $ErrorActionPreference='Stop'
+# SetAccessControl recomputes inheritance and can turn D: into D:AI.
+# Write just this object's DACL, preserving its ACEs and inheritance flags.
+Add-Type -Name Native -Namespace Acl -MemberDefinition '
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern bool SetFileSecurity(string path, uint info, byte[] descriptor);'
+function Set-Dacl($path,$security) {
+    $bytes=$security.GetSecurityDescriptorBinaryForm()
+    # High byte of SECURITY_DESCRIPTOR.Control: AI (0x0400) needs AR (0x0100) on write.
+    if ($bytes[3] -band 4) { $bytes[3]=$bytes[3] -bor 1 }
+    if (![Acl.Native]::SetFileSecurity($path,4,$bytes)) {
+        throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    }
+}
 $file=$env:TEST_DB
 $parent=Split-Path $file
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -245,17 +258,22 @@ $before=$dir.GetSecurityDescriptorSddlForm($access)
 try {
     if ($env:TEST_RIGHT -eq 'ReadAttributes') {
         $dir.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'ListDirectory','Deny'))
-        [IO.Directory]::SetAccessControl($parent,$dir)
+        Set-Dacl $parent $dir
     }
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,$env:TEST_RIGHT,'Deny'))
-    [IO.File]::SetAccessControl($file,$acl)
+    Set-Dacl $file $acl
     [Console]::WriteLine('ready')
     [void][Console]::ReadLine()
 } finally {
-    $dir.SetSecurityDescriptorSddlForm($before,$access)
-    [IO.Directory]::SetAccessControl($parent,$dir)
-    $acl.SetSecurityDescriptorSddlForm($original,$access)
-    [IO.File]::SetAccessControl($file,$acl)
+    try {
+        $acl.SetSecurityDescriptorSddlForm($original,$access)
+        Set-Dacl $file $acl
+    } finally {
+        if ($env:TEST_RIGHT -eq 'ReadAttributes') {
+            $dir.SetSecurityDescriptorSddlForm($before,$access)
+            Set-Dacl $parent $dir
+        }
+    }
     if ([IO.File]::GetAccessControl($file,$access).GetSecurityDescriptorSddlForm($access) -ne $original -or [IO.Directory]::GetAccessControl($parent,$access).GetSecurityDescriptorSddlForm($access) -ne $before) { throw 'ACL restoration failed' }
 }
 "#;
