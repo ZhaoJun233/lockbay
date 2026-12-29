@@ -10,6 +10,7 @@
 | 0004 | [依赖安全升级与 Linux 单实例的限时例外](0004-dependency-security-upgrade-and-zbus-exception.md) | Accepted | 2026-12-27 |
 | 0005 | [统一 pnpm 版本源并分批维护兼容依赖](0005-pnpm-package-manager-and-patch-hygiene.md) | Accepted | 2026-12-27 |
 | 0006 | [远端仓库治理与 Linux zbus 限时例外绑定](0006-remote-governance-and-zbus-waiver.md) | Accepted | 2026-12-28 |
+| 0007 | [阶段采用 Gemini 单审，终验采用双路盲测交叉复审](0007-stage-gemini-single-and-two-way-cross-review.md) | Accepted | 2026-12-29 |
 
 ## 新增与取代
 
