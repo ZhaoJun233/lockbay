@@ -29,47 +29,6 @@ pub(super) fn routes() -> Router<App> {
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
 }
 
-impl App {
-    pub(super) async fn on_worktrees<T, P, F>(&self, ws: SafeId, prepare: F) -> Result<T, ApiError>
-    where
-        T: Send + 'static,
-        F: FnOnce(&std::path::Path, &lockbay_runtime::manual::Terminals) -> Result<P, ApiError>
-            + Send
-            + 'static,
-        P: FnOnce(&mut WorkspaceAccess<'_>) -> Result<T, ApiError>,
-    {
-        let id = ws.clone();
-        let hub = self.access(move |r| Ok(r.scope(id)?.terminals())).await?;
-        let guard = tokio::time::timeout(std::time::Duration::from_secs(5), hub.lock_worktrees())
-            .await
-            .map_err(|_| ApiError::new(StatusCode::CONFLICT, "Workspace worktrees busy"))?;
-        let app = self.clone();
-        // One blocking job owns the guard through publication even on HTTP cancellation.
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            let registry = || app.registry.lock().map_err(|_| ApiError::internal());
-            let root = {
-                let mut r = registry()?;
-                if hub.is_closed() || *app.stopping.borrow() {
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        "Workspace session closed",
-                    ));
-                }
-                r.scope(ws.clone())?.root().to_owned()
-            };
-            app.ensure_workspace_ready(ws.as_str(), &root)?;
-            let publish = prepare(&root, &hub)?;
-            // Close is excluded by the guard. Revalidate the root lease and
-            // finish accepted mutations even during graceful shutdown.
-            let mut r = registry()?;
-            let mut scope = r.scope(ws)?;
-            hub.with_board(|| publish(&mut scope))
-        })
-        .await
-        .map_err(|_| ApiError::internal())?
-    }
-}
 fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, msg)
 }

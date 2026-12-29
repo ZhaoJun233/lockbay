@@ -173,10 +173,14 @@ async fn teardown(
     let Json(request) = body.map_err(|_| invalid())?;
     let id = raw.parse().map_err(|_| invalid())?;
     let kernel = app.kernel.clone();
-    app.on_worktrees(workspace_id(ws)?, move |root, hub| {
-        let response = kernel.prepare_worktree_teardown(root, hub, &id, request)?;
-        Ok(move |_: &mut WorkspaceAccess<'_>| Ok(Json(response)))
-    })
+    app.on_worktrees_with_timeout(
+        workspace_id(ws)?,
+        std::time::Duration::from_secs(15),
+        move |root, hub| {
+            let response = kernel.prepare_worktree_teardown(root, hub, &id, request)?;
+            Ok(move |_: &mut WorkspaceAccess<'_>| Ok(Json(response)))
+        },
+    )
     .await
 }
 async fn events(

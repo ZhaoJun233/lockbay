@@ -45,6 +45,7 @@ pub(super) fn fields(req: &mut NoteRequest, cap: &mut Capture, keys: &[String]) 
         .iter_mut()
         .chain(&mut cap.console)
         .chain(&mut cap.network)
+        .chain(&mut cap.warning)
     {
         clean(s);
     }
@@ -60,5 +61,28 @@ pub(super) fn fields(req: &mut NoteRequest, cap: &mut Capture, keys: &[String]) 
         if let Some(n) = &mut h.component_name {
             clean(n);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scrubs_warning_alongside_logs() -> serde_json::Result<()> {
+        let mut req: NoteRequest = serde_json::from_value(serde_json::json!({
+            "viewport":{"width":10,"height":10},
+            "bounding_rect":{"x":0,"y":0,"width":1,"height":1},
+            "selector":"h1","user_note":"test"
+        }))?;
+        let mut cap = Capture {
+            warning: Some("known-secret api_key=fake-token Bearer secret".into()),
+            ..Default::default()
+        };
+        fields(&mut req, &mut cap, &["known-secret".into()]);
+        assert_eq!(
+            cap.warning.as_deref(),
+            Some("[REDACTED] api_key=[REDACTED] Bearer [REDACTED]")
+        );
+        Ok(())
     }
 }

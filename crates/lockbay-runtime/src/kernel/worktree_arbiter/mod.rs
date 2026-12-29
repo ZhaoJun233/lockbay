@@ -6,11 +6,11 @@ mod remove;
 mod wire;
 use super::{
     AgentOsKernel, WorktreeOwner,
-    gc_worktree::{repo_workspace, snapshot},
+    gc_worktree::{repo_workspace, snapshot, snapshot_at},
 };
 use crate::{
     artifacts::{ArtifactError as E, Result},
-    tasks::{logs::db_path, map_board_err},
+    tasks::{logs::existing_db_path, map_board_err},
 };
 use lockbay_store::WorktreeRecordState as State;
 use std::{path::Path, sync::MutexGuard};
@@ -117,10 +117,10 @@ impl AgentOsKernel {
         if repo_workspace(root)? != workspace_id {
             return Err(E::Conflict("workspace mismatch".into()));
         }
-        if !db_path(root)?.try_exists()? {
+        let Some(db) = existing_db_path(root)? else {
             return Ok(WorktreeOwner::Unknown);
-        }
-        Ok(snapshot(root)?
+        };
+        Ok(snapshot_at(&db)?
             .worktree_owner(workspace_id, worktree_id)
             .map_err(map_board_err)?
             .0)
@@ -153,10 +153,10 @@ impl AgentOsKernel {
             .reconcile_gate
             .wait_until_ready(workspace_id, lease)?;
         let provisioner = WorktreeProvisioner::acquire(self, root, workspace_id, Some(lease))?;
-        if !db_path(root)?.try_exists()? {
+        let Some(db) = existing_db_path(root)? else {
             return Err(E::Conflict("unknown worktree".into()));
-        }
-        let (owner, row) = snapshot(root)?
+        };
+        let (owner, row) = snapshot_at(&db)?
             .worktree_owner(workspace_id, worktree_id)
             .map_err(map_board_err)?;
         if owner != WorktreeOwner::KernelManaged {

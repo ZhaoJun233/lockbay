@@ -20,6 +20,54 @@ pub enum StoreError {
     Lock(#[from] fs::TryLockError),
 }
 
+#[derive(Debug, Default)]
+pub struct StoreErrorSummary {
+    pub kind: &'static str,
+    pub io_kind: Option<&'static str>,
+    pub os_error: Option<i32>,
+    pub sqlite_code: Option<i32>,
+    pub sqlite_extended: Option<i32>,
+}
+
+impl StoreErrorSummary {
+    pub fn io_kind_str(kind: io::ErrorKind) -> &'static str {
+        use io::ErrorKind::*;
+        match kind {
+            NotFound => "not_found",
+            PermissionDenied => "permission_denied",
+            AlreadyExists => "already_exists",
+            WouldBlock => "would_block",
+            InvalidInput => "invalid_input",
+            InvalidData => "invalid_data",
+            TimedOut => "timed_out",
+            Interrupted => "interrupted",
+            UnexpectedEof => "unexpected_eof",
+            _ => "other",
+        }
+    }
+}
+impl StoreError {
+    pub fn safe_summary(&self) -> StoreErrorSummary {
+        let mut summary = StoreErrorSummary::default();
+        summary.kind = match self {
+            Self::Sql(e) => {
+                let ext = e.sqlite_extended_error_code();
+                summary.sqlite_extended = ext;
+                summary.sqlite_code = ext.map(|n| n & 0xff);
+                "sql"
+            }
+            Self::Io(e) => {
+                summary.io_kind = Some(StoreErrorSummary::io_kind_str(e.kind()));
+                summary.os_error = e.raw_os_error();
+                "io"
+            }
+            Self::Data(_) => "data",
+            Self::Lock(_) => "lock",
+        };
+        summary
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SavedRoots {
     pub open_roots: Vec<String>,
