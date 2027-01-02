@@ -12,6 +12,7 @@
 | 0006 | [远端仓库治理与 Linux zbus 限时例外绑定](0006-remote-governance-and-zbus-waiver.md) | Accepted | 2026-12-28 |
 | 0007 | [阶段采用 Gemini 单审，终验采用双路盲测交叉复审](0007-stage-gemini-single-and-two-way-cross-review.md) | Superseded by 0008 | 2026-12-29 |
 | 0008 | [统一 Gemini 执行通道、额度兜底与失败集合止损](0008-agy-gemini-fallback-and-failure-set-guard.md) | Accepted | 2026-12-29 |
+| 0009 | [Dependabot 仅自动提交安全更新 PR](0009-dependabot-security-only-updates.md) | Accepted | 2027-01-02 |
 
 ## 新增与取代
 
